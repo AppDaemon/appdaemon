@@ -5,6 +5,7 @@
 **Features**
 
 - Logs can be written as one JSON object per line with `output_format: json`
+- Logs written to STDOUT or STDERR can prefix each line with its syslog priority (`level_prefix: syslog`), so systemd-journald records the real level
 - Optimization of the file dependency graph
 - Load apps added in new directories without restarting AppDaemon
 - Allow objects in listener and scheduled callback keyword arguments
