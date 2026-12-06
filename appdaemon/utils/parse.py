@@ -53,6 +53,25 @@ def localize_naive(naive_dt: datetime, tz: tzinfo) -> datetime:
     return naive_dt.replace(tzinfo=tz)
 
 
+def convert_to_tz(dt: datetime, tz: tzinfo) -> datetime:
+    """Convert a timezone-aware datetime to ``tz`` (normalized to ZoneInfo).
+
+    When ``dt`` is already localized in a ``pytz`` timezone representing the same
+    IANA zone as ``tz``, re-attaches ``tz`` with the matching ``fold`` instead of
+    round-tripping through UTC. This preserves the exact UTC instant as well as
+    wall-clock time for datetimes localized inside a spring-forward DST gap.
+    """
+    target_tz = normalize_tz(tz)
+    if dt.tzinfo == target_tz:
+        return dt
+    if isinstance(dt.tzinfo, pytz.tzinfo.BaseTzInfo) and normalize_tz(dt.tzinfo) == target_tz:
+        for fold in (0, 1):
+            candidate = dt.replace(tzinfo=target_tz, fold=fold)
+            if candidate.utcoffset() == dt.utcoffset():
+                return candidate
+    return dt.astimezone(target_tz)
+
+
 CONVERTERS = {
     "hour": lambda v: timedelta(hours=v),
     "hr": lambda v: timedelta(hours=v),
@@ -402,7 +421,9 @@ def parse_datetime(
             )
             result = localize_naive(naive_dt, tz)
         case datetime() as result:
-            result += timedelta(days=days_offset)
+            # Skip zero-day addition because datetime.__add__ always resets fold to 0
+            if days_offset:
+                result += timedelta(days=days_offset)
         case str() as time_str:
             time_str = time_str.strip().lower()
             # For the sunrise/sunset cases, default to getting the next occurrence if today is not specified
@@ -421,7 +442,7 @@ def parse_datetime(
     if result.tzinfo is None:
         result = localize_naive(result, tz)
     else:
-        result = result.astimezone(tz)
+        result = convert_to_tz(result, tz)
 
     # The the days offset is negative, the result can't be forced to today, so set today to False
     if days_offset < 0:
@@ -436,7 +457,8 @@ def parse_datetime(
             today=today,
             days_offset=days_offset + 1,
         )
-    else:
+    elif offset:
+        # Skip zero-offset addition because datetime.__add__ always resets fold to 0
         result += offset
 
     if not aware:
