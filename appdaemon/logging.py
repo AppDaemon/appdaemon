@@ -47,12 +47,13 @@ class DuplicateFilter(logging.Filter):
             return True
         current_log = (record.module, record.levelno, record.msg, record.args)
         if current_log != self.last_log:
+            if self.filtering is True:
+                # After a periodic notice, current_count holds only the repeats since that notice
+                count = self.current_count - self.threshold + 1 if self.first_time else self.current_count
+                if count > 0:
+                    self.logger.info("Previous message repeated %s times", count)
             self.last_log = current_log
             result = True
-            if self.filtering is True:
-                record.msg = "Previous message repeated %s times"
-                record.args = (self.current_count - self.threshold + 1,)
-                result = record
             self.current_count = 0
             self.filtering = False
             self.start_time = None
@@ -315,14 +316,6 @@ class Logging(metaclass=Singleton):
                     )
                 self.config[log]["handler"] = handler
                 handler.setFormatter(formatter)
-                logger.addFilter(
-                    DuplicateFilter(
-                        logger,
-                        args["filter_threshold"],
-                        args["filter_repeat_delay"],
-                        args["filter_timeout"],
-                    )
-                )
                 logger.addHandler(handler)
 
         # Setup any aliases
