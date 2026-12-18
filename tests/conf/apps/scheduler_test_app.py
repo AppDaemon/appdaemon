@@ -1,3 +1,6 @@
+import asyncio
+from datetime import date, datetime
+
 from appdaemon.adapi import ADAPI
 from appdaemon.utils.str import format_timedelta
 
@@ -83,3 +86,26 @@ class TestSchedulerRunDaily(ADAPI):
         """Callback function for run_daily."""
         self.logger.info("Executed scheduled callback")
         self.logger.info("Run daily callback executed with kwargs: %s", kwargs)
+
+
+class AsyncRunDailyTestApp(ADAPI):
+    """Async test app that records the actual simulated local time of each run_daily firing."""
+
+    fired_times: list[datetime]
+    done_event: asyncio.Event
+
+    def initialize(self):
+        self.set_log_level("DEBUG")
+        self.fired_times = []
+        self.done_event = asyncio.Event()
+        self._end_date: date = date.fromisoformat(self.args["end_date"])
+        self.run_daily(self.scheduled_callback, self.args["time"])
+        self.logger.info(f"{self.__class__.__name__} initialized")
+
+    async def scheduled_callback(self, **kwargs) -> None:
+        """Record the actual local datetime when the callback executes."""
+        now = await self.get_now()
+        self.fired_times.append(now)
+        self.logger.info("Executed async run_daily callback at %s", now.isoformat())
+        if now.date() >= self._end_date:
+            self.done_event.set()
