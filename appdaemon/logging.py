@@ -51,7 +51,7 @@ class DuplicateFilter(logging.Filter):
                 # After a periodic notice, current_count holds only the repeats since that notice
                 count = self.current_count - self.threshold + 1 if self.first_time else self.current_count
                 if count > 0:
-                    self.logger.info("Previous message repeated %s times", count)
+                    self.logger.log(self.last_log[1], "Previous message repeated %s times", count)
             self.last_log = current_log
             result = True
             self.current_count = 0
