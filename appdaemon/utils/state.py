@@ -1,7 +1,10 @@
 import copy
 import importlib
 import shelve
-import sqlite3
+try:
+    import sqlite3
+except ImportError:
+    sqlite3 = None
 import sys
 import threading
 from collections.abc import Iterable
