@@ -28,7 +28,7 @@ exclude = [
 line-length = 200
 indent-width = 4
 
-# Assume Python 3.10.
+# Assume Python 3.14.
 target-version = "py310"
 
 # Enable pycodestyle (`E`) and Pyflakes (`F`) codes by default.
