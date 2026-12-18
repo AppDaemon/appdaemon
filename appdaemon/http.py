@@ -500,6 +500,7 @@ class HTTP:
                 or "/" in value
                 or "\\" in value
                 or ".." in value
+                or os.path.splitdrive(value)[0]
                 or (os.altsep is not None and os.altsep in value)
             ):
                 return self.get_response(request, 400, "Invalid dashboard request")
