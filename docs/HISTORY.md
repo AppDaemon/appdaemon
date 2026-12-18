@@ -1,6 +1,52 @@
 # Change Log
 
-## 4.5.14
+## 4.6.0
+
+**Features**
+
+- Logs can be written as one JSON object per line with `output_format: json`
+
+**Fixes**
+
+- Fix persistent namespaces on Python 3.13+
+- Dashboard security fix - contributed by [Peter](https://github.com/p-w)
+- Keep the next log line after a "Previous message repeated" notice
+
+**Breaking Changes**
+
+- AppDaemon no longer supports versions of Python prior to 3.11. This is in line with other packages, and allows us to keep the code base up to date and current with the latest developments
+
+**Changes in Behavior**
+
+- GitHub issues and pull requests are no longer automatically marked or closed as stale.
+
+
+## 4.5.16 (2026-11-13)
+
+**Features**
+
+None
+
+**Fixes**
+
+- Logs configured with `filename: STDERR` now write to stderr instead of stdout (#2699)
+- CI Build fix for Docker
+
+**Breaking Changes**
+
+None
+
+**Changes in Behavior**
+
+None
+
+## 4.5.15 (2026-11-06)
+
+**Fixes**
+
+CI Fixes
+
+## 4.5.14 (2026-11-06)
 
 **Features**
 
@@ -23,7 +69,11 @@
 **Fixes**
 
 - Remove outdated references to `app_init_delay`
+- MQTT plugin: hand events from the paho thread to the event loop thread-safely, so they are no longer delayed until the loop next wakes
 - Reworked how the `pin_app` and `pin_thread` settings work their way through the internals, and added corresponding tests.
+- Add handling for empty POST request
+- Removed the unused `deepdiff` dependency (declared but never imported by AppDaemon).
+- The HASS plugin refreshes the service list once Home Assistant has started, so services registered during startup, such as `weather/get_forecasts`, work right away.
 
 **Breaking Changes**
 
