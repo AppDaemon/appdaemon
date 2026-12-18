@@ -53,7 +53,7 @@ def liveness_checks(ad: "AppDaemon") -> Checks:
         age = round(monotonic() - utility.last_progress, 1)
         if age <= timeout:
             check = _check("pass", age, unit="s")
-        elif stuck := ad.app_management.initializing_apps():
+        elif ad.apps_enabled and (stuck := ad.app_management.initializing_apps()):
             name, since = stuck[0]
             output = f"no progress in {age:g}s; app '{name}' has been initializing since {since}"
             check = _check("fail", age, output, unit="s")
