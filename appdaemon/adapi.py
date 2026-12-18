@@ -3076,11 +3076,8 @@ class ADAPI:
 
                 now = await self.get_now()  # type: ignore
                 _, offset = parse.resolve_time_str(start_str, now=now, location=self.AD.sched.location)
+                func = functools.partial(func, callback, *args, repeat=True, offset=offset)
                 return await func(
-                    callback,
-                    *args,
-                    repeat=True,
-                    offset=offset,
                     random_start=random_start,
                     random_end=random_end,
                     pin=pin,
