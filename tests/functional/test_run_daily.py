@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, time, timedelta, timezone
+from datetime import time, timedelta
 
 import pytest
 
@@ -47,10 +47,8 @@ class TestRunDaily:
                 "time": "sunrise - 1 hour",
             }
         }
-        fixed_now = datetime(2026, 11, 6, 9, 53, tzinfo=timezone.utc)
         async with configured_appdaemon(
             app_cfgs=app_cfgs,
-            extra_ad_cfg={"starttime": fixed_now, "timewarp": 0},
             loggers=[self.app_name],
         ) as (ad, caplog):
             await ad.utility.app_update_event.wait()
@@ -62,8 +60,12 @@ class TestRunDaily:
                         match entry:
                             case {"type": "next_rising", "repeat": True, "timestamp": timestamp, "offset": offset}:
                                 assert offset == timedelta(hours=-1)
+                                now = await ad.sched.get_now()
                                 today_sunrise = await ad.sched.todays_sunrise()
-                                assert timestamp.astimezone(ad.tz) == (today_sunrise + offset).astimezone(ad.tz)
+                                expected = today_sunrise + offset
+                                if expected < now:
+                                    expected = await ad.sched.next_sunrise() + offset
+                                assert timestamp.astimezone(ad.tz) == expected.astimezone(ad.tz)
                                 break
                     else:
                         assert False, "No matching entry found"
