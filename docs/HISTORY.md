@@ -16,7 +16,7 @@ None
 
 **Changes in Behavior**
 
-None
+- GitHub issues and pull requests are no longer automatically marked or closed as stale.
 
 
 ## 4.5.16 (2026-11-13)
