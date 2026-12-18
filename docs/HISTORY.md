@@ -1,23 +1,25 @@
 # Change Log
 
-## 4.5.17
+## 4.6.0
 
 **Features**
 
-None
+- Logs can be written as one JSON object per line with `output_format: json`
 
 **Fixes**
 
 - `run_daily` schedules now advance in local wall-clock time so they do not drift by the DST offset across Daylight Saving Time transitions (#2681)
 - Time-travel mode: `Scheduler.get_now(tz)` now honors the requested timezone, DST offset tracking initializes from simulated time, and `last_fired` tracks real wall-clock time so DST detection and sleep kicks work accurately during time travel
+- Fix persistent namespaces on Python 3.13+
+- Dashboard security fix - contributed by [Peter](https://github.com/p-w)
 
 **Breaking Changes**
 
-None
+- AppDaemon no longer supports versions of Python prior to 3.11. This is in line with other packages, and allows us to keep the code base up to date and current with the latest developments
 
 **Changes in Behavior**
 
-None
+- GitHub issues and pull requests are no longer automatically marked or closed as stale.
 
 
 ## 4.5.16 (2026-11-13)
