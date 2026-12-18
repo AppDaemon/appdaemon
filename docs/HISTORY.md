@@ -1,6 +1,25 @@
 # Change Log
 
-## 4.5.16
+## 4.6.0
+
+**Features**
+
+- Logs can be written as one JSON object per line with `output_format: json`
+
+**Fixes**
+
+None
+
+**Breaking Changes**
+
+- AppDaemon no longer supports versions of Python prior to 3.11. This is in line with other packages, and allows us to keep the code base up to date and current with the latest developments
+
+**Changes in Behavior**
+
+- GitHub issues and pull requests are no longer automatically marked or closed as stale.
+
+
+## 4.5.16 (2026-11-13)
 
 **Features**
 
@@ -8,7 +27,8 @@ None
 
 **Fixes**
 
-None
+- Logs configured with `filename: STDERR` now write to stderr instead of stdout (#2699)
+- CI Build fix for Docker
 
 **Breaking Changes**
 
