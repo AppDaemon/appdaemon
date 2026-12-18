@@ -1,6 +1,6 @@
 # Change Log
 
-## 4.5.17
+## 4.6.0
 
 **Features**
 
@@ -12,7 +12,7 @@ None
 
 **Breaking Changes**
 
-None
+- AppDaemon no longer supports versions of Python prior to 3.11. This is in line with other packages, and allows us to keep the code base up to date and current with the latest developments
 
 **Changes in Behavior**
 
