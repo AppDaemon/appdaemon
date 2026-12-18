@@ -9,6 +9,7 @@
 **Fixes**
 
 - Fix persistent namespaces on Python 3.13+
+- Dashboard security fix - contributed by [Peter](https://github.com/p-w)
 
 **Breaking Changes**
 
