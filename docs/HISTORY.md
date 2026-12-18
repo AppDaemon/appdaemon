@@ -8,6 +8,7 @@
 
 **Fixes**
 
+- Fix ARM64 Docker startup on hosts with 16 KiB pages
 - Fix persistent namespaces on Python 3.13+
 - Dashboard security fix - contributed by [Peter](https://github.com/p-w)
 - Keep the next log line after a "Previous message repeated" notice
