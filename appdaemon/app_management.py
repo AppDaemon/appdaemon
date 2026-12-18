@@ -1434,29 +1434,10 @@ class AppManagement:
         if not inactive_namespaces:
             return set()
 
-        if mode != UpdateMode.PLUGIN_RESTART or plugin_ns in inactive_namespaces:
-            return {
-                name for name, cfg in self.app_config.root.items()
-                if isinstance(cfg, AppConfig)
-            }
-
-        blocked_apps = set().union(
-            *(self.stopped_plugin_apps.get(namespace, set()) for namespace in inactive_namespaces)
-        )
-        blocked_apps |= {
-            name for name, namespace in self.last_app_namespaces.items()
-            if namespace in inactive_namespaces
+        return {
+            name for name, cfg in self.app_config.root.items()
+            if isinstance(cfg, AppConfig)
         }
-        for name, managed in self.objects.items():
-            if managed.type != "app" or not managed.running:
-                continue
-            namespace = getattr(managed.object, "namespace", None)
-            if namespace in inactive_namespaces:
-                blocked_apps.add(name)
-            else:
-                blocked_apps.discard(name)
-        blocked_apps |= self.stale_namespace_apps
-        return blocked_apps
 
     async def _create_and_start_apps(
         self,
