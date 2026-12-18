@@ -8,7 +8,7 @@
 
 **Fixes**
 
-None
+- Fix persistent namespaces on Python 3.13+
 
 **Breaking Changes**
 
