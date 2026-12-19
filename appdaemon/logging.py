@@ -19,6 +19,14 @@ if TYPE_CHECKING:
     from .adapi import ADAPI
 
 
+def configure_utf8_streams() -> None:
+    """Configure standard output streams to encode log messages as UTF-8."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
+
+
 class DuplicateFilter(logging.Filter):
     """:class:`logging.Filter` that filters duplicate messages"""
 
@@ -226,6 +234,7 @@ class Logging(metaclass=Singleton):
     }
 
     def __init__(self, config: Optional[Dict] = None, log_level: str = "INFO"):
+        configure_utf8_streams()
         self.AD = None
         self.tz = None
 
@@ -347,6 +356,7 @@ class Logging(metaclass=Singleton):
                         args["filename"],
                         maxBytes=args["log_size"],
                         backupCount=args["log_generations"],
+                        encoding="utf-8",
                     )
                 self.config[log]["handler"] = handler
                 handler.setFormatter(formatter)

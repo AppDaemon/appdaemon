@@ -18,6 +18,7 @@
 - Fixed an issue where set_state leaves last_changed, last_updated, last_reported and context in the cached attributes
 - Fixed an issue where a native crash (SIGSEGV/SIGBUS) hangs AppDaemon at 100% CPU instead of exiting
 - Fixed an issue where Umlauts/non-ASCII characters corrupted in app log output
+- Ensure log files and standard output streams use UTF-8 encoding
 - Fixed an issue that could cause a retry loop for SMB mounted files
 - Fixed an issue where listen_log requires log parameter instead of defaulting
 

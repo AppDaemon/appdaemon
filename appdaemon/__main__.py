@@ -29,7 +29,7 @@ from .appdaemon import AppDaemon
 from .dependency_manager import DependencyManager
 from .exceptions import NoADConfig
 from .http import HTTP
-from .logging import Logging
+from .logging import Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
 from .utils.misc import deprecation_warnings
@@ -517,6 +517,7 @@ def main() -> None:
         CLI_LOG_CFG["root"]["level"] = args.debug
         logger.debug("Configured logging level from command line argument")
 
+    configure_utf8_streams()
     logging.config.dictConfig(CLI_LOG_CFG)
 
     with ADMain(args) as admain:
