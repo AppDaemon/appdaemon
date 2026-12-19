@@ -1,4 +1,5 @@
 import subprocess
+import warnings
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -53,17 +54,19 @@ def test_generate_release_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     unrelated = dict(pr, number=8, merge_commit_sha="not-in-range")
     bot_pr = dict(pr, number=9, merge_commit_sha=bot_merge, user={"login": bot_login})
     monkeypatch.setattr(create_release, "ROOT", tmp_path)
-    monkeypatch.setattr(create_release, "validate_release_state", lambda: None)
+    release_commit = git("rev-parse", "HEAD")
+    monkeypatch.setattr(create_release, "validate_release_state", lambda: release_commit)
 
-    def associated_pull_requests(session, sha):
+    def associated_pull_requests(session, sha, *, require_commit=False):
         assert session.headers["Authorization"] == "Bearer test-token"
+        assert require_commit == (sha == release_commit)
         return [pr, unrelated] if sha in {pr_commit, merge_commit} else [bot_pr] if sha in {bot_commit, bot_merge} else []
 
     monkeypatch.setattr(create_release, "associated_pull_requests", associated_pull_requests)
 
-    assert create_release.generate_release_text("1.1.0") == (
-        "## 1.1.0\n\nNew features\n\n## Merged pull requests\n\n- [#7](https://github.com/AppDaemon/appdaemon/pull/7) A feature (@bob)\n\n## Direct commits\n\n- Alice: 2 commits"
-    )
+    notes, commit = create_release.generate_release_text("1.1.0", create_release.github_token())
+    assert commit == release_commit
+    assert notes == ("## 1.1.0\n\nNew features\n\n## Merged pull requests\n\n- [#7](https://github.com/AppDaemon/appdaemon/pull/7) A feature (@bob)\n\n## Direct commits\n\n- Alice: 2 commits")
 
 
 @pytest.fixture
@@ -160,19 +163,282 @@ def test_release_checks_run_before_generating_notes(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(create_release, "validate_release_state", check)
     monkeypatch.setattr(create_release.requests, "Session", session)
     with pytest.raises(ValueError, match="not safe to release"):
-        create_release.generate_release_text("1.1.0")
+        create_release.generate_release_text("1.1.0", "test-token")
     session.assert_not_called()
 
 
-@pytest.mark.parametrize("value", [None, ""])
-def test_missing_token_exits_with_url(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
-    for name in ("GH_TOKEN", "GITHUB_TOKEN"):
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
-    with pytest.raises(SystemExit, match="https://github.com/settings/personal-access-tokens/new"):
-        create_release.main()
+@pytest.mark.parametrize("tag_type", ["missing", "lightweight", "annotated"])
+def test_create_draft_release(release_repo, monkeypatch: pytest.MonkeyPatch, tag_type: str) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    commit = git("rev-parse", "HEAD")
+    if tag_type == "lightweight":
+        git("tag", "1.1.0")
+        git("push", "origin", "1.1.0")
+    elif tag_type == "annotated":
+        git("tag", "-a", "1.1.0", "-m", "release")
+        git("push", "origin", "1.1.0")
+    response = Mock(status_code=201)
+    response.json.return_value = {"draft": True, "tag_name": "1.1.0", "html_url": "https://github.com/AppDaemon/appdaemon/releases/1"}
+    post = Mock(return_value=response)
+    monkeypatch.setattr(create_release.requests, "post", post)
+
+    assert create_release.create_draft_release("1.1.0", "Release notes", commit, create_release.github_token()) == "https://github.com/AppDaemon/appdaemon/releases/1"
+    post.assert_called_once_with(
+        f"{create_release.API_URL}/releases",
+        headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "Authorization": "Bearer test-token"},
+        json={"tag_name": "1.1.0", "target_commitish": commit, "name": "1.1.0", "body": "Release notes", "draft": True},
+        timeout=30,
+        allow_redirects=False,
+    )
+
+
+def test_main_creates_draft_from_generated_notes(release_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    repo, remote, git = release_repo
+    (repo / "docs").mkdir()
+    (repo / "docs" / "HISTORY.md").write_text("## 1.1.0\n\nNew feature\n\n## 1.0.0\n\nOld release\n", encoding="utf-8")
+    git("add", "docs/HISTORY.md")
+    git("commit", "-m", "history")
+    git("tag", "1.0.0", "master")
+    git("push", "origin", "dev", "--tags")
+    commit = git("rev-parse", "HEAD")
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr(create_release, "__version__", "1.1.0")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setattr(create_release, "associated_pull_requests", lambda session, sha, *, require_commit=False: [])
+    response = Mock(status_code=201)
+    response.json.return_value = {"draft": True, "tag_name": "1.1.0", "html_url": "https://github.com/AppDaemon/appdaemon/releases/1"}
+    post = Mock(return_value=response)
+    monkeypatch.setattr(create_release.requests, "post", post)
+
+    create_release.main([])
+
+    payload = post.call_args.kwargs["json"]
+    assert payload["draft"] is True
+    assert payload["tag_name"] == "1.1.0"
+    assert payload["target_commitish"] == commit
+    assert payload["body"] == "## 1.1.0\n\nNew feature\n\n## Merged pull requests\n\nNone\n\n## Direct commits\n\n- Alice: 2 commits"
+    assert "Draft release created: https://github.com/AppDaemon/appdaemon/releases/1" in capsys.readouterr().out
+
+
+def test_main_reports_draft_creation_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(create_release, "github_token", lambda: "test-token")
+    monkeypatch.setattr(create_release, "generate_release_text", lambda *args, **kwargs: ("Release notes", "commit"))
+    monkeypatch.setattr(create_release, "create_draft_release", Mock(side_effect=requests.HTTPError("GitHub validation failed")))
+    with pytest.raises(SystemExit, match="Unable to create draft release: GitHub validation failed"):
+        create_release.main([])
+
+
+@pytest.mark.parametrize("skip_branch_checks", [False, True])
+def test_create_draft_rejects_tag_on_different_commit(release_repo, monkeypatch: pytest.MonkeyPatch, skip_branch_checks: bool) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    git("tag", "-a", "1.1.0", "master", "-m", "old release")
+    git("push", "origin", "1.1.0")
+    post = Mock()
+    monkeypatch.setattr(create_release.requests, "post", post)
+    with pytest.raises(ValueError, match="already points to a different commit"):
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token", skip_branch_checks=skip_branch_checks)
+    post.assert_not_called()
+
+
+def test_create_draft_rejects_changed_dev(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock()
+    monkeypatch.setattr(create_release.requests, "post", post)
+    with pytest.raises(ValueError, match="dev changed"):
+        create_release.create_draft_release("1.1.0", "Release notes", "old-commit", "test-token")
+    post.assert_not_called()
+
+
+def test_create_draft_rejects_changed_head_when_skipping_checks(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    post = Mock()
+    monkeypatch.setattr(create_release.requests, "post", post)
+    with pytest.raises(ValueError, match="HEAD changed"):
+        create_release.create_draft_release("1.1.0", "Release notes", "old-commit", "test-token", skip_branch_checks=True)
+    post.assert_not_called()
+
+
+def test_skip_branch_checks_creates_draft_on_dirty_non_dev_branch(release_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    repo, remote, git = release_repo
+    git("switch", "-c", "testing")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "HISTORY.md").write_text("## 1.1.0\n\nTest release\n\n## 1.0.0\n\nOld release\n", encoding="utf-8")
+    git("add", "docs/HISTORY.md")
+    git("commit", "-m", "history")
+    git("tag", "1.0.0", "master")
+    git("push", "origin", "testing", "--tags")
+    commit = git("rev-parse", "HEAD")
+    (repo / "tracked").write_text("uncommitted change", encoding="utf-8")
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr(create_release, "__version__", "1.1.0")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    guard = Mock(side_effect=AssertionError("branch checks must be skipped"))
+    monkeypatch.setattr(create_release, "validate_release_state", guard)
+    monkeypatch.setattr(create_release, "associated_pull_requests", lambda session, sha, *, require_commit=False: [])
+    response = Mock(status_code=201)
+    response.json.return_value = {"draft": True, "tag_name": "1.1.0", "html_url": "https://github.com/AppDaemon/appdaemon/releases/1"}
+    post = Mock(return_value=response)
+    monkeypatch.setattr(create_release.requests, "post", post)
+
+    create_release.main(["--skip-branch-checks"])
+
+    guard.assert_not_called()
+    assert post.call_args.kwargs["json"]["target_commitish"] == commit
+    assert post.call_args.kwargs["json"]["draft"] is True
+    assert "Branch and worktree checks are skipped" in capsys.readouterr().err
+
+
+def test_skip_branch_checks_is_not_in_help(capsys: pytest.CaptureFixture) -> None:
+    with pytest.raises(SystemExit) as exc:
+        create_release.main(["--help"])
+    assert exc.value.code == 0
+    assert "--skip-branch-checks" not in capsys.readouterr().out
+
+
+def test_create_draft_requires_same_github_dev(release_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, git = release_repo
+    other_remote = tmp_path / "other.git"
+    subprocess.run(["git", "init", "--bare", str(other_remote)], check=True, capture_output=True)
+    git("push", str(other_remote), "master:master", "master:dev")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(other_remote))
+    post = Mock()
+    monkeypatch.setattr(create_release.requests, "post", post)
+    with pytest.raises(ValueError, match="GitHub's dev branch does not match"):
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_create_draft_explains_permissions(release_repo, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr(create_release.requests, "post", Mock(return_value=Mock(status_code=status)))
+    with pytest.raises(requests.HTTPError, match="Contents read and write"):
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
+
+
+def test_create_draft_reports_invalid_token(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setattr(create_release.requests, "post", Mock(return_value=Mock(status_code=401)))
+    with pytest.raises(requests.HTTPError, match="GitHub rejected the token.*HTTP 401") as exc:
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "sensitive-test-token")
+    assert "sensitive-test-token" not in str(exc.value)
+
+
+def test_create_draft_reports_github_validation_details(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    response = Mock(status_code=422)
+    response.json.return_value = {
+        "message": "Validation Failed",
+        "errors": [
+            {"resource": "Release", "field": "target_commitish", "code": "invalid", "message": "The commit does not exist"},
+            "Another validation error",
+        ],
+    }
+    monkeypatch.setattr(create_release.requests, "post", Mock(return_value=response))
+    with pytest.raises(requests.HTTPError) as exc:
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
+    assert "HTTP 422" in str(exc.value)
+    assert "target_commitish: invalid: The commit does not exist" in str(exc.value)
+    assert "Another validation error" in str(exc.value)
+
+
+def test_create_draft_reports_non_json_validation_error(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    response = Mock(status_code=422)
+    response.json.side_effect = requests.exceptions.JSONDecodeError("Invalid JSON", "", 0)
+    monkeypatch.setattr(create_release.requests, "post", Mock(return_value=response))
+    with pytest.raises(requests.HTTPError, match="422.*without JSON validation details"):
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
+
+
+def test_create_draft_reports_uncertain_network_failure(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setattr(create_release.requests, "post", Mock(side_effect=requests.Timeout()))
+    with pytest.raises(requests.RequestException, match="may have created the draft"):
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
+
+
+def test_create_draft_rejects_invalid_success_response(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    response = Mock(status_code=201)
+    response.json.return_value = {"draft": False, "tag_name": "1.1.0"}
+    monkeypatch.setattr(create_release.requests, "post", Mock(return_value=response))
+    with pytest.raises(ValueError, match="check whether the draft was created"):
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
+
+
+def test_missing_token_prints_instructions_before_masked_prompt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(create_release.sys.stdin, "isatty", lambda: True)
+
+    def prompt(message):
+        assert message == "GitHub token: "
+        instructions = capsys.readouterr().out
+        assert "https://github.com/settings/personal-access-tokens/new" in instructions
+        assert "Resource owner to AppDaemon" in instructions
+        assert "Only select repositories, then appdaemon" in instructions
+        assert "find Contents and select Read and write" in instructions
+        assert "Ctrl+F to find Contents" in instructions
+        assert "Workflows write access" in instructions
+        return "test-token"
+
+    monkeypatch.setattr(create_release.getpass, "getpass", prompt)
+    assert create_release.github_token() == "test-token"
+    assert "test-token" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_empty_token_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(create_release.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(create_release.getpass, "getpass", lambda prompt: value)
+    with pytest.raises(ValueError, match="token cannot be empty"):
+        create_release.github_token()
+
+
+def test_missing_token_without_terminal_exits(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(create_release.sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit, match="No interactive terminal"):
+        create_release.main([])
+    assert "https://github.com/settings/personal-access-tokens/new" in capsys.readouterr().out
+
+
+def test_token_prompt_refuses_echoing_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.setattr(create_release.sys.stdin, "isatty", lambda: True)
+
+    def insecure_prompt(message):
+        warnings.warn("Cannot disable echo", create_release.getpass.GetPassWarning)
+        return "test-token"
+
+    monkeypatch.setattr(create_release.getpass, "getpass", insecure_prompt)
+    with pytest.raises(ValueError, match="Unable to read the token securely"):
+        create_release.github_token()
+
+
+def test_environment_token_skips_prompt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    prompt = Mock()
+    monkeypatch.setattr(create_release.getpass, "getpass", prompt)
+    assert create_release.github_token() == "test-token"
+    prompt.assert_not_called()
+    assert capsys.readouterr().out == ""
 
 
 def test_history_version_must_match() -> None:
@@ -201,6 +467,14 @@ def test_github_errors_are_not_ignored() -> None:
         create_release.associated_pull_requests(session, "abc")
 
 
+def test_associated_pull_requests_reports_invalid_token() -> None:
+    response = Mock(status_code=401)
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response
+    with pytest.raises(requests.HTTPError, match="GitHub rejected the token.*HTTP 401"):
+        create_release.associated_pull_requests(session, "abc")
+
+
 @pytest.mark.parametrize(
     ("status", "headers", "message"),
     [(403, {"X-RateLimit-Remaining": "0"}, ""), (403, {}, "secondary rate limit"), (429, {}, "")],
@@ -221,3 +495,12 @@ def test_unknown_local_commit_is_reported(capsys: pytest.CaptureFixture) -> None
     session.get.return_value = response
     assert create_release.associated_pull_requests(session, "abc") == []
     assert "no PR association is available" in capsys.readouterr().err
+
+
+def test_unknown_release_commit_is_rejected() -> None:
+    response = Mock(status_code=422)
+    response.json.return_value = {"message": "No commit found for SHA: abc"}
+    session = Mock(spec=requests.Session)
+    session.get.return_value = response
+    with pytest.raises(ValueError, match="Push a branch containing this commit"):
+        create_release.associated_pull_requests(session, "abc", require_commit=True)

@@ -35,16 +35,13 @@
         },
         {
             "label": "Create Release",
-            "detail": "Releases the current version",
+            "detail": "Creates a draft GitHub release for the current version",
             "type": "process",
             "problemMatcher": [],
             "command": "uv",
             "args": ["run", "--quiet", "scripts/create_release.py"],
             "options": {
-                "cwd": "${workspaceFolder}",
-                "env": {
-                    "GH_TOKEN": "${input:githubToken}"
-                }
+                "cwd": "${workspaceFolder}"
             },
             "presentation":
                 {
@@ -245,12 +242,6 @@
             "id": "tagName",
             "description": "Name of the image tag",
             "type": "promptString"
-        },
-        {
-            "id": "githubToken",
-            "type": "promptString",
-            "description": "GitHub token",
-            "password": true
         }
     ]
 }
