@@ -31,6 +31,7 @@
 - Fixed scheduler callback keyword arguments being nested instead of passed through
 - Restart MQTT-dependent apps after the broker reconnects
 - Report failed Home Assistant state updates to the calling app instead of updating local state
+- Do not recreate the example app configuration in existing Docker apps directories
 
 
 **Breaking Changes**
