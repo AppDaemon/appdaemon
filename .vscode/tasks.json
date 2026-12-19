@@ -34,12 +34,12 @@
                 },
         },
         {
-            "label": "Create Release",
+            "label": "Draft Release",
             "detail": "Creates a draft GitHub release for the current version",
             "type": "process",
             "problemMatcher": [],
             "command": "uv",
-            "args": ["run", "--quiet", "scripts/create_release.py"],
+            "args": ["run", "--quiet", "scripts/draft_release.py"],
             "options": {
                 "cwd": "${workspaceFolder}"
             },

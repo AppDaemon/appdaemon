@@ -1,4 +1,4 @@
-"""Create a draft GitHub release with ``uv run scripts/create_release.py``.
+"""Create a draft GitHub release with ``uv run scripts/draft_release.py``.
 
 Provide a token with repository Contents read and write access when prompted,
 or set GH_TOKEN or GITHUB_TOKEN.
