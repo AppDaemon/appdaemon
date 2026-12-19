@@ -145,7 +145,7 @@ class PluginBase(abc.ABC):
         raise NotImplementedError
 
     @warning_decorator(error_text="Unexpected error during notify_plugin_started()")
-    async def notify_plugin_started(self, meta: dict, state: dict):
+    async def notify_plugin_started(self, meta: dict, state: dict | None):
         """Notifys the AD internals that the plugin has started
 
         - sets the namespace state in self.AD.state
@@ -159,6 +159,9 @@ class PluginBase(abc.ABC):
         """
         if self.AD.stopping:
             return  # return early if stopping
+        if state is None:
+            self.logger.warning("Plugin %s returned no state during startup; not starting plugin", self.name)
+            return
 
         await self.AD.plugins.refresh_update_time(self.name)
         self.AD.plugins.process_meta(meta, self.name)
@@ -534,6 +537,15 @@ class PluginManagement:
             elapsed = await self.time_since_plugin_update(plugin.name)
             if elapsed > cfg.refresh_delay:
                 self.logger.debug(f"Refreshing {plugin.name}[{cfg.type}] state")
+                if cfg.namespaces:
+                    ns = [cfg.namespace] + cfg.namespaces
+                else:
+                    ns = cfg.namespace
+                revisions = (
+                    {namespace: self.AD.state.get_namespace_state_revisions(namespace) for namespace in ns}
+                    if isinstance(ns, list)
+                    else self.AD.state.get_namespace_state_revisions(ns)
+                )
                 try:
                     state = await asyncio.wait_for(
                         plugin.get_complete_state(),
@@ -553,11 +565,7 @@ class PluginManagement:
                     )
                 else:
                     if state is not None:
-                        if cfg.namespaces:
-                            ns = [cfg.namespace] + cfg.namespaces
-                        else:
-                            ns = cfg.namespace
-                        self.AD.state.update_namespace_state(ns, state)
+                        self.AD.state.update_namespace_state(ns, state, revisions=revisions)
                 finally:
                     await self.refresh_update_time(plugin.name)
 

@@ -59,6 +59,8 @@ class State:
         self.AD = ad
 
         self.state = {"default": {}, "admin": {}, "rules": {}}
+        self._state_revisions: dict[str, dict[str, int]] = {}
+        self._state_revision = 0
         self.logger = ad.logging.get_child(self.name)
         self.error = ad.logging.get_error()
         self.app_added_namespaces = set()
@@ -603,9 +605,12 @@ class State:
         Fires the ``__AD_ENTITY_REMOVED`` event in a new task
         """
 
-        if self.state[namespace].pop(entity_id, False):
+        if self.state.get(namespace) is not None and self.state[namespace].pop(entity_id, False):
+            self._record_state_revision(namespace, entity_id)
             data = {"event_type": "__AD_ENTITY_REMOVED", "data": {"entity_id": entity_id}}
             self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
+        elif self.state.get(namespace) is not None:
+            self._record_state_revision(namespace, entity_id)
 
     async def add_entity(
         self,
@@ -629,6 +634,7 @@ class State:
         }
 
         self.state[namespace][entity] = state
+        self._record_state_revision(namespace, entity)
 
         data = {
             "event_type": "__AD_ENTITY_ADDED",
@@ -858,8 +864,8 @@ class State:
                 attributes=new_state["attributes"],
             )
             if result is not None:
-                if "entity_id" in result:
-                    result.pop("entity_id")
+                for key in ("entity_id", "last_changed", "last_updated", "last_reported", "context"):
+                    result.pop(key, None)
                 self.state[namespace][entity] = self.parse_state(namespace, entity, **result)
                 plugin_handled = True
 
@@ -879,14 +885,21 @@ class State:
             # await self.AD.events.process_event(namespace, data)
             self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
 
+        self._record_state_revision(namespace, entity)
         return new_state
 
     def set_state_simple(self, namespace: str, entity_id: str, state: Any):
-        """Set state without any checks or triggering amy events, and only if the entity exists"""
-        if self.entity_exists(namespace, entity_id):
-            self.state[namespace][entity_id] = state
+        """Set state without triggering events, including newly recreated entities."""
+        if self.state.get(namespace) is None:
+            self.state[namespace] = {}
+        self.state[namespace][entity_id] = state
+        self._record_state_revision(namespace, entity_id)
 
-    async def set_namespace_state(self, namespace: str, state: dict[str, Any], persist: bool = False):
+    async def set_namespace_state(self, namespace: str, state: dict[str, Any] | None, persist: bool = False):
+        if state is None:
+            self.logger.warning("Refusing to set namespace '%s' to None", namespace)
+            return
+
         if persist:
             await self.add_persistent_namespace(namespace, writeback=ADWritebackType.safe)
             self.state[namespace].update(state)
@@ -896,20 +909,69 @@ class State:
                 case PersistentDict() as ns:
                     await self.remove_persistent_namespace(namespace, ns)
             self.state[namespace] = state
+        if hasattr(self, "_state_revisions"):
+            self._state_revisions.pop(namespace, None)
 
-    def update_namespace_state(self, namespace: str | list[str], state: dict):
+    def _record_state_revision(self, namespace: str, entity_id: str) -> None:
+        if not hasattr(self, "_state_revisions"):
+            self._state_revisions = {}
+        if not hasattr(self, "_state_revision"):
+            self._state_revision = 0
+        self._state_revision += 1
+        self._state_revisions.setdefault(namespace, {})[entity_id] = self._state_revision
+
+    def get_namespace_state_revisions(self, namespace: str) -> dict[str, int]:
+        if not hasattr(self, "_state_revisions"):
+            self._state_revisions = {}
+        return dict(self._state_revisions.setdefault(namespace, {}))
+
+    def update_namespace_state(
+        self,
+        namespace: str | list[str],
+        state: dict | None,
+        revisions: dict[str, int] | dict[str, dict[str, int]] | None = None,
+    ):
         """Uses the update method of dict
 
         If the namespace argument is a list, then the state is expected to be a dictionary with each
         """
+        if state is None:
+            self.logger.warning("Refusing to update namespace state with None")
+            return
+
         if isinstance(namespace, list):  # if its a list, meaning multiple namespaces to be updated
             for ns in namespace:
                 if s := state.get(ns):
-                    self.state[ns].update(s)
+                    ns_revisions = revisions.get(ns) if isinstance(revisions, dict) else None
+                    self._update_namespace_state_single(ns, s, ns_revisions)
                 else:
                     self.logger.warning(f"Attempted to update namespace without data: {ns}")
         else:
-            self.state[namespace].update(state)
+            self._update_namespace_state_single(
+                namespace,
+                state,
+                revisions if isinstance(revisions, dict) else None,
+            )
+
+    def _update_namespace_state_single(
+        self,
+        namespace: str,
+        state: dict,
+        revisions: dict[str, int] | None,
+    ) -> None:
+        if self.state.get(namespace) is None:
+            self.state[namespace] = {}
+
+        if not hasattr(self, "_state_revisions"):
+            self._state_revisions = {}
+        current_revisions = self._state_revisions.setdefault(namespace, {})
+        for entity_id, entity_state in state.items():
+            if revisions is not None:
+                baseline = revisions.get(entity_id)
+                current = current_revisions.get(entity_id)
+                if current != baseline:
+                    continue
+            self.state[namespace][entity_id] = entity_state
 
     async def save_namespace(self, namespace: str) -> bool:
         match self.state.get(namespace):

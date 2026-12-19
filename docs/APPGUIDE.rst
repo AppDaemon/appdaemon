@@ -2330,12 +2330,12 @@ AppDaemon's command line. e.g.:
 
 .. code:: bash
 
-    $ apprun -s "2018-23-27 16:30:00"
+    $ apprun -s "2018-12-27 16:30:00"
     ...
     2018-12-27 09:31:20.794106 INFO     AppDaemon  App initialization complete
-    2018-23-27 16:30:00.000000 INFO     AppDaemon  Starting time travel ...
-    2018-23-27 16:30:00:50.000000 INFO     AppDaemon  Setting clocks to 2018-23-27 16:30:00
-    2018-23-27 16:30:00.000000 INFO     AppDaemon  Time displacement factor 1.0
+    2018-12-27 16:30:00.000000 INFO     AppDaemon  Starting time travel ...
+    2018-12-27 16:30:00:50.000000 INFO     AppDaemon  Setting clocks to 2018-12-27 16:30:00
+    2018-12-27 16:30:00.000000 INFO     AppDaemon  Time displacement factor 1.0
     ...
 
 Note the timestamps in the log - AppDaemon believes it is now just

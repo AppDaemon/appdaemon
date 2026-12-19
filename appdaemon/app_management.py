@@ -337,7 +337,7 @@ class AppManagement:
 
     def get_app_instance(self, name: str, id: str):
         match self.objects.get(name):
-            case ManagedObject(type="app", object=obj, id=str(oid)) if oid == id:
+            case ManagedObject(type="app", object=obj, id=str(oid), running=True) if oid == id:
                 return obj
 
     def get_app_pin(self, name: str) -> bool:
@@ -514,6 +514,7 @@ class AppManagement:
             return
 
         try:
+            self.objects[app_name].running = True
             await self.initialize_app(app_name)
         except Exception as e:
             self.logger.warning(f"App '{app_name}' failed to start")
