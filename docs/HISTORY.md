@@ -19,6 +19,7 @@
 - Fixed an issue where a native crash (SIGSEGV/SIGBUS) hangs AppDaemon at 100% CPU instead of exiting
 - Fixed an issue where Umlauts/non-ASCII characters corrupted in app log output
 - Fixed an issue that could cause a retry loop for SMB mounted files
+- Fixed an issue where listen_log requires log parameter instead of defaulting
 
 **Breaking Changes**
 

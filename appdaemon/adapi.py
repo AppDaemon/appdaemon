@@ -367,7 +367,7 @@ class ADAPI:
         pin: bool | None = None,
         pin_thread: int | None = None,
         **kwargs,
-    ) -> list[str] | None:
+    ) -> list[str]:
         """Register a callback for whenever an app logs a message.
 
         Args:
@@ -386,12 +386,13 @@ class ADAPI:
             **kwargs (optional): One or more keyword arguments to supply to the callback.
 
         Returns:
-            A handle that can be used to cancel the callback.
+            A list of handles, one for each logging level at or above the requested level. Pass this list to
+            :meth:`cancel_listen_log` to cancel all callbacks.
 
         Examples:
             Listen to all ``WARNING`` log messages of the system.
 
-            >>> self.handle = self.listen_log(self.cb, "WARNING")
+            >>> self.handles = self.listen_log(self.cb, "WARNING")
 
             Sample callback:
 
@@ -418,17 +419,17 @@ class ADAPI:
         )
 
     @sync_decorator
-    async def cancel_listen_log(self, handle: str) -> None:
-        """Cancels the log callback for the App.
+    async def cancel_listen_log(self, handle: str | list[str]) -> None:
+        """Cancels one or more log callbacks for the App.
 
         Args:
-            handle: The handle returned when the `listen_log` call was made.
+            handle: A handle or list of handles returned by `listen_log`.
 
         Returns:
-            Boolean.
+            None.
 
         Examples:
-              >>> self.cancel_listen_log(handle)
+              >>> self.cancel_listen_log(handles)
 
         """
         self.logger.debug("Canceling listen_log for %s", self.name)
