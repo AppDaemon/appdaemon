@@ -1,6 +1,6 @@
 # Change Log
 
-## 4.6.0
+## 4.6.0 - Fix Issues Backlog
 
 **Features**
 
@@ -8,6 +8,7 @@
 - Optimization of the file dependency graph
 - Load apps added in new directories without restarting AppDaemon
 - Allow objects in listener and scheduled callback keyword arguments
+- Added automated release script
 
 **Fixes**
 
