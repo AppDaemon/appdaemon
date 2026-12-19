@@ -1,4 +1,5 @@
 import asyncio
+import logging as stdlib_logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,7 +9,6 @@ from appdaemon.logging import Logging
 pytestmark = [
     pytest.mark.ci,
     pytest.mark.unit,
-    pytest.mark.asyncio,
 ]
 
 
@@ -26,6 +26,7 @@ def _make_logging() -> Logging:
     return logging
 
 
+@pytest.mark.asyncio
 async def test_listen_log_defaults_to_all_log_types_and_preserves_explicit_filter():
     logging = _make_logging()
 
@@ -57,3 +58,21 @@ async def test_listen_log_defaults_to_all_log_types_and_preserves_explicit_filte
         "main_log",
         "all_logs",
     ]
+
+
+def test_log_subscription_handler_accepts_debug_records():
+    logging = _make_logging()
+    logger = MagicMock()
+    logging.config = {
+        "main_log": {
+            "name": "main_log",
+            "logger": logger,
+            "formatter": MagicMock(),
+        }
+    }
+    logging.AD.module_debug.root = {}
+
+    logging.register_ad(logging.AD)
+
+    subscription_handler = logger.addHandler.call_args.args[0]
+    assert subscription_handler.level == stdlib_logging.NOTSET

@@ -25,6 +25,7 @@
 - Deleted apps are now correctly removed frm memory
 - run_every(), run_at_sunset(), run_daily() now correctly honor constraints
 - Fixed a spurious warning when commenting out secrets files
+- Fixed an issue where listen_log never receives DEBUG messages
 
 **Breaking Changes**
 

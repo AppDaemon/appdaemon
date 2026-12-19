@@ -431,7 +431,7 @@ class Logging(metaclass=Singleton):
             if not self.is_alias(log):
                 lh = LogSubscriptionHandler(self.AD, log)
                 lh.setFormatter(self.config[log]["formatter"])
-                lh.setLevel(logging.INFO)
+                lh.setLevel(logging.NOTSET)
                 self.config[log]["logger"].addHandler(lh)
 
     # Logger Objects
