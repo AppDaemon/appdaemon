@@ -1,5 +1,6 @@
 """Tests for the HassPlugin startup sequence."""
 
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -69,6 +70,42 @@ async def test_set_namespace_state_rejects_none():
     await state.set_namespace_state("default", None)
 
     assert state.state["default"] == {"light.test": {"state": "on"}}
+
+
+@pytest.mark.asyncio
+async def test_set_state_does_not_cache_home_assistant_state_metadata():
+    state = object.__new__(State)
+    state.logger = MagicMock()
+    state.state = {
+        "default": {
+            "sensor.test": {
+                "entity_id": "sensor.test",
+                "state": "old",
+                "attributes": {},
+            }
+        }
+    }
+    state._state_revision = 0
+    state._state_revisions = {"default": {}}
+    state.AD = MagicMock()
+    state.AD.tz = timezone.utc
+    state.AD.sched.get_now = AsyncMock(return_value=datetime.now(timezone.utc))
+    state.AD.plugins.get_plugin_object.return_value.set_plugin_state = AsyncMock(
+        return_value={
+            "entity_id": "sensor.test",
+            "state": "a",
+            "attributes": {"x": 1},
+            "last_changed": "2026-12-18T00:00:00+00:00",
+            "last_updated": "2026-12-18T00:00:00+00:00",
+            "last_reported": "2026-12-18T00:00:00+00:00",
+            "context": {"id": "123", "parent_id": None, "user_id": None},
+        }
+    )
+
+    cached = await state.set_state("test", "default", "sensor.test", state="a", attributes={"x": 1})
+
+    assert cached["attributes"] == {"x": 1}
+    assert state.state["default"]["sensor.test"]["attributes"] == {"x": 1}
 
 
 def test_update_namespace_state_recovers_none_and_rejects_none():

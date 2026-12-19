@@ -864,8 +864,8 @@ class State:
                 attributes=new_state["attributes"],
             )
             if result is not None:
-                if "entity_id" in result:
-                    result.pop("entity_id")
+                for key in ("entity_id", "last_changed", "last_updated", "last_reported", "context"):
+                    result.pop(key, None)
                 self.state[namespace][entity] = self.parse_state(namespace, entity, **result)
                 plugin_handled = True
 
