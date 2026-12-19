@@ -39,7 +39,6 @@
 - Clean up app registrations when initialization fails so retries can register them again
 - Fix Windows CP1252 locale raises UnicodeDecodeError when loading UTF-8 YAML config
 
-
 **Breaking Changes**
 
 - AppDaemon no longer supports versions of Python prior to 3.11. This is in line with other packages, and allows us to keep the code base up to date and current with the latest developments

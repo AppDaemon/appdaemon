@@ -1,3 +1,4 @@
+import importlib.util
 import subprocess
 import warnings
 from pathlib import Path
@@ -5,7 +6,11 @@ from unittest.mock import Mock
 
 import pytest
 import requests
-from scripts import create_release
+
+spec = importlib.util.spec_from_file_location("create_release", Path(__file__).resolve().parents[2] / "scripts" / "create_release.py")
+assert spec is not None and spec.loader is not None
+create_release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(create_release)
 
 
 @pytest.mark.parametrize("bot_login", ["dependabot[bot]", "dependabot-preview[bot]"])
