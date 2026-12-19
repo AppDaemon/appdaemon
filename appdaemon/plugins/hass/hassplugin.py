@@ -890,32 +890,28 @@ class HassPlugin(PluginBase):
             case _:
                 return  # websocket_send_json will log warnings if something happens on the AD side
 
-    @warning_decorator(error_text="Unexpected error setting state")
     async def set_plugin_state(
         self,
         namespace: str,
         entity_id: str,
         state: Any | None = None,
         attributes: Any | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         self.logger.debug("set_plugin_state() %s %s %s %s", namespace, entity_id, state, attributes)
 
         # if we get a request for not our namespace something has gone very wrong
         assert namespace == self.namespace
 
-        @warning_decorator(error_text=f"Error setting state for {entity_id}")
-        async def safe_set_state(self: "HassPlugin"):
-            return await self.http_method("post", f"api/states/{entity_id}", state=state, attributes=attributes)
-
-        resp = await safe_set_state(self)
+        resp = await self.http_method("post", f"api/states/{entity_id}", state=state, attributes=attributes)
         match resp:
-            case ClientResponseError(message=str(msg)):
-                self.logger.error("Error setting state: %s", msg)
-                return None
+            case ClientResponseError() as error:
+                raise error
             case dict():
                 return resp
+            case None:
+                raise HassConnectionError(f"Unable to set state for {entity_id}: no usable response from Home Assistant")
             case _:
-                return None
+                raise ValueError(f"Unexpected response setting state for {entity_id}: {resp!r}")
 
     @warning_decorator(error_text="Unexpected error getting state")
     async def get_plugin_state(

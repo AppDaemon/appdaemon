@@ -842,16 +842,11 @@ class State:
         self.logger.debug("Old state: %s", old_state)
         self.logger.debug("New state: %s", new_state)
 
-        if not self.entity_exists(namespace, entity):
-            await self.add_entity(namespace, entity, new_state.get("state"), new_state.get("attributes"))
-            if not _silent:
-                self.logger.info("%s: Entity %s created in namespace: %s", name, entity, namespace)
-
         # Fire the plugin's state update if it has one
 
         plugin = self.AD.plugins.get_plugin_object(namespace)
 
-        plugin_handled = False
+        result = None
         set_plugin_state: Callable[..., Awaitable[dict[str, Any] | None]] | None
         if (set_plugin_state := getattr(plugin, "set_plugin_state", None)) is not None:
             # We assume that the state change will come back to us via the plugin
@@ -863,13 +858,17 @@ class State:
                 state=new_state["state"],
                 attributes=new_state["attributes"],
             )
-            if result is not None:
-                for key in ("entity_id", "last_changed", "last_updated", "last_reported", "context"):
-                    result.pop(key, None)
-                self.state[namespace][entity] = self.parse_state(namespace, entity, **result)
-                plugin_handled = True
 
-        if not plugin_handled:
+        if not self.entity_exists(namespace, entity):
+            await self.add_entity(namespace, entity, new_state.get("state"), new_state.get("attributes"))
+            if not _silent:
+                self.logger.info("%s: Entity %s created in namespace: %s", name, entity, namespace)
+
+        if result is not None:
+            for key in ("entity_id", "last_changed", "last_updated", "last_reported", "context"):
+                result.pop(key, None)
+            self.state[namespace][entity] = self.parse_state(namespace, entity, **result)
+        else:
             # Set the state locally
             self.state[namespace][entity] = new_state
             # Fire the event locally

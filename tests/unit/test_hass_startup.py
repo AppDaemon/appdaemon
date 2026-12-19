@@ -1,13 +1,20 @@
 """Tests for the HassPlugin startup sequence."""
 
-from datetime import datetime, timezone
+import asyncio
+import threading
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError
+from appdaemon.adapi import ADAPI
 from appdaemon.models.config.plugin import HASSConfig
+from appdaemon.plugins.hass.exceptions import HassConnectionError
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.state import State
 from pydantic import ValidationError
+from yarl import URL
 
 pytestmark = [
     pytest.mark.ci,
@@ -101,8 +108,8 @@ async def test_set_state_does_not_cache_home_assistant_state_metadata():
     state._state_revision = 0
     state._state_revisions = {"default": {}}
     state.AD = MagicMock()
-    state.AD.tz = timezone.utc
-    state.AD.sched.get_now = AsyncMock(return_value=datetime.now(timezone.utc))
+    state.AD.tz = UTC
+    state.AD.sched.get_now = AsyncMock(return_value=datetime.now(UTC))
     state.AD.plugins.get_plugin_object.return_value.set_plugin_state = AsyncMock(
         return_value={
             "entity_id": "sensor.test",
@@ -119,6 +126,105 @@ async def test_set_state_does_not_cache_home_assistant_state_metadata():
 
     assert cached["attributes"] == {"x": 1}
     assert state.state["default"]["sensor.test"]["attributes"] == {"x": 1}
+
+
+def make_hass_state_context(existing):
+    ad = MagicMock()
+    ad.loop = asyncio.get_running_loop()
+    ad.main_thread_id = threading.get_ident()
+    ad.tz = UTC
+    ad.config.internal_function_timeout = 5
+    ad.sched.get_now = AsyncMock(return_value=datetime.now(UTC))
+    ad.events.process_event = AsyncMock()
+
+    plugin = object.__new__(HassPlugin)
+    plugin.AD = ad
+    plugin.logger = MagicMock()
+    plugin.error = MagicMock()
+    plugin.config = SimpleNamespace(namespace="default", ha_url=URL("http://homeassistant"))
+    plugin.connect_event = asyncio.Event()
+    plugin.connect_event.set()
+    plugin.update_perf = MagicMock()
+    plugin.session = MagicMock()
+    response = MagicMock()
+    plugin.session.post.return_value.__aenter__.return_value = response
+    response.url = URL("http://homeassistant/api/states/sensor.test")
+    response.content_length = 0
+    response.content_type = "application/json"
+    response.method = "POST"
+
+    state = object.__new__(State)
+    state.AD = ad
+    state.logger = MagicMock()
+    state.state = {"default": {}}
+    if existing:
+        state.state["default"]["sensor.test"] = {"state": "old", "attributes": {}}
+    state._state_revision = 0
+    state._state_revisions = {"default": {}}
+    ad.state = state
+    ad.plugins.get_plugin_object.return_value = plugin
+    app = SimpleNamespace(AD=ad, name="test", namespace="default")
+    return app, plugin, response, state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("sync_caller", [False, True])
+async def test_set_state_propagates_home_assistant_rejection(existing, sync_caller):
+    app, _plugin, response, state = make_hass_state_context(existing)
+    error = ClientResponseError(MagicMock(real_url=response.url), (), status=400, message="Bad Request")
+    response.raise_for_status.side_effect = error
+
+    with pytest.raises(ClientResponseError) as exc_info:
+        if sync_caller:
+            await asyncio.to_thread(ADAPI.set_state, app, "sensor.test", state=0.0, check_existence=False)
+        else:
+            await ADAPI.set_state(app, "sensor.test", state=0.0, check_existence=False)
+
+    assert exc_info.value is error
+    assert state.state["default"] == (
+        {"sensor.test": {"state": "old", "attributes": {}}} if existing else {}
+    )
+    assert state._state_revision == 0
+    await asyncio.sleep(0)
+    app.AD.events.process_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["disconnected", "timeout", "unexpected_response"])
+async def test_set_state_reports_home_assistant_failures(failure):
+    app, plugin, response, state = make_hass_state_context(existing=True)
+    if failure == "disconnected":
+        plugin.connect_event.clear()
+    elif failure == "timeout":
+        plugin.session.post.side_effect = TimeoutError
+    else:
+        response.json = AsyncMock(return_value=["unexpected"])
+
+    exception = ValueError if failure == "unexpected_response" else HassConnectionError
+    with pytest.raises(exception, match="sensor.test"):
+        await ADAPI.set_state(app, "sensor.test", state="new", check_existence=False)
+
+    assert state.state["default"]["sensor.test"]["state"] == "old"
+    if failure == "disconnected":
+        plugin.session.post.assert_not_called()
+    await asyncio.sleep(0)
+    app.AD.events.process_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [0, 0.0, False])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_set_state_sends_falsy_values_to_home_assistant(value, existing):
+    app, plugin, response, state = make_hass_state_context(existing)
+    response.json = AsyncMock(return_value={"entity_id": "sensor.test", "state": value, "attributes": {}})
+
+    result = await ADAPI.set_state(app, "sensor.test", state=value, check_existence=False)
+
+    sent = plugin.session.post.call_args.kwargs["json"]["state"]
+    assert sent == value and type(sent) is type(value)
+    assert result["state"] == value and type(result["state"]) is type(value)
+    assert state.state["default"]["sensor.test"]["state"] == value
 
 
 def test_update_namespace_state_recovers_none_and_rejects_none():

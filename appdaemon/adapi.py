@@ -1779,6 +1779,11 @@ class ADAPI:
         Returns:
             A dictionary that represents the new state of the updated entity.
 
+        Raises:
+            aiohttp.ClientResponseError: If Home Assistant rejects the state update.
+            appdaemon.plugins.hass.exceptions.HassConnectionError: If Home Assistant provides no usable response.
+            ValueError: If Home Assistant returns an unexpected response.
+
         Examples:
             Update the state of an entity.
 
