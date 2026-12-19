@@ -165,10 +165,13 @@ class Scheduler:
         random_end: timedelta | None = None,
         pin: bool | None = None,
         pin_thread: int | None = None,
+        callback_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> str:
         interval = interval if interval is not None else timedelta()
         offset = offset if offset is not None else timedelta()
+        if callback_kwargs is not None:
+            kwargs.update(callback_kwargs)
 
         assert isinstance(aware_dt, datetime), "aware_dt must be a datetime object"
         assert aware_dt.tzinfo is not None, "aware_dt must be timezone aware"

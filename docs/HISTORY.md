@@ -26,6 +26,7 @@
 - run_every(), run_at_sunset(), run_daily() now correctly honor constraints
 - Fixed a spurious warning when commenting out secrets files
 - Fixed an issue where listen_log never receives DEBUG messages
+- Fixed scheduler callback keyword arguments being nested instead of passed through
 
 **Breaking Changes**
 

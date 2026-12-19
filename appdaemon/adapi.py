@@ -2830,7 +2830,7 @@ class ADAPI:
             name=self.name,
             aware_dt=exec_time,
             callback=sched_func,
-            kwargs=kwargs,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -2981,7 +2981,18 @@ class ADAPI:
 
                 now = await self.get_now()  # type: ignore
                 _, offset = parse.resolve_time_str(start_str, now=now, location=self.AD.sched.location)
-                func = functools.partial(func, *args, repeat=True, offset=offset)
+                # These are callback kwargs for run_at, but scheduler options for run_at_sunrise/sunset.
+                callback_only = {key: kwargs.pop(key) for key in ("offset", "repeat") if key in kwargs}
+                if callback_only:
+                    callback = functools.partial(callback, **callback_only)
+                func = functools.partial(func, callback, *args, repeat=True, offset=offset)
+                return await func(
+                    random_start=random_start_td,
+                    random_end=random_end_td,
+                    pin=pin,
+                    pin_thread=pin_thread,
+                    **kwargs,
+                )
             case _:
                 # For run_at, always schedule for the next occurrence (today=False)
                 # This ensures that times in the past are scheduled for tomorrow
@@ -3000,7 +3011,7 @@ class ADAPI:
             random_end=random_end_td,
             pin=pin,
             pin_thread=pin_thread,
-            kwargs=kwargs,
+            callback_kwargs=kwargs,
         )
         return await func()  # type: ignore
 
@@ -3329,7 +3340,7 @@ class ADAPI:
             callback=functools.partial(callback, *args),
             repeat=True,
             interval=interval,
-            kwargs=kwargs,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -3407,7 +3418,7 @@ class ADAPI:
             repeat=repeat,
             type_="next_setting",
             offset=offset_td,
-            kwargs=kwargs,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -3484,7 +3495,7 @@ class ADAPI:
             repeat=repeat,
             type_="next_rising",
             offset=offset_td,
-            kwargs=kwargs,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,

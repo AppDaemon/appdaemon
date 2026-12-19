@@ -1,5 +1,22 @@
+import asyncio
+
 from appdaemon.adapi import ADAPI
+from appdaemon.plugins.hass.hassapi import Hass
 from appdaemon.utils.str import format_timedelta
+
+
+class ConstraintSchedulerTestApp(ADAPI):
+    constrain_input_boolean = Hass.constrain_input_boolean
+
+    async def initialize(self):
+        await self.add_entity("input_boolean.scheduler_test", state="off")
+        self.constraints.append("constrain_input_boolean")
+        self.execute_event = asyncio.Event()
+        self.callback_kwargs = None
+
+    async def scheduled_callback(self, **kwargs):
+        self.callback_kwargs = kwargs
+        self.execute_event.set()
 
 
 class RunInTestApp(ADAPI):

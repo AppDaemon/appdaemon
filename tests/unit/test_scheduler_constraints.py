@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,7 +15,7 @@ async def test_run_every_passes_constraint_kwargs_to_scheduler():
     api.AD = SimpleNamespace(
         sched=SimpleNamespace(
             get_next_period=AsyncMock(
-                return_value=datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+                return_value=datetime(2026, 1, 1, 12, tzinfo=UTC)
             ),
             insert_schedule=AsyncMock(return_value="handle"),
         )
@@ -32,7 +32,7 @@ async def test_run_every_passes_constraint_kwargs_to_scheduler():
 
     assert handle == "handle"
     call = api.AD.sched.insert_schedule.await_args
-    assert call.kwargs["kwargs"] == {
+    assert call.kwargs["callback_kwargs"] == {
         "constrain_input_boolean": "input_boolean.test",
         "msg": "callback payload",
     }
