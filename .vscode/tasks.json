@@ -34,6 +34,29 @@
                 },
         },
         {
+            "label": "Create Release",
+            "detail": "Releases the current version",
+            "type": "process",
+            "problemMatcher": [],
+            "command": "uv",
+            "args": ["run", "--quiet", "scripts/create_release.py"],
+            "options": {
+                "cwd": "${workspaceFolder}",
+                "env": {
+                    "GH_TOKEN": "${input:githubToken}"
+                }
+            },
+            "presentation":
+                {
+                    "echo": true,
+                    "reveal": "always",
+                    "focus": false,
+                    "panel": "shared",
+                    "showReuseMessage": true,
+                    "clear": true
+                },
+        },
+        {
             "label": "Build Docker Image",
             "detail": "Builds the Docker image for the application",
             "dependsOn": "Build Package",
@@ -222,6 +245,12 @@
             "id": "tagName",
             "description": "Name of the image tag",
             "type": "promptString"
+        },
+        {
+            "id": "githubToken",
+            "type": "promptString",
+            "description": "GitHub token",
+            "password": true
         }
     ]
 }
