@@ -3032,7 +3032,10 @@ class ADAPI:
         pin_thread: int | None = None,
         **kwargs,
     ) -> str:
-        """Run a function at the same time every day.
+        """Run a function at the same local wall-clock time every day.
+
+        Wall-clock schedules automatically preserve local time across Daylight Saving Time (DST) transitions.
+        For fixed elapsed-time intervals (e.g., every 86,400 seconds regardless of DST), use :meth:`run_every`.
 
         Args:
             callback: Function that will be called every day at the specified time. It must conform to the standard
@@ -3093,25 +3096,26 @@ class ADAPI:
                 now = await self.get_now()  # type: ignore
                 _, offset = parse.resolve_time_str(start_str, now=now, location=self.AD.sched.location)
                 func = functools.partial(func, callback, *args, repeat=True, offset=offset)
+                return await func(
+                    random_start=random_start,
+                    random_end=random_end,
+                    pin=pin,
+                    pin_thread=pin_thread,
+                    **kwargs,
+                )
             case _:
-                func = functools.partial(
-                    self.run_every,
+                return await self._run_periodic(
                     callback,
                     start,
-                    timedelta(days=1).total_seconds(),
+                    timedelta(days=1),
+                    "daily",
                     *args,
-                )  # fmt: skip
-
-        # Add additional kwargs here
-        func = functools.partial(
-            func,
-            random_start=random_start,
-            random_end=random_end,
-            pin=pin,
-            pin_thread=pin_thread,
-            **kwargs
-        )  # fmt: skip
-        return await func()  # type: ignore
+                    random_start=random_start,
+                    random_end=random_end,
+                    pin=pin,
+                    pin_thread=pin_thread,
+                    **kwargs,
+                )
 
     @sync_decorator
     async def run_hourly(
@@ -3329,12 +3333,41 @@ class ADAPI:
                     def timed_callback(self, **kwargs): ...  # example callback
 
         """
+        return await self._run_periodic(
+            callback,
+            start,
+            interval,
+            None,
+            *args,
+            random_start=random_start,
+            random_end=random_end,
+            pin=pin,
+            pin_thread=pin_thread,
+            **kwargs,
+        )
+
+    async def _run_periodic(
+        self,
+        callback: Callable,
+        start: str | dt.time | dt.datetime | None,
+        interval: TimeDeltaLike,
+        schedule_type: str | None,
+        /,
+        *args,
+        random_start: TimeDeltaLike | None = None,
+        random_end: TimeDeltaLike | None = None,
+        pin: bool | None = None,
+        pin_thread: int | None = None,
+        **kwargs,
+    ) -> str:
+        """Shared implementation for periodic repeating schedules (`run_every` and `run_daily`)."""
         interval = parse.parse_timedelta(interval)
         next_period = await self.AD.sched.get_next_period(interval, start)
 
         self.logger.debug(
-            "Registering %s for run_every in %s intervals, starting %s",
-            callback.__name__,
+            "Registering %s for %s in %s intervals, starting %s",
+            getattr(callback, "__name__", repr(callback)),
+            "run_daily" if schedule_type == "daily" else "run_every",
             format_seconds(interval),
             next_period,
         )
@@ -3344,6 +3377,7 @@ class ADAPI:
             aware_dt=next_period,
             callback=functools.partial(callback, *args),
             repeat=True,
+            type_=schedule_type,
             interval=interval,
             callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),

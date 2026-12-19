@@ -12,6 +12,8 @@
 **Fixes**
 
 - Fix ARM64 Docker startup on hosts with 16 KiB pages
+- `run_daily` schedules now advance in local wall-clock time so they do not drift by the DST offset across Daylight Saving Time transitions (#2681)
+- Time-travel mode: `Scheduler.get_now(tz)` now honors the requested timezone, DST offset tracking initializes from simulated time, and `last_fired` tracks real wall-clock time so DST detection and sleep kicks work accurately during time travel
 - Fix persistent namespaces on Python 3.13+
 - Dashboard security fix - contributed by [Peter](https://github.com/p-w)
 - Keep the next log line after a "Previous message repeated" notice
