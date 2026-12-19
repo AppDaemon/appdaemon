@@ -953,8 +953,6 @@ class AppManagement:
         """
         assert threading.current_thread().name.startswith("ThreadPool")
         raw_cfg = read_config_file(file, app_config=True)
-        if not bool(raw_cfg):
-            self.logger.warning(f"Loaded an empty config file: {file.relative_to(self.AD.app_dir.parent)}")
         config_model = AllAppConfig.model_validate(raw_cfg)
         return config_model
 

@@ -24,6 +24,7 @@
 - Fixed an issue where listen_log requires log parameter instead of defaulting
 - Deleted apps are now correctly removed frm memory
 - run_every(), run_at_sunset(), run_daily() now correctly honor constraints
+- Fixed a spurious warning when commenting out secrets files
 
 **Breaking Changes**
 
