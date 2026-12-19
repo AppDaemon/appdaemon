@@ -262,7 +262,14 @@ class HassPlugin(PluginBase):
             # Services registered while Home Assistant was starting are missing from the list fetched on connect
             await self.get_hass_services()
 
-        await self.notify_plugin_started(meta=await self.get_hass_config(), state=await self.get_complete_state())
+        meta = await self.get_hass_config()
+        state = await self.get_complete_state()
+        if state is None:
+            self.logger.warning("Failed to get Home Assistant state during initialization; reconnecting")
+            await self.ws.close()
+            return
+
+        await self.notify_plugin_started(meta=meta, state=state)
         self.first_time = False
 
         self.logger.info(f"Completed initialization in {self.time_str()}")

@@ -12,6 +12,7 @@
 - Fix persistent namespaces on Python 3.13+
 - Dashboard security fix - contributed by [Peter](https://github.com/p-w)
 - Keep the next log line after a "Previous message repeated" notice
+- Retry connection if initial state cannot be read
 
 **Breaking Changes**
 
@@ -20,7 +21,6 @@
 **Changes in Behavior**
 
 - GitHub issues and pull requests are no longer automatically marked or closed as stale.
-
 
 ## 4.5.16 (2026-11-13)
 

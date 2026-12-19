@@ -145,7 +145,7 @@ class PluginBase(abc.ABC):
         raise NotImplementedError
 
     @warning_decorator(error_text="Unexpected error during notify_plugin_started()")
-    async def notify_plugin_started(self, meta: dict, state: dict):
+    async def notify_plugin_started(self, meta: dict, state: dict | None):
         """Notifys the AD internals that the plugin has started
 
         - sets the namespace state in self.AD.state
@@ -159,6 +159,9 @@ class PluginBase(abc.ABC):
         """
         if self.AD.stopping:
             return  # return early if stopping
+        if state is None:
+            self.logger.warning("Plugin %s returned no state during startup; not starting plugin", self.name)
+            return
 
         await self.AD.plugins.refresh_update_time(self.name)
         self.AD.plugins.process_meta(meta, self.name)

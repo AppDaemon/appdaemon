@@ -886,7 +886,11 @@ class State:
         if self.entity_exists(namespace, entity_id):
             self.state[namespace][entity_id] = state
 
-    async def set_namespace_state(self, namespace: str, state: dict[str, Any], persist: bool = False):
+    async def set_namespace_state(self, namespace: str, state: dict[str, Any] | None, persist: bool = False):
+        if state is None:
+            self.logger.warning("Refusing to set namespace '%s' to None", namespace)
+            return
+
         if persist:
             await self.add_persistent_namespace(namespace, writeback=ADWritebackType.safe)
             self.state[namespace].update(state)
@@ -897,19 +901,29 @@ class State:
                     await self.remove_persistent_namespace(namespace, ns)
             self.state[namespace] = state
 
-    def update_namespace_state(self, namespace: str | list[str], state: dict):
+    def update_namespace_state(self, namespace: str | list[str], state: dict | None):
         """Uses the update method of dict
 
         If the namespace argument is a list, then the state is expected to be a dictionary with each
         """
+        if state is None:
+            self.logger.warning("Refusing to update namespace state with None")
+            return
+
         if isinstance(namespace, list):  # if its a list, meaning multiple namespaces to be updated
             for ns in namespace:
                 if s := state.get(ns):
-                    self.state[ns].update(s)
+                    if self.state.get(ns) is None:
+                        self.state[ns] = s
+                    else:
+                        self.state[ns].update(s)
                 else:
                     self.logger.warning(f"Attempted to update namespace without data: {ns}")
         else:
-            self.state[namespace].update(state)
+            if self.state.get(namespace) is None:
+                self.state[namespace] = state
+            else:
+                self.state[namespace].update(state)
 
     async def save_namespace(self, namespace: str) -> bool:
         match self.state.get(namespace):
