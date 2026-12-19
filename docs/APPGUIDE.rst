@@ -1464,6 +1464,22 @@ This, however, will return a `str` handle as expected:
     async def some_method(self):
         handle = await self.run_in(self.callback, delay=30)
 
+Entity methods can also return tasks in async callbacks. For example, await ``entity.get_state()`` and
+``entity.exists()`` to obtain their results. Do not await ``self.get_entity()`` or properties such as
+``entity.state``; these are synchronous.
+
+.. code:: python
+
+    async def some_method(self):
+        light = self.get_entity("light.kitchen")
+        if await light.exists():
+            state = await light.get_state()
+            if state == "on":
+                self.log("Kitchen light is on")
+
+Currently, ``entity.is_state()`` and ``entity.is_on()`` do not work correctly in async callbacks. Instead, await
+``entity.get_state()`` and compare the result as shown above. These helpers can still be used in synchronous callbacks.
+
 Async Advantages
 ~~~~~~~~~~~~~~~~
 

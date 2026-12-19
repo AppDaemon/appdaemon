@@ -66,6 +66,10 @@ exist, some methods will fail, but others will not. For example, ``get_state()``
 for an entity that doesn't exist will create it. This is useful for creating sensor entities that are available in Home
 Assistant.
 
+In async callbacks, some entity methods must be awaited, while properties remain synchronous. See
+`Async Pitfalls <APPGUIDE.html#async-pitfalls>`__ for examples and the current limitations of ``is_state()`` and
+``is_on()``.
+
 .. code:: python
 
     from appdaemon.adapi import ADAPI
