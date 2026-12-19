@@ -384,8 +384,17 @@ class ADMain:
     def signal_handlers(self, loop: asyncio.AbstractEventLoop):
         """Context manager for signal handler registration and cleanup."""
         registered_signals = []
+        handled_signals = (
+            getattr(signal, "SIGUSR1", None),
+            getattr(signal, "SIGUSR2", None),
+            getattr(signal, "SIGHUP", None),
+            getattr(signal, "SIGINT", None),
+            getattr(signal, "SIGTERM", None),
+        )
         try:
-            for sig in signal.Signals:
+            for sig in handled_signals:
+                if sig is None:
+                    continue
                 callback = functools.partial(self.handle_sig, sig)
                 try:
                     loop.add_signal_handler(sig.value, callback)
