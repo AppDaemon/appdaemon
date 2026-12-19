@@ -193,6 +193,12 @@ The TOML equivalent would look like this:
     module = "new"
     class = "NewApp"
 
+To disable an app, add ``disable: true`` to its YAML configuration (or
+``disable = true`` in TOML). AppDaemon stops a running app and its dependent
+apps when it detects the change; setting it to ``false`` enables automatic
+startup again. A disabled app can still be started explicitly using the
+``app/start`` service.
+
 When AppDaemon sees the above configuration, it will expect to find a
 class called ``NewApp`` defined in a module called ``new.py`` in the
 apps subdirectory. Apps can be placed at the root of the Apps directory

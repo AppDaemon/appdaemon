@@ -1,4 +1,5 @@
 import asyncio
+import os
 from pathlib import Path
 from shutil import copyfile
 
@@ -63,6 +64,103 @@ async def test_config_services_work_without_managed_app(
         assert yaml.safe_load(config.read_text())[APP_NAME] == {**app_config, "test_option": "edited", "disable": False}
         assert await call_app_service(ad, "remove", APP_NAME)
         assert not config.exists()
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.parametrize("change", ["config", "service"])
+@pytest.mark.asyncio(loop_scope="session")
+async def test_disabling_running_app_stops_dependents_and_reenabling_restores_them(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    source = tmp_path / "disable_transition_app.py"
+    copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+    config = tmp_path / "apps.yaml"
+    base = {"module": source.stem, "class": "HelloWorld"}
+    configs = {
+        APP_NAME: base.copy(),
+        DEPENDENCY: {**base, "dependencies": [APP_NAME]},
+        CREATED_APP: base.copy(),
+    }
+    config.write_text(yaml.safe_dump(configs))
+    initial = {name: {**cfg, "config_path": config} for name, cfg in configs.items()}
+
+    async with configured_appdaemon(app_cfgs=initial, extra_ad_cfg={"app_dir": tmp_path}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        assert all(apps.is_app_running(name) for name in configs)
+        independent = apps.get_app(CREATED_APP)
+        stop_order = []
+        original_stop = apps.stop_app
+
+        async def record_stop(app_name: str, *, delete: bool = False) -> bool:
+            stop_order.append(app_name)
+            return await original_stop(app_name, delete=delete)
+
+        monkeypatch.setattr(apps, "stop_app", record_stop)
+        async with apps.check_updates_lock:
+            mtime = apps.config_filecheck.mtimes[config]
+            if change == "config":
+                configs[APP_NAME]["disable"] = 1
+                config.write_text(yaml.safe_dump(configs))
+            else:
+                assert await call_app_service(ad, "disable", APP_NAME)
+            os.utime(config, (mtime + 1, mtime + 1))
+        await apps.check_app_updates()
+
+        assert stop_order == [DEPENDENCY, APP_NAME]
+        assert not apps.is_app_running(APP_NAME)
+        assert not apps.is_app_running(DEPENDENCY)
+        assert apps.is_app_running(CREATED_APP)
+        assert apps.get_app(CREATED_APP) is independent
+
+        async with apps.check_updates_lock:
+            mtime = apps.config_filecheck.mtimes[config]
+            if change == "config":
+                configs[APP_NAME]["disable"] = False
+                config.write_text(yaml.safe_dump(configs))
+            else:
+                assert await call_app_service(ad, "enable", APP_NAME)
+            os.utime(config, (mtime + 1, mtime + 1))
+        await apps.check_app_updates()
+
+        assert all(apps.is_app_running(name) for name in configs)
+        assert apps.get_app(CREATED_APP) is independent
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_editing_already_disabled_app_does_not_stop_manual_start(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "disable_manual_app.py"
+    copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+    config = tmp_path / "apps.yaml"
+    app_config = {"module": source.stem, "class": "HelloWorld", "disable": True}
+    config.write_text(yaml.safe_dump({APP_NAME: app_config}))
+
+    async with configured_appdaemon(
+        app_cfgs={APP_NAME: {**app_config, "config_path": config}},
+        extra_ad_cfg={"app_dir": tmp_path},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        assert not apps.is_app_running(APP_NAME)
+        assert await apps.create_app_object(APP_NAME) is not None
+        await apps.start_app(APP_NAME)
+        original = apps.get_app(APP_NAME)
+        async with apps.check_updates_lock:
+            mtime = apps.config_filecheck.mtimes[config]
+            config.write_text(yaml.safe_dump({APP_NAME: {**app_config, "option": "changed"}}))
+            os.utime(config, (mtime + 1, mtime + 1))
+        await apps.check_app_updates()
+        assert apps.is_app_running(APP_NAME)
+        assert apps.get_app(APP_NAME) is original
 
 
 @pytest.mark.ci

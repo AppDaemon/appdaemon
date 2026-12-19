@@ -897,6 +897,14 @@ class AppManagement:
                     self.stale_namespace_apps.add(name)
 
                 if cfg.disable:
+                    if (
+                        isinstance(cfg, AppConfig)
+                        and isinstance(previous_cfg, AppConfig)
+                        and not previous_cfg.disable
+                        and self.is_app_running(name)
+                    ):
+                        self.logger.info("App config disabled: %s", name)
+                        update_actions.apps.term.add(name)
                     continue
 
                 # New config found
