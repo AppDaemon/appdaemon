@@ -1,4 +1,4 @@
-"""Create a draft release and merge dev into master with ``uv run scripts/create_release.py``.
+"""Create a draft GitHub release with ``uv run scripts/create_release.py``.
 
 Provide a token with repository Contents read and write access when prompted,
 or set GH_TOKEN or GITHUB_TOKEN.
@@ -309,43 +309,6 @@ def create_draft_release(version: str, notes: str, release_commit: str, token: s
     return result["html_url"]
 
 
-def validate_merge_state(release_commit: str) -> None:
-    if validate_release_state() != release_commit:
-        raise ValueError("dev changed since release notes were generated.")
-    origin_master = git("ls-remote", "--heads", "origin", "refs/heads/master", timeout=30).split()
-    github_master = git("ls-remote", "--heads", REPOSITORY_URL, "refs/heads/master", timeout=30).split()
-    if len(origin_master) != 2 or origin_master != github_master:
-        raise ValueError("origin/master must match GitHub's master branch.")
-    try:
-        local_master = git("rev-parse", "--verify", "refs/heads/master^{commit}").strip()
-        git("merge-base", "--is-ancestor", local_master, origin_master[0])
-    except subprocess.CalledProcessError as exc:
-        raise ValueError("Local master must exist and be at or behind origin/master, without divergent commits.") from exc
-
-
-def merge_and_push_release(release_commit: str) -> None:
-    validate_merge_state(release_commit)
-    git("switch", "master")
-    try:
-        git("merge", "--ff-only", release_commit)
-        try:
-            git("push", "--no-follow-tags", "origin", "refs/heads/master:refs/heads/master", timeout=30)
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError("Push timed out and may have succeeded; local master was advanced. Check origin/master before retrying.") from exc
-        except subprocess.CalledProcessError as exc:
-            raise ValueError(f"Push failed: {exc.stderr.strip()}. Local master was advanced; check origin/master before retrying.") from exc
-    finally:
-        original_error = sys.exception()
-        try:
-            git("switch", "dev")
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as restore_exc:
-            restore_error = restore_exc.stderr if isinstance(restore_exc, subprocess.CalledProcessError) else restore_exc
-            if original_error is None:
-                raise ValueError(f"master was pushed, but switching back to dev failed: {restore_error}") from restore_exc
-            error = original_error.stderr if isinstance(original_error, subprocess.CalledProcessError) else original_error
-            raise ValueError(f"Merge or push failed: {error}; also failed to switch back to dev: {restore_error}") from original_error
-
-
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
@@ -363,14 +326,9 @@ def main(argv: list[str] | None = None):
         print(notes)
         if args.test:
             return
-        phase = "validate merge state"
-        validate_merge_state(release_commit)
         phase = "create draft release"
         url = create_draft_release(__version__, notes, release_commit, token)
         print(f"\nDraft release created: {url}", flush=True)
-        phase = "merge dev into master and push"
-        merge_and_push_release(release_commit)
-        print("Merged dev into master, pushed master, and returned to dev.")
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Unable to {phase}: Git failed: {exc.stderr.strip() or exc}") from exc
     except (OSError, ValueError, subprocess.TimeoutExpired, requests.RequestException) as exc:
