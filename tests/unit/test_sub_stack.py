@@ -1,3 +1,5 @@
+from unittest.mock import MagicMock
+
 import pytest
 from appdaemon.adapi import ADAPI
 
@@ -57,3 +59,50 @@ def test_multiple_placeholders_in_same_message():
     assert "__function__" not in result
     assert "__line__" not in result
     assert result.startswith("outer_caller at ")
+
+
+def test_log_unicode_preserved_when_ascii_encode_disabled():
+    api = object.__new__(ADAPI)
+    logger = MagicMock()
+
+    api._log(logger, "Österreich", ascii_encode=False)
+
+    logger.log.assert_called_once_with(
+        20,
+        "Österreich",
+        stack_info=False,
+        stacklevel=1,
+        extra={},
+    )
+
+
+def test_log_explicit_ascii_encode_replaces_unicode():
+    api = object.__new__(ADAPI)
+    logger = MagicMock()
+
+    api._log(logger, "Österreich", ascii_encode=True)
+
+    logger.log.assert_called_once_with(
+        20,
+        "?sterreich",
+        stack_info=False,
+        stacklevel=1,
+        extra={},
+    )
+
+
+def test_error_explicit_ascii_encode_false_overrides_config():
+    api = object.__new__(ADAPI)
+    api.err = MagicMock()
+    api.AD = MagicMock()
+    api.AD.config.ascii_encode = True
+
+    api.error("Österreich", ascii_encode=False)
+
+    api.err.log.assert_called_once_with(
+        20,
+        "Österreich",
+        stack_info=False,
+        stacklevel=1,
+        extra={},
+    )

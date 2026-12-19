@@ -17,6 +17,7 @@
 - Fixed an issue where A periodic HASS refresh can overwrite a newer state change and leave a recreated entity missing
 - Fixed an issue where set_state leaves last_changed, last_updated, last_reported and context in the cached attributes
 - Fixed an issue where a native crash (SIGSEGV/SIGBUS) hangs AppDaemon at 100% CPU instead of exiting
+- Fixed an issue where Umlauts/non-ASCII characters corrupted in app log output
 
 **Breaking Changes**
 

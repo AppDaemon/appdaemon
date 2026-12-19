@@ -230,7 +230,7 @@ class ADAPI:
         **kwargs,
     ) -> None:
         if ascii_encode:
-            msg = str(msg).encode("utf-8", "replace").decode("ascii", "replace")
+            msg = str(msg).encode("ascii", "replace").decode("ascii")
 
         match level:
             case str():
@@ -315,7 +315,7 @@ class ADAPI:
         msg: str,
         *args,
         level: str | int = "INFO",
-        ascii_encode: bool = True,
+        ascii_encode: bool | None = None,
         stack_info: bool = False,
         stacklevel: int = 1,
         extra: Mapping[str, object] | None = None,
@@ -350,7 +350,7 @@ class ADAPI:
             msg,
             level,
             *args,
-            ascii_encode=ascii_encode or self.AD.config.ascii_encode,
+            ascii_encode=self.AD.config.ascii_encode if ascii_encode is None else ascii_encode,
             stack_info=stack_info,
             stacklevel=stacklevel,
             extra=extra,
