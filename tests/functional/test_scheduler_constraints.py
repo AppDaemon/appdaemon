@@ -43,6 +43,9 @@ async def test_scheduler_callback_constraints_and_kwargs(
         }
         if method == "run_at" and args == ("sunset",):
             callback_kwargs.update({"offset": "callback offset", "repeat": "callback repeat"})
+        if method in ("run_daily", "run_every"):
+            callback_kwargs["type_"] = "daily" if method == "run_every" else "custom"
+            callback_kwargs["schedule_type"] = "callback value"
 
         handle = await schedule(app.scheduled_callback, *args, **callback_kwargs)
         entry = ad.sched.schedule[app_name][handle]
@@ -60,6 +63,9 @@ async def test_scheduler_callback_constraints_and_kwargs(
         assert app.callback_kwargs["kwargs"] == "ordinary keyword"
         assert app.callback_kwargs["callback_kwargs"] == "ordinary keyword too"
         assert "constrain_input_boolean" not in app.callback_kwargs
+        if method in ("run_daily", "run_every"):
+            assert app.callback_kwargs["type_"] == callback_kwargs["type_"]
+            assert app.callback_kwargs["schedule_type"] == callback_kwargs["schedule_type"]
         if method == "run_at" and args == ("sunset",):
             assert app.callback_kwargs["offset"] == "callback offset"
             assert app.callback_kwargs["repeat"] == "callback repeat"

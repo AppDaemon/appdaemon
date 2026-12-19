@@ -183,7 +183,7 @@ class Scheduler:
             local_basetime = parse.convert_to_tz(aware_dt, self.AD.tz).replace(tzinfo=None)
 
         pin_app, pin_thread = self.AD.threading.determine_thread(name, pin, pin_thread)
-        self.logger.debug("App '%s' scheduled on pinned thread", name, pin_app, pin_thread)
+        self.logger.debug("App '%s' scheduled with pin_app=%s, pin_thread=%s", name, pin_app, pin_thread)
 
         # Ensure that there's a dict available for this app name
         if name not in self.schedule:

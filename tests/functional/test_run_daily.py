@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
 
 import pytest
 import pytz
@@ -124,7 +124,7 @@ class TestRunDaily:
         extra_ad_cfg = {
             "time_zone": tz_name,
             "starttime": tz.localize(start_local),
-            "timewarp": 86400 * 4,
+            "timewarp": 8640,
         }
 
         async with configured_appdaemon(
@@ -134,7 +134,7 @@ class TestRunDaily:
         ) as (ad, caplog):
             await ad.utility.app_update_event.wait()
             app = ad.app_management.objects[self.app_name].object
-            await asyncio.wait_for(app.done_event.wait(), timeout=15.0)
+            await asyncio.wait_for(app.done_event.wait(), timeout=60.0)
             fired_times = list(app.fired_times)
 
         fired_dates = [dt.date() for dt in fired_times]

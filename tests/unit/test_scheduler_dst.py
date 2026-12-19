@@ -402,11 +402,11 @@ class TestRunDailyDST:
 
         daily_entry = sched.schedule["test_app"][daily_handle]
         assert daily_entry["type"] == "daily"
-        assert daily_entry["callback"].keywords == {"type_": "custom"}
+        assert daily_entry["kwargs"] == {"type_": "custom"}
 
         every_entry = sched.schedule["test_app"][every_handle]
         assert every_entry["type"] is None
-        assert every_entry["callback"].keywords == {"type_": "daily"}
+        assert every_entry["kwargs"] == {"type_": "daily"}
 
     async def test_restart_timer_daily_missing_local_basetime_raises(self) -> None:
         """A malformed daily entry missing local_basetime raises ValueError rather than drifting silently."""

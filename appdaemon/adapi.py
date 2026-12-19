@@ -3352,6 +3352,7 @@ class ADAPI:
         start: str | dt.time | dt.datetime | None,
         interval: TimeDeltaLike,
         schedule_type: str | None,
+        /,
         *args,
         random_start: TimeDeltaLike | None = None,
         random_end: TimeDeltaLike | None = None,
