@@ -306,7 +306,7 @@ class AppManagement:
 
     def get_app_instance(self, name: str, id: str):
         match self.objects.get(name):
-            case ManagedObject(type="app", object=obj, id=str(oid)) if oid == id:
+            case ManagedObject(type="app", object=obj, id=str(oid), running=True) if oid == id:
                 return obj
 
     def get_app_pin(self, name: str) -> bool:
@@ -1208,7 +1208,7 @@ class AppManagement:
 
         failed_to_stop = set()  # stores apps that had a problem terminating
         for app_name in stop_order:
-            successfully_stopped = await self.stop_app(app_name)
+            successfully_stopped = await self.stop_app(app_name, delete=True)
             if successfully_stopped:
                 self.logger.info("Stopped app '%s'", app_name)
                 if app_name in indirect_stops:
