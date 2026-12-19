@@ -27,6 +27,7 @@
 - Fixed a spurious warning when commenting out secrets files
 - Fixed an issue where listen_log never receives DEBUG messages
 - Fixed scheduler callback keyword arguments being nested instead of passed through
+- Restart MQTT-dependent apps after the broker reconnects
 
 **Breaking Changes**
 
