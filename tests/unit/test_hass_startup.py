@@ -82,3 +82,63 @@ def test_update_namespace_state_recovers_none_and_rejects_none():
 
     state.update_namespace_state("default", None)
     assert state.state["default"] == {"light.test": {"state": "on"}}
+
+
+def test_stale_snapshot_does_not_overwrite_newer_event():
+    state = object.__new__(State)
+    state.logger = MagicMock()
+    state.state = {"default": {"input_boolean.example_flag": {"state": "off"}}}
+    state._state_revision = 0
+    state._state_revisions = {"default": {}}
+
+    revisions = state.get_namespace_state_revisions("default")
+    state.set_state_simple(
+        "default",
+        "input_boolean.example_flag",
+        {"state": "on"},
+    )
+
+    state.update_namespace_state(
+        "default",
+        {"input_boolean.example_flag": {"state": "off"}},
+        revisions=revisions,
+    )
+
+    assert state.state["default"]["input_boolean.example_flag"]["state"] == "on"
+
+
+def test_set_state_simple_recreates_deleted_entity():
+    state = object.__new__(State)
+    state.logger = MagicMock()
+    state.state = {"default": {}}
+    state._state_revision = 0
+    state._state_revisions = {"default": {}}
+
+    state.set_state_simple(
+        "default",
+        "input_boolean.example_flag",
+        {"state": "on"},
+    )
+
+    assert state.state["default"]["input_boolean.example_flag"]["state"] == "on"
+
+
+@pytest.mark.asyncio
+async def test_stale_snapshot_does_not_recreate_deleted_entity():
+    state = object.__new__(State)
+    state.logger = MagicMock()
+    state.state = {"default": {"input_boolean.example_flag": {"state": "on"}}}
+    state._state_revision = 0
+    state._state_revisions = {"default": {}}
+    state.AD = MagicMock()
+
+    revisions = state.get_namespace_state_revisions("default")
+    await state.remove_entity_simple("default", "input_boolean.example_flag")
+
+    state.update_namespace_state(
+        "default",
+        {"input_boolean.example_flag": {"state": "on"}},
+        revisions=revisions,
+    )
+
+    assert "input_boolean.example_flag" not in state.state["default"]

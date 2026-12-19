@@ -13,6 +13,8 @@
 - Dashboard security fix - contributed by [Peter](https://github.com/p-w)
 - Keep the next log line after a "Previous message repeated" notice
 - Retry connection if initial state cannot be read
+- Fixed issue where one recurring callback becomes two after a HASS reconnect and an unchanged YAML rescan
+- Fixed an issue where A periodic HASS refresh can overwrite a newer state change and leave a recreated entity missing
 
 **Breaking Changes**
 

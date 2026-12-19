@@ -514,6 +514,15 @@ class PluginManagement:
             elapsed = await self.time_since_plugin_update(plugin.name)
             if elapsed > cfg.refresh_delay:
                 self.logger.debug(f"Refreshing {plugin.name}[{cfg.type}] state")
+                if cfg.namespaces:
+                    ns = [cfg.namespace] + cfg.namespaces
+                else:
+                    ns = cfg.namespace
+                revisions = (
+                    {namespace: self.AD.state.get_namespace_state_revisions(namespace) for namespace in ns}
+                    if isinstance(ns, list)
+                    else self.AD.state.get_namespace_state_revisions(ns)
+                )
                 try:
                     state = await asyncio.wait_for(
                         plugin.get_complete_state(),
@@ -533,11 +542,7 @@ class PluginManagement:
                     )
                 else:
                     if state is not None:
-                        if cfg.namespaces:
-                            ns = [cfg.namespace] + cfg.namespaces
-                        else:
-                            ns = cfg.namespace
-                        self.AD.state.update_namespace_state(ns, state)
+                        self.AD.state.update_namespace_state(ns, state, revisions=revisions)
                 finally:
                     await self.refresh_update_time(plugin.name)
 
