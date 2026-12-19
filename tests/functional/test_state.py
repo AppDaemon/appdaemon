@@ -237,3 +237,43 @@ class TestStateCallback:
         result = StateTestResult.from_caplog(caplog)
 
         assert result.init_callback_delay is not None
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_listener_timeout_does_not_block_scheduler(configured_appdaemon: ConfiguredAppDaemonFunc) -> None:
+    app_name = "timeout_test_app"
+    entity = "input_boolean.test_switch"
+    app_cfgs = {app_name: {"module": "hello", "class": "HelloWorld"}}
+
+    async with configured_appdaemon(app_cfgs=app_cfgs) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
+        app = ad.app_management.get_app(app_name)
+        await ad.state.add_entity("default", entity, "off", {})
+        expired_called = asyncio.Event()
+        persistent_called = asyncio.Event()
+        scheduled_called = asyncio.Event()
+
+        async def expired_callback(*args, **kwargs):
+            expired_called.set()
+
+        async def persistent_callback(*args, **kwargs):
+            persistent_called.set()
+
+        async def scheduled_callback(*args, **kwargs):
+            scheduled_called.set()
+
+        handle = await app.listen_state(expired_callback, entity, new="on", timeout=0.1)
+        timeout_handle = ad.callbacks.callbacks[app_name][handle]["kwargs"]["__timeout"]
+        await app.listen_state(persistent_callback, entity, new="on")
+        await app.run_in(scheduled_callback, 0.3)
+
+        await asyncio.wait_for(scheduled_called.wait(), timeout=3)
+        assert handle not in ad.callbacks.callbacks[app_name]
+        assert not ad.sched.timer_running(app_name, timeout_handle)
+
+        await ad.state.set_state(app_name, "default", entity, state="on")
+        await asyncio.wait_for(persistent_called.wait(), timeout=3)
+        assert not expired_called.is_set()
+        assert "Unexpected error in scheduler loop" not in caplog.text
