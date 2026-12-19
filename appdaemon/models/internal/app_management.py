@@ -7,9 +7,9 @@ from logging import Logger
 from pathlib import Path
 from typing import Any, Literal
 
-from appdaemon.models.config import AppConfig
+from appdaemon.models.config import AppConfig, GlobalModule
 
-from ...dependency import find_all_dependents, topo_sort
+from ...dependency import find_all_dependents, get_all_nodes, topo_sort
 from ...dependency_manager import DependencyManager
 
 
@@ -69,17 +69,58 @@ class LoadingActions:
         order = [n for n in topo_sort(dm.python_deps.dep_graph) if n in items]
         return order
 
-    def start_sort(self, dm: DependencyManager, logger: Logger | None = None) -> list[str]:
+    def start_sort(
+        self,
+        dm: DependencyManager,
+        logger: Logger | None = None,
+        blocked_apps: set[str] | None = None,
+        eligible_apps: set[str] | None = None,
+        running_apps: set[str] | None = None,
+        known_namespace_apps: set[str] | None = None,
+    ) -> list[str]:
         """Finds the apps that need to be started.
 
         Uses a dependency graph to sort the internal ``init`` and ``reload`` sets together
         """
-        items = copy(self.init_set)
-        items |= find_all_dependents(items, dm.app_deps.dep_graph)
+        app_config = dm.app_deps.app_config.root
+        candidates = copy(self.init_set)
+        if eligible_apps is not None:
+            candidates &= eligible_apps
+
+        running_apps = running_apps or set()
+        unavailable = set(blocked_apps or ())
+        unavailable |= get_all_nodes(dm.app_deps.dep_graph) - app_config.keys()
+        disabled = {
+            app_name
+            for app_name, cfg in app_config.items()
+            if (isinstance(cfg, AppConfig) and cfg.disable)
+            or (isinstance(cfg, GlobalModule) and not cfg.module_is_loaded)
+        }
+        unavailable |= disabled - running_apps
+        if eligible_apps is not None:
+            loaded_globals = {
+                name
+                for name, cfg in app_config.items()
+                if isinstance(cfg, GlobalModule) and cfg.module_is_loaded
+            }
+            unavailable |= (
+                get_all_nodes(dm.app_deps.dep_graph)
+                - eligible_apps
+                - running_apps
+                - loaded_globals
+                - (known_namespace_apps or set())
+            )
+        unavailable |= find_all_dependents(unavailable, dm.app_deps.rev_graph)
+        candidates -= unavailable
+        candidates -= set(self.init_set) - app_config.keys()
+
+        items = candidates | find_all_dependents(candidates, dm.app_deps.dep_graph)
+        items -= unavailable
+
         priorities = {
             app_name: app_cfg.priority
             for app_name in items
-            if isinstance(app_cfg := dm.app_deps.app_config.root[app_name], AppConfig)
+            if isinstance(app_cfg := app_config[app_name], AppConfig)
         }
         priority_deps = {
             app_name: set(
@@ -100,21 +141,30 @@ class LoadingActions:
                 else:
                     deps.add(dep)
 
-        order = [n for n in topo_sort(dep_graph) if n in items]
+        order = [n for n in topo_sort(dep_graph) if n in items and n not in running_apps]
         return order
 
     @property
     def term_set(self) -> set[str]:
         return self.reload | self.term
 
-    def term_sort(self, dm: DependencyManager) -> list[str]:
+    def term_sort(
+        self,
+        dm: DependencyManager,
+        rev_graph: dict[str, set[str]] | None = None,
+    ) -> list[str]:
         """Finds all the apps that need to be terminated.
 
         Uses a dependency graph to sort the internal ``reload`` and ``term`` sets together
         """
         items = copy(self.term_set)
-        items |= find_all_dependents(items, dm.app_deps.rev_graph)
-        order = [n for n in topo_sort(dm.app_deps.rev_graph) if n in items]
+        rev_graph = dm.app_deps.rev_graph if rev_graph is None else rev_graph
+        items |= find_all_dependents(items, rev_graph)
+        sort_graph = {
+            name: set(rev_graph.get(name, set())) & items
+            for name in items
+        }
+        order = [n for n in topo_sort(sort_graph) if n in items]
         return order
 
 
@@ -135,6 +185,7 @@ class ManagedObject:
     module_path: Path | None = None
     pin_thread: int | None = None
     running: bool = False
+    manually_stopped: bool = False
     callback_counter: int = 0
     lock: threading.RLock = field(init=False, default_factory=threading.RLock)
 

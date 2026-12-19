@@ -15,9 +15,12 @@ def write_toml_config(path, **kwargs):
         tomli_w.dump(kwargs, stream)
 
 
-def read_toml_config(path: Path) -> dict[str, dict[str, Any]]:
+def read_toml_config(path: Path, *, resolve_references: bool = True) -> dict[str, dict[str, Any]]:
     with path.open("rb") as f:
         config = tomli.load(f)
+
+    if not resolve_references:
+        return config
 
     # now figure out secrets file
 
