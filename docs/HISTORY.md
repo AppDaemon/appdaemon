@@ -5,6 +5,7 @@
 **Features**
 
 - Logs can be written as one JSON object per line with `output_format: json`
+- Optimization of the file dependency graph
 
 **Fixes**
 
