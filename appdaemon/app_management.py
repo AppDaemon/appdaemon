@@ -1151,15 +1151,10 @@ class AppManagement:
                 await self._create_and_start_apps(update_actions, mode, plugin_ns, reconnect_candidates)
 
     @executor_decorator
-    def _process_import_paths(self):
-        """Process one time static additions to sys.path"""
+    def _process_import_paths(self, python_files: set[Path] | None = None, include_configured_paths: bool = True):
+        """Add directories containing app modules to sys.path."""
 
-        # pre_existing_paths = set(map(Path, sys.path))
-
-        pre_existing_paths = {
-            path for p in sys.path
-            if (path := Path(p)).is_relative_to(self.AD.config_dir)
-        }  # fmt: skip
+        pre_existing_paths = set(map(Path, sys.path))
 
         # Always start with the app_dir
         if self.AD.app_dir not in pre_existing_paths:
@@ -1171,7 +1166,7 @@ class AppManagement:
                 # Get unique set of the absolute paths of all the subdirectories containing python files
                 python_file_parents = set(
                     f.parent.resolve()
-                    for f in self.get_python_files()
+                    for f in (python_files if python_files is not None else self.get_python_files())
                 )  # fmt: skip
 
                 # Filter out any that have __init__.py files in them
@@ -1200,6 +1195,9 @@ class AppManagement:
 
                 for path in sorted(import_dirs, reverse=True):
                     self.add_to_import_path(path)
+
+                if not include_configured_paths:
+                    return
 
                 # Add any additional import paths
                 for path in map(Path, self.AD.import_paths):
@@ -1289,6 +1287,9 @@ class AppManagement:
     async def check_app_python_files(self, update_actions: UpdateActions):
         """Checks the python files in the app directory. Part of self.check_app_updates sequence"""
         files = await self.get_python_files_async()
+        if files - self.python_filecheck.mtimes.keys():
+            await self._process_import_paths(files, include_configured_paths=False)
+            importlib.invalidate_caches()
         self.dependency_manager.update_python_files(files)
 
         # We only need to init the modules necessary for the new apps, not reloaded ones

@@ -6,6 +6,7 @@
 
 - Logs can be written as one JSON object per line with `output_format: json`
 - Optimization of the file dependency graph
+- Load apps added in new directories without restarting AppDaemon
 
 **Fixes**
 
