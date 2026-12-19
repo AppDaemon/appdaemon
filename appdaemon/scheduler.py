@@ -20,6 +20,7 @@ from astral.location import Location
 from .utils import parse
 from .utils.datetime import SUN_EVENT_INTERVAL, ensure_timezone, now_is_between
 from .utils.functools import _sanitize_kwargs, get_kwargs, resolve_offset, unwrapped, validate_offset_within_interval
+from .utils.misc import callback_kwargs_metadata
 from .utils.str import dt_to_str, format_seconds
 from .utils.threading import run_in_executor
 
@@ -165,10 +166,13 @@ class Scheduler:
         random_end: timedelta | None = None,
         pin: bool | None = None,
         pin_thread: int | None = None,
+        callback_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> str:
         interval = interval if interval is not None else timedelta()
         offset = offset if offset is not None else timedelta()
+        if callback_kwargs is not None:
+            kwargs.update(callback_kwargs)
 
         assert isinstance(aware_dt, datetime), "aware_dt must be a datetime object"
         assert aware_dt.tzinfo is not None, "aware_dt must be timezone aware"
@@ -244,7 +248,7 @@ class Scheduler:
                 "pinned_thread": pin_thread,
                 "fired": 0,
                 "executed": 0,
-                "kwargs": kwargs,
+                "kwargs": callback_kwargs_metadata(kwargs),
             },
         )
         # verbose_log(conf.logger, "INFO", conf.schedule[name][handle])

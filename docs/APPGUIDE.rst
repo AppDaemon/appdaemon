@@ -102,6 +102,10 @@ Optionally, a class can add a ``terminate()`` function. This function
 will be called ahead of the reload to allow the class to perform any
 tidy up that is necessary.
 
+If ``initialize()`` fails, AppDaemon clears the app's registrations and
+cancels its tracked futures. It does not call ``terminate()`` as part of
+this failure cleanup.
+
 WARNING: Unlike other types of callback, calls to ``initialize()`` and
 ``terminate()`` are synchronous to AppDaemon's management code to ensure
 that initialization or cleanup is completed before the App is loaded or
@@ -192,6 +196,12 @@ The TOML equivalent would look like this:
     [newapp]
     module = "new"
     class = "NewApp"
+
+To disable an app, add ``disable: true`` to its YAML configuration (or
+``disable = true`` in TOML). AppDaemon stops a running app and its dependent
+apps when it detects the change; setting it to ``false`` enables automatic
+startup again. A disabled app can still be started explicitly using the
+``app/start`` service.
 
 When AppDaemon sees the above configuration, it will expect to find a
 class called ``NewApp`` defined in a module called ``new.py`` in the
@@ -829,7 +839,6 @@ Note, that this only effects reloading at plugin restart time:
 
 - apps will be reloaded if the module they use changes
 - apps will be reloaded if their apps.yaml changes
-- apps will be reloaded when a change to or from DST (Daylight Saving Time) occurs
 - apps will be reloaded if an App they depend upon is reloaded as part of a plugin restart
 - apps will be reloaded if changes are made to a global module that they depend upon
 
@@ -1455,6 +1464,22 @@ This, however, will return a `str` handle as expected:
     async def some_method(self):
         handle = await self.run_in(self.callback, delay=30)
 
+Entity methods can also return tasks in async callbacks. For example, await ``entity.get_state()`` and
+``entity.exists()`` to obtain their results. Do not await ``self.get_entity()`` or properties such as
+``entity.state``; these are synchronous.
+
+.. code:: python
+
+    async def some_method(self):
+        light = self.get_entity("light.kitchen")
+        if await light.exists():
+            state = await light.get_state()
+            if state == "on":
+                self.log("Kitchen light is on")
+
+Currently, ``entity.is_state()`` and ``entity.is_on()`` do not work correctly in async callbacks. Instead, await
+``entity.get_state()`` and compare the result as shown above. These helpers can still be used in synchronous callbacks.
+
 Async Advantages
 ~~~~~~~~~~~~~~~~
 
@@ -1721,6 +1746,11 @@ User Arguments
 Users are able to specify additional keyword arguments to be passed to the
 callback via the standard Python ``**kwargs`` mechanism. Keyword arguments
 are then available as a standard Python dictionary in the callback.
+
+User-defined object values are passed through without copying the objects.
+Built-in containers are copied for dispatch. Admin callback metadata is a
+snapshot: non-primitive objects are represented by their type, and recursive
+references by ``<recursive>``.
 
 The only restriction is that they cannot be the same as any constraint name
 for obvious reasons. For example, to pass the parameter ``arg1=123``
@@ -2330,12 +2360,12 @@ AppDaemon's command line. e.g.:
 
 .. code:: bash
 
-    $ apprun -s "2018-23-27 16:30:00"
+    $ apprun -s "2018-12-27 16:30:00"
     ...
     2018-12-27 09:31:20.794106 INFO     AppDaemon  App initialization complete
-    2018-23-27 16:30:00.000000 INFO     AppDaemon  Starting time travel ...
-    2018-23-27 16:30:00:50.000000 INFO     AppDaemon  Setting clocks to 2018-23-27 16:30:00
-    2018-23-27 16:30:00.000000 INFO     AppDaemon  Time displacement factor 1.0
+    2018-12-27 16:30:00.000000 INFO     AppDaemon  Starting time travel ...
+    2018-12-27 16:30:00:50.000000 INFO     AppDaemon  Setting clocks to 2018-12-27 16:30:00
+    2018-12-27 16:30:00.000000 INFO     AppDaemon  Time displacement factor 1.0
     ...
 
 Note the timestamps in the log - AppDaemon believes it is now just

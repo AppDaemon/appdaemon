@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from .plugin_management import PluginBase
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
+from .utils.misc import callback_kwargs_metadata
 
 if TYPE_CHECKING:
     from .appdaemon import AppDaemon
@@ -117,7 +118,7 @@ class Events:
                 "pinned_thread": pin_thread,
                 "fired": 0,
                 "executed": 0,
-                "kwargs": kwargs,
+                "kwargs": callback_kwargs_metadata(kwargs),
             },
         )
         return handle

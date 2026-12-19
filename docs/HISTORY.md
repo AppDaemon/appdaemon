@@ -5,13 +5,37 @@
 **Features**
 
 - Logs can be written as one JSON object per line with `output_format: json`
+- Optimization of the file dependency graph
+- Load apps added in new directories without restarting AppDaemon
+- Allow objects in listener and scheduled callback keyword arguments
 
 **Fixes**
 
+- Fix ARM64 Docker startup on hosts with 16 KiB pages
 - `run_daily` schedules now advance in local wall-clock time so they do not drift by the DST offset across Daylight Saving Time transitions (#2681)
 - Time-travel mode: `Scheduler.get_now(tz)` now honors the requested timezone, DST offset tracking initializes from simulated time, and `last_fired` tracks real wall-clock time so DST detection and sleep kicks work accurately during time travel
 - Fix persistent namespaces on Python 3.13+
 - Dashboard security fix - contributed by [Peter](https://github.com/p-w)
+- Keep the next log line after a "Previous message repeated" notice
+- Retry connection if initial state cannot be read
+- Fixed issue where one recurring callback becomes two after a HASS reconnect and an unchanged YAML rescan
+- Fixed an issue where A periodic HASS refresh can overwrite a newer state change and leave a recreated entity missing
+- Fixed an issue where set_state leaves last_changed, last_updated, last_reported and context in the cached attributes
+- Fixed an issue where a native crash (SIGSEGV/SIGBUS) hangs AppDaemon at 100% CPU instead of exiting
+- Fixed an issue where Umlauts/non-ASCII characters corrupted in app log output
+- Ensure log files and standard output streams use UTF-8 encoding
+- Fixed an issue that could cause a retry loop for SMB mounted files
+- Fixed an issue where listen_log requires log parameter instead of defaulting
+- Deleted apps are now correctly removed frm memory
+- run_every(), run_at_sunset(), run_daily() now correctly honor constraints
+- Fixed a spurious warning when commenting out secrets files
+- Fixed an issue where listen_log never receives DEBUG messages
+- Fixed scheduler callback keyword arguments being nested instead of passed through
+- Restart MQTT-dependent apps after the broker reconnects
+- Report failed Home Assistant state updates to the calling app instead of updating local state
+- Do not recreate the example app configuration in existing Docker apps directories
+- Stop running apps and their dependents when their configuration is disabled
+- Clean up app registrations when initialization fails so retries can register them again
 
 **Breaking Changes**
 
@@ -20,7 +44,7 @@
 **Changes in Behavior**
 
 - GitHub issues and pull requests are no longer automatically marked or closed as stale.
-
+- Default message size (`ws_max_msg_size1) for the hass plugin has been changed to 0 (unlimited)
 
 ## 4.5.16 (2026-11-13)
 

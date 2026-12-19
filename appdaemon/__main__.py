@@ -29,7 +29,7 @@ from .appdaemon import AppDaemon
 from .dependency_manager import DependencyManager
 from .exceptions import NoADConfig
 from .http import HTTP
-from .logging import Logging
+from .logging import Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
 from .utils.misc import deprecation_warnings
@@ -384,8 +384,17 @@ class ADMain:
     def signal_handlers(self, loop: asyncio.AbstractEventLoop):
         """Context manager for signal handler registration and cleanup."""
         registered_signals = []
+        handled_signals = (
+            getattr(signal, "SIGUSR1", None),
+            getattr(signal, "SIGUSR2", None),
+            getattr(signal, "SIGHUP", None),
+            getattr(signal, "SIGINT", None),
+            getattr(signal, "SIGTERM", None),
+        )
         try:
-            for sig in signal.Signals:
+            for sig in handled_signals:
+                if sig is None:
+                    continue
                 callback = functools.partial(self.handle_sig, sig)
                 try:
                     loop.add_signal_handler(sig.value, callback)
@@ -508,6 +517,7 @@ def main() -> None:
         CLI_LOG_CFG["root"]["level"] = args.debug
         logger.debug("Configured logging level from command line argument")
 
+    configure_utf8_streams()
     logging.config.dictConfig(CLI_LOG_CFG)
 
     with ADMain(args) as admain:

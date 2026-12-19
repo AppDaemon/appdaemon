@@ -1,4 +1,3 @@
-import copy
 import datetime
 import json
 import logging
@@ -12,11 +11,20 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .appdaemon import AppDaemon
 from .utils.functools import _sanitize_kwargs
-from .utils.misc import Singleton
+from .utils.misc import Singleton, callback_kwargs_metadata
+from .utils.misc import deepcopy as ad_deepcopy
 from .utils.threading import run_in_executor
 
 if TYPE_CHECKING:
     from .adapi import ADAPI
+
+
+def configure_utf8_streams() -> None:
+    """Configure standard output streams to encode log messages as UTF-8."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8")
 
 
 class DuplicateFilter(logging.Filter):
@@ -48,12 +56,13 @@ class DuplicateFilter(logging.Filter):
             return True
         current_log = (record.module, record.levelno, record.msg, record.args)
         if current_log != self.last_log:
+            if self.filtering is True:
+                # After a periodic notice, current_count holds only the repeats since that notice
+                count = self.current_count - self.threshold + 1 if self.first_time else self.current_count
+                if count > 0:
+                    self.logger.log(self.last_log[1], "Previous message repeated %s times", count)
             self.last_log = current_log
             result = True
-            if self.filtering is True:
-                record.msg = "Previous message repeated %s times"
-                record.args = (self.current_count - self.threshold + 1,)
-                result = record
             self.current_count = 0
             self.filtering = False
             self.start_time = None
@@ -225,6 +234,7 @@ class Logging(metaclass=Singleton):
     }
 
     def __init__(self, config: Optional[Dict] = None, log_level: str = "INFO"):
+        configure_utf8_streams()
         self.AD = None
         self.tz = None
 
@@ -346,17 +356,10 @@ class Logging(metaclass=Singleton):
                         args["filename"],
                         maxBytes=args["log_size"],
                         backupCount=args["log_generations"],
+                        encoding="utf-8",
                     )
                 self.config[log]["handler"] = handler
                 handler.setFormatter(formatter)
-                logger.addFilter(
-                    DuplicateFilter(
-                        logger,
-                        args["filter_threshold"],
-                        args["filter_repeat_delay"],
-                        args["filter_timeout"],
-                    )
-                )
                 logger.addHandler(handler)
 
         # Setup any aliases
@@ -428,7 +431,7 @@ class Logging(metaclass=Singleton):
             if not self.is_alias(log):
                 lh = LogSubscriptionHandler(self.AD, log)
                 lh.setFormatter(self.config[log]["formatter"])
-                lh.setLevel(logging.INFO)
+                lh.setLevel(logging.NOTSET)
                 self.config[log]["logger"].addHandler(lh)
 
     # Logger Objects
@@ -547,8 +550,9 @@ class Logging(metaclass=Singleton):
         level: str | int,
         pin: bool | None = None,
         pin_thread: int | None = None,
+        log: str | None = None,
         **kwargs
-    ) -> list[str] | None:
+    ) -> list[str]:
         """Adds a callback for log which is called internally by apps.
 
         Args:
@@ -556,10 +560,11 @@ class Logging(metaclass=Singleton):
             name (str): Name of the app.
             callback (Callable): Callback function.
             level (str | int): Log level
+            log (str, optional): Log type to listen to. If omitted, listen to all logs.
             **kwargs: List of values to filter on, and additional arguments to pass to the callback.
 
         Returns:
-            ``None`` or a list of the callback handles, 1 for each logging level above the one given
+            A list of callback handles, one for each logging level at or above the given level.
 
         """
         pin_app, pin_thread =self.AD.threading.determine_thread(name, pin, pin_thread)
@@ -576,7 +581,9 @@ class Logging(metaclass=Singleton):
             for thislevel in self.log_levels:
                 if self.log_levels[thislevel] >= self.log_levels[level]:
                     handle = uuid.uuid4().hex
-                    cb_kwargs = copy.deepcopy(kwargs)
+                    cb_kwargs = ad_deepcopy(kwargs)
+                    if log is not None:
+                        cb_kwargs["log"] = log
                     cb_kwargs["level"] = thislevel
                     self.AD.callbacks.callbacks[name][handle] = {
                         "name": name,
@@ -617,7 +624,7 @@ class Logging(metaclass=Singleton):
                             "pinned_thread": pin_thread,
                             "fired": 0,
                             "executed": 0,
-                            "kwargs": cb_kwargs,
+                            "kwargs": callback_kwargs_metadata(cb_kwargs),
                         },
                     )
 

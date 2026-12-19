@@ -450,6 +450,7 @@ class MqttPlugin(PluginBase):
                 # meaning the client has connected to the broker
                 if self.mqtt_connected:
                     await self.notify_plugin_started(meta, state)
+                    self.first_time = False
                     already_notified = False
                     already_initialized = True
                     self.logger.info("MQTT Plugin initialization complete")

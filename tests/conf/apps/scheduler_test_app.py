@@ -2,7 +2,22 @@ import asyncio
 from datetime import date, datetime
 
 from appdaemon.adapi import ADAPI
+from appdaemon.plugins.hass.hassapi import Hass
 from appdaemon.utils.str import format_timedelta
+
+
+class ConstraintSchedulerTestApp(ADAPI):
+    constrain_input_boolean = Hass.constrain_input_boolean
+
+    async def initialize(self):
+        await self.add_entity("input_boolean.scheduler_test", state="off")
+        self.constraints.append("constrain_input_boolean")
+        self.execute_event = asyncio.Event()
+        self.callback_kwargs = None
+
+    async def scheduled_callback(self, **kwargs):
+        self.callback_kwargs = kwargs
+        self.execute_event.set()
 
 
 class RunInTestApp(ADAPI):
@@ -45,22 +60,16 @@ class RunEveryTestApp(ADAPI):
         interval (int): Interval in seconds for run_every. Required.
         msg (str): Message to pass to callback. Required.
     """
+
     def initialize(self):
         self.set_log_level("DEBUG")
-        self.logger.info("%s initialized",self.__class__.__name__)
+        self.logger.info("%s initialized", self.__class__.__name__)
         self.set_namespace("test")
 
         match self.args:
             case {"interval": interval, "msg": str(msg)}:
                 self.logger.info("Registering callbacks every %s", format_timedelta(interval))
-                self.run_every(
-                    self.run_every_callback,
-                    interval=interval,
-                    msg=msg,
-                    start=self.args.get("start", "now"),
-                    pin=self.args.get('cb_pin_app'),
-                    pin_thread=self.args.get('cb_pin_thread')
-                )
+                self.run_every(self.run_every_callback, interval=interval, msg=msg, start=self.args.get("start", "now"), pin=self.args.get("cb_pin_app"), pin_thread=self.args.get("cb_pin_thread"))
                 return
         raise ValueError("Invalid arguments for run_every")
 

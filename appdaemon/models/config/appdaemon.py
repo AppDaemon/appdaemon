@@ -105,8 +105,8 @@ class AppDaemonConfig(BaseModel, extra="allow"):
     be used to prevent race conditions at startup."""
     import_method: Literal["default", "legacy", "expert"] | None = None
 
-    ascii_encode: bool = True
-    """Set to false to disable ascii encoding of log messages. This is useful for non-English languages."""
+    ascii_encode: bool = False
+    """Set to true to replace non-ASCII characters in log messages."""
 
     load_distribution: Literal["load", "random", "roundrobin"] = "roundrobin"
     threads: (
