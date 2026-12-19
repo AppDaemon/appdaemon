@@ -271,6 +271,26 @@ class AppManagement:
                 return module_path
         raise KeyError("No module path for app object %s", app_obj)
 
+    def cached_app_module_source_exists(self, app_name: str) -> bool:
+        match self.app_config.root.get(app_name):
+            case AppConfig(module_name=str(module_name)):
+                module = sys.modules.get(module_name)
+            case _:
+                return True
+
+        if module is None:
+            return True
+
+        module_file = getattr(module, "__file__", None)
+        if not isinstance(module_file, str):
+            module_spec = getattr(module, "__spec__", None)
+            module_file = getattr(module_spec, "origin", None)
+
+        if not isinstance(module_file, str) or module_file in {"built-in", "frozen"}:
+            return True
+
+        return Path(module_file).is_file()
+
     async def init_admin_stats(self):
         # create sensors
         await self.add_entity(self.active_apps_sensor, 0, {"friendly_name": "Active Apps"})
@@ -1879,12 +1899,38 @@ class AppManagement:
                 pass
             case _:
                 if app not in self.get_managed_app_names(include_globals=False):
-                    self.logger.warning("Specified app '%s' for service '%s' is not valid from %s", app, service, __name)
-                    return
+                    if (
+                        service == "start"
+                        and app not in self.objects
+                        and app in self.cancelled_app_start_seeds
+                        and isinstance(self.app_config.root.get(app), AppConfig)
+                    ):
+                        pass
+                    else:
+                        self.logger.warning("Specified app '%s' for service '%s' is not valid from %s", app, service, __name)
+                        return
 
         match (service, app):
             case ("start", str()):
-                asyncio.create_task(self.start_app(app))
+                if app in self.cancelled_app_start_seeds and app not in self.objects:
+                    async def create_and_start_cancelled_app() -> None:
+                        async with self.check_updates_lock:
+                            if (
+                                app not in self.cancelled_app_start_seeds
+                                or not isinstance(self.app_config.root.get(app), AppConfig)
+                            ):
+                                return
+                            if not self.cached_app_module_source_exists(app):
+                                return
+                            if app not in self.objects:
+                                if await self.create_app_object(app) is None:
+                                    return
+                                await self.AD.threading.assign_app_threads()
+                            await self.start_app(app)
+
+                    asyncio.create_task(create_and_start_cancelled_app())
+                else:
+                    asyncio.create_task(self.start_app(app))
             case ("stop", str()):
                 asyncio.create_task(self.stop_app(app, delete=False))
             case ("restart", str()):

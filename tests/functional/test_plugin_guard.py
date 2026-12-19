@@ -1278,7 +1278,7 @@ async def test_deferred_dependent_does_not_queue_indirect_prerequisite(
 @pytest.mark.ci
 @pytest.mark.functional
 @pytest.mark.asyncio(loop_scope="session")
-@pytest.mark.parametrize("retry_mode", ["ordinary", "plugin_reconnect"])
+@pytest.mark.parametrize("retry_mode", ["ordinary", "plugin_reconnect", "deleted_source"])
 async def test_manual_stop_during_interrupted_batch_cancels_deferred_dependents(
     configured_appdaemon: ConfiguredAppDaemonFunc,
     tmp_path: Path,
@@ -1370,6 +1370,45 @@ async def test_manual_stop_during_interrupted_batch_cancels_deferred_dependents(
 
         monkeypatch.setattr(ad.app_management, "start_app", start_and_signal)
         for app_name in (app_b, app_c):
+            if retry_mode == "deleted_source" and app_name == app_c:
+                source.unlink()
+                created_apps = []
+                initialized_apps = []
+                original_create = ad.app_management.create_app_object
+
+                async def create_and_track(name: str):
+                    created_apps.append(name)
+                    return await original_create(name)
+
+                async def initialize_and_track(name: str) -> None:
+                    initialized_apps.append(name)
+                    await original_initialize(name)
+
+                monkeypatch.setattr(ad.app_management, "create_app_object", create_and_track)
+                monkeypatch.setattr(ad.app_management, "initialize_app", initialize_and_track)
+
+                lock = ad.app_management.check_updates_lock
+                await lock.acquire()
+                try:
+                    await ad.services.call_service(
+                        namespace="admin",
+                        domain="app",
+                        service="start",
+                        data={"app": app_name},
+                    )
+                    await asyncio.sleep(0)
+                finally:
+                    lock.release()
+
+                async with lock:
+                    pass
+
+                assert not source.exists()
+                assert app_name not in ad.app_management.objects, "deleted module source must not recreate app before a scan"
+                assert app_name not in created_apps, "deleted module source must not instantiate app"
+                assert app_name not in initialized_apps, "deleted module source must not initialize app"
+                break
+
             await ad.services.call_service(
                 namespace="admin",
                 domain="app",
