@@ -109,10 +109,10 @@ async def test_inactive_plugin_blocks_normal_restart(configured_appdaemon: Confi
 @pytest.mark.functional
 @pytest.mark.asyncio(loop_scope="session")
 async def test_plugin_restart_starts_apps(configured_appdaemon: ConfiguredAppDaemonFunc) -> None:
-    """After a plugin reconnects, PLUGIN_RESTART must start apps recovered from the stopped-app snapshot.
+    """Wait for all plugins to reconnect before starting apps recovered from a snapshot.
 
-    A second plugin entry stays inactive the whole time so the init-repopulation guard remains on,
-    and the app's ManagedObject was deleted by the failed plugin — only the snapshot can restore it.
+    The app's ManagedObject is deleted by the failed plugin, so the final reconnect must repopulate
+    and start it after the partial reconnect has consumed its snapshot.
     """
     app_cfgs = {APP_NAME: {"module": "hello", "class": "HelloWorld"}}
 
@@ -129,15 +129,18 @@ async def test_plugin_restart_starts_apps(configured_appdaemon: ConfiguredAppDae
         assert APP_NAME not in ad.app_management.objects, "sanity: PLUGIN_FAILED should stop the app"
         assert ad.app_management.stopped_plugin_apps[PLUGIN_NS] == {APP_NAME}, "sanity: snapshot should be recorded"
 
-        # Simulate reconnection: only the restarted plugin becomes active again, the second
-        # plugin stays inactive so the guard remains on and the generic repopulation can't fire
+        # A partial reconnect must not start apps while any plugin remains inactive.
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         assert ad.plugins.any_plugin_inactive(), "sanity: guard should still be on"
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
-        assert_app_running(ad, APP_NAME, "app should be running after PLUGIN_RESTART despite the inactive second plugin")
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
 
         # Snapshot for this namespace is consumed on restart
         assert PLUGIN_NS not in ad.app_management.stopped_plugin_apps
+
+        ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
+        await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
+        assert_app_running(ad, APP_NAME, "app should start after the final plugin reconnects")
 
 
 @pytest.mark.ci
@@ -182,11 +185,8 @@ async def test_plugin_restart_isolated_to_namespace(configured_appdaemon: Config
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
 
-        # Its own snapshot is restored and consumed...
-        if dependencies:
-            assert APP_NAME not in ad.app_management.objects, "the app must wait for its dependency's plugin"
-        else:
-            assert_app_running(ad, APP_NAME, "the restarted plugin's app should be running again")
+        # Its own snapshot is consumed but starts wait until every plugin is active.
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
         assert PLUGIN_NS not in ad.app_management.stopped_plugin_apps
 
         if dependency == "failure_pending":
@@ -275,10 +275,7 @@ async def test_config_changes_stop_or_defer_apps(configured_appdaemon: Configure
             ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
             ad.plugins.plugin_objs[OTHER_PLUGIN_NS] = plugin_entry(active=False)
             await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
-            if change == "add_on_partial_reconnect":
-                assert_app_running(ad, APP_NAME, "the reconnecting plugin's app should recover")
-            else:
-                assert APP_NAME not in ad.app_management.objects, "the app must wait for its new prerequisite"
+            assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
             assert ANOTHER_APP not in ad.app_management.objects
             ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
             await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
@@ -322,8 +319,8 @@ async def test_overlapping_plugin_failures_keep_dependent_stopped(configured_app
         assert not ad.app_management.objects.keys() & app_cfgs.keys()
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
-        assert_app_running(ad, APP_NAME, "the prerequisite's plugin is active")
-        assert ANOTHER_APP not in ad.app_management.objects, "the dependent's own plugin is still down"
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
+        assert ANOTHER_APP not in ad.app_management.objects, "partial reconnect must not start apps"
 
         ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
@@ -370,17 +367,14 @@ async def test_partial_reconnect_checks_prerequisite_ownership(configured_appdae
 
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
-        if change == "none":
-            assert_app_running(ad, ANOTHER_APP, "the prerequisite's plugin is active")
-            assert ad.app_management.objects[ANOTHER_APP].object.namespace == OTHER_PLUGIN_NS
-            assert_app_running(ad, APP_NAME, "an unrelated outage should not block the recovered app")
-        else:
-            assert not ad.app_management.objects.keys() & configs.keys()
-            ad.plugins.plugin_objs["unrelated"]["active"] = True
-            await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
-            assert_app_running(ad, ANOTHER_APP, "the changed prerequisite can start after full recovery")
-            assert ad.app_management.objects[ANOTHER_APP].object.namespace == "unrelated"
-            assert_app_running(ad, APP_NAME, "the app can now start with its prerequisite")
+        assert not ad.app_management.objects.keys() & configs.keys(), "partial reconnect must not start apps"
+        assert (ANOTHER_APP in ad.app_management.stale_namespace_apps) == (change != "none")
+        ad.plugins.plugin_objs["unrelated"]["active"] = True
+        await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
+        assert_app_running(ad, ANOTHER_APP, "the prerequisite can start after full recovery")
+        expected_namespace = OTHER_PLUGIN_NS if change == "none" else "unrelated"
+        assert ad.app_management.objects[ANOTHER_APP].object.namespace == expected_namespace
+        assert_app_running(ad, APP_NAME, "the app can now start with its prerequisite")
 
 
 @pytest.mark.ci
@@ -441,15 +435,20 @@ async def test_overlapping_failures_keep_namespace_from_before_terminate(
         for namespace in (PLUGIN_NS, OTHER_PLUGIN_NS):
             ad.plugins.plugin_objs[namespace] = plugin_entry(active=False)
             await ad.app_management.check_app_updates(plugin_ns=namespace, mode=UpdateMode.PLUGIN_FAILED)
+        assert ad.app_management.stopped_plugin_apps[PLUGIN_NS] == {APP_NAME}
+        assert ad.app_management.stopped_plugin_apps[OTHER_PLUGIN_NS] == {ANOTHER_APP}
 
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
-        assert_app_running(ad, APP_NAME, "the prerequisite's plugin is active")
-        assert ANOTHER_APP not in ad.app_management.objects
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
+        assert ANOTHER_APP not in ad.app_management.objects, "partial reconnect must not start apps"
+        assert ad.app_management.stopped_plugin_apps[OTHER_PLUGIN_NS] == {ANOTHER_APP}
 
         ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
         assert_app_running(ad, ANOTHER_APP, "the dependent's plugin is active")
+        assert_app_running(ad, APP_NAME, "the prerequisite should recover with its dependent")
+        assert ad.app_management.objects[ANOTHER_APP].object.namespace == OTHER_PLUGIN_NS
 
 
 @pytest.mark.ci
@@ -483,10 +482,14 @@ async def test_partial_reconnect_ignores_unverified_created_candidate(
         ad.plugins.plugin_objs[OTHER_PLUGIN_NS] = plugin_entry(active=False)
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
-        assert_app_running(ad, APP_NAME, "the prerequisite's plugin is active")
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
         assert not ad.app_management.is_app_running(ANOTHER_APP), "unverified object must not be retried"
 
         ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
+        await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
+        assert_app_running(ad, APP_NAME, "the prerequisite should start after full recovery")
+        assert not ad.app_management.is_app_running(ANOTHER_APP), "unverified object must not be retried"
+
         await ad.app_management.start_app(ANOTHER_APP)
         assert_app_running(ad, ANOTHER_APP, "manual retry should work once its prerequisite is running")
         assert ad.app_management.objects[ANOTHER_APP].object.namespace == OTHER_PLUGIN_NS
@@ -527,16 +530,17 @@ async def test_retained_namespace_recovers_prerequisite_without_seeding_stopped_
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
 
-        assert_app_running(ad, ANOTHER_APP, "retained prerequisite should recover with its dependent")
-        assert_app_running(ad, APP_NAME, "dependent should recover after its prerequisite")
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
+        assert not ad.app_management.is_app_running(ANOTHER_APP), "retained prerequisite must wait for full recovery"
         assert not ad.app_management.is_app_running(ORPHAN_APP), "manual stop must not become a reconnect seed"
 
-        ad.plugins.plugin_objs["other_down"] = plugin_entry(active=False)
         await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_FAILED)
         assert ORPHAN_APP in ad.app_management.objects, "PLUGIN_FAILED must retain manually stopped apps"
 
         ad.plugins.plugin_objs["unrelated"]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
+        assert_app_running(ad, ANOTHER_APP, "retained prerequisite should recover with its dependent")
+        assert_app_running(ad, APP_NAME, "dependent should recover after its prerequisite")
         assert not ad.app_management.is_app_running(ORPHAN_APP), "standalone manual stop must persist through plugin reconnect"
 
         await ad.app_management.stop_app(ANOTHER_APP)
@@ -549,8 +553,14 @@ async def test_retained_namespace_recovers_prerequisite_without_seeding_stopped_
 
         ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
+        assert not ad.app_management.is_app_running(ANOTHER_APP), "unrelated outage must block partial recovery"
+        assert APP_NAME not in ad.app_management.objects, "unrelated outage must block partial recovery"
+
+        ad.plugins.plugin_objs["unrelated"]["active"] = True
+        await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
         assert_app_running(ad, ANOTHER_APP, "retained prerequisite should start for its eligible dependent")
-        assert_app_running(ad, APP_NAME, "known dependent branch should recover on prerequisite reconnect")
+        assert_app_running(ad, APP_NAME, "known dependent branch should recover after the final reconnect")
+        assert not ad.app_management.is_app_running(ORPHAN_APP), "standalone manual stop must persist"
 
 
 @pytest.mark.ci
@@ -598,9 +608,16 @@ async def test_plugin_failure_preserves_retained_downstream_and_stops_its_depend
         ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
 
-        assert_app_running(ad, APP_NAME, "reconnecting prerequisite should recover")
+        assert APP_NAME not in ad.app_management.objects, "partial reconnect must not start apps"
         assert ad.app_management.objects.get(ANOTHER_APP) is retained
-        assert not retained.running, "reconnect must not directly restart a retained app in another namespace"
+        assert not retained.running, "partial reconnect must preserve the manual stop"
+        assert ORPHAN_APP not in ad.app_management.objects
+
+        ad.plugins.plugin_objs["unrelated"]["active"] = True
+        await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
+        assert_app_running(ad, APP_NAME, "prerequisite should recover after the final plugin reconnects")
+        assert_app_running(ad, ANOTHER_APP, "retained app should recover as a prerequisite of the downstream app")
+        assert_app_running(ad, ORPHAN_APP, "downstream app should recover after its prerequisites")
 
 
 @pytest.mark.ci

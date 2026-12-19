@@ -185,12 +185,12 @@ class Threading:
             case None, None: # AppDaemon will automatically determine thread counts
                 if self.AD.config.pin_apps:
                     # If the global setting is to pin apps, then the thread counts are determined by the number of apps
-                    total_threads = self.AD.app_management.dependency_manager.app_deps.app_config.active_app_count()
+                    configured_apps = self.AD.app_management.dependency_manager.app_deps.app_config
                     pin_threads = self.AD.app_management.pinned_app_count()
+                    total_threads = max(configured_apps.active_app_count(), pin_threads)
                     if total_threads == pin_threads:
                         self.logger.info("Starting each app with a dedicated thread (%d total)", total_threads)
                     else:
-                        assert total_threads >= pin_threads
                         self.logger.info(
                             "Starting %d total threads, %d threads for pinning",
                             total_threads,
@@ -424,7 +424,7 @@ class Threading:
 
         return warning_step, warning_iterations
 
-    async def update_thread_info(self, thread_id, callback, app, type, uuid, silent):
+    async def update_thread_info(self, thread_id, callback, app, type, uuid, silent, *, app_id: str | None = None):
         self.logger.debug("Update thread info: %s", thread_id)
         if silent is True:
             return
@@ -436,11 +436,9 @@ class Threading:
                 self.diag.info("%s calling %s callback %s", thread_id, type, callback)
 
         appinfo = self.AD.app_management.get_app_info(app)
-
-        if appinfo is None:  # app possibly terminated
-            return
-
-        appentity = f"{appinfo.type}.{app}"
+        appentity = None
+        if appinfo is not None and (app_id is None or appinfo.id == app_id):
+            appentity = f"{appinfo.type}.{app}"
         now = await self.AD.sched.get_now()
         now_str = dt_to_str(now, self.AD.tz, round=True)
 
@@ -463,8 +461,9 @@ class Threading:
                 )
             await self.add_to_state("sensor.threads_current_busy", -1)
 
-            await self.add_to_attr(appentity, "totalcallbacks", 1)
-            await self.add_to_attr(appentity, "instancecallbacks", 1)
+            if appentity is not None and self.AD.app_management.get_app_info(app) is appinfo:
+                await self.add_to_attr(appentity, "totalcallbacks", 1)
+                await self.add_to_attr(appentity, "instancecallbacks", 1)
 
             await self.add_to_attr(f"{type}_callback.{uuid}", "executed", 1)
             await self.add_to_state("sensor.callbacks_total_executed", 1)
@@ -500,7 +499,8 @@ class Threading:
                 is_alive=self.get_thread(thread_id).is_alive(),
                 pinned_apps=self.get_pinned_apps(thread_id),
             )
-        await self.set_state(appentity, state=callback)
+        if appentity is not None and self.AD.app_management.get_app_info(app) is appinfo:
+            await self.set_state(appentity, state=callback)
 
     #
     # Pinning
@@ -975,7 +975,7 @@ class Threading:
                         funcref = functools.partial(funcref, *pos_args, kwargs)
 
                 callback = f"{funcref.func.__name__}() in {name}"
-                await self.update_thread_info("async", callback, name, _type, _id, silent)
+                await self.update_thread_info("async", callback, name, _type, _id, silent, app_id=objectid)
 
                 @ade.wrap_async(error_logger, self.AD.app_dir, callback)
                 async def safe_callback():
@@ -1000,7 +1000,7 @@ class Threading:
                 await safe_callback()
 
             finally:
-                await self.update_thread_info("async", "idle", name, _type, _id, silent)
+                await self.update_thread_info("async", "idle", name, _type, _id, silent, app_id=objectid)
         else:
             if not self.AD.stopping:
                 self.logger.warning("Found stale callback for %s - discarding", name)
@@ -1067,7 +1067,7 @@ class Threading:
                             funcref = functools.partial(funcref, *pos_args, kwargs)
 
                     callback = f"{funcref.func.__qualname__} for {name}"
-                    update_coro = self.update_thread_info(thread_id, callback, name, _type, _id, silent)
+                    update_coro = self.update_thread_info(thread_id, callback, name, _type, _id, silent, app_id=objectid)
                     run_coroutine_threadsafe(self, update_coro)
 
                     @ade.wrap_sync(error_logger, self.AD.app_dir, callback)
@@ -1093,7 +1093,7 @@ class Threading:
                     safe_callback()
 
                 finally:
-                    update_coro = self.update_thread_info(thread_id, "idle", name, _type, _id, silent)
+                    update_coro = self.update_thread_info(thread_id, "idle", name, _type, _id, silent, app_id=objectid)
                     run_coroutine_threadsafe(self, update_coro)
                     q.task_done()  # Have this in multiple places to ensure it gets called even if an exception is raised
             else:

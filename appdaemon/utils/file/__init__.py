@@ -37,7 +37,12 @@ def recursive_get_files(base: Path, suffix: str | set[str], exclude: set[str] | 
             yield from recursive_get_files(item, suffix, exclude)
 
 
-def read_config_file(file: Path, app_config: bool = False) -> dict[str, dict[str, Any]] | None:
+def read_config_file(
+    file: Path,
+    app_config: bool = False,
+    *,
+    resolve_references: bool = True,
+) -> dict[str, dict[str, Any]] | None:
     # raise ValueError
     """Reads a single YAML or TOML file.
 
@@ -46,14 +51,15 @@ def read_config_file(file: Path, app_config: bool = False) -> dict[str, dict[str
     Args:
         file: Path to the configuration file to read.
         app_config: Flag for whether to add the config_path key to the loaded dictionaries
+        resolve_references: Expand secrets, environment variables, and includes. Disable when rewriting a file.
     """
     try:
         file = Path(file) if not isinstance(file, Path) else file
         match file.suffix.lower():
             case ".yaml" | ".yml":
-                full_cfg = read_yaml_config(file)
+                full_cfg = read_yaml_config(file, resolve_references=resolve_references)
             case ".toml":
-                full_cfg = read_toml_config(file)
+                full_cfg = read_toml_config(file, resolve_references=resolve_references)
             case _:
                 raise ValueError(f"ERROR: unknown file extension: {file.suffix}")
 

@@ -96,6 +96,7 @@ class AppManagement:
         self.stale_namespace_apps: set[str] = set()
         self.deferred_app_starts: set[str] = set()
         self.cancelled_app_start_seeds: set[str] = set()
+        self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
 
         # Add Path for adbase
         sys.path.insert(0, os.path.dirname(__file__))
@@ -392,6 +393,26 @@ class AppManagement:
         else:
             await run_in_executor(self, init_func)
 
+    def validate_app_dependencies(self, app_name: str, app_cfg: AppConfig) -> None:
+        dependencies = app_cfg.dependencies
+        for dep_name in dependencies:
+            rel_path = self.app_cfg_rel_path(app_name)
+            exc_args = (
+                app_name,
+                rel_path,
+                dep_name,
+                dependencies,
+            )
+            match self.app_config.root.get(dep_name):
+                case AppConfig():
+                    if not self.is_app_running(dep_name):
+                        raise ade.DependencyNotRunning(*exc_args)
+                case GlobalModule() as dep_cfg:
+                    if dep_cfg.module_name not in sys.modules:
+                        raise ade.GlobalNotLoaded(*exc_args)
+                case _:
+                    raise ade.AppDependencyError(*exc_args)
+
     async def terminate_app(self, app_name: str, *, delete: bool = True) -> bool:
         managed = self.objects.get(app_name)
         if (
@@ -464,6 +485,9 @@ class AppManagement:
         Args:
             app_name (str): Name of the app to start
         """
+        if not self.AD.apps_enabled:
+            return
+
         match self.app_config.root.get(app_name):
             case AppConfig() as app_cfg:
                 pass
@@ -483,29 +507,11 @@ class AppManagement:
             self.logger.warning(f"Cannot start app {app_name}, as it is already running")
             return
 
-        # assert dependencies
-        dependencies = app_cfg.dependencies
-        for dep_name in dependencies:
-            rel_path = self.app_cfg_rel_path(app_name)
-            exc_args = (
-                app_name,
-                rel_path,
-                dep_name,
-                dependencies
-            )
-            match self.app_config.root.get(dep_name):
-                case AppConfig():
-                    if not self.is_app_running(dep_name):
-                        raise ade.DependencyNotRunning(*exc_args)
-                case GlobalModule() as dep_cfg:
-                    # The dependency is a legacy global module
-                    module = dep_cfg.module_name
-                    if module not in sys.modules:
-                        # The module hasn't been loaded, so raise an exception
-                        raise ade.GlobalNotLoaded(*exc_args)
-                case _:
-                    # There was no valid configuration for the dependency
-                    raise ade.AppDependencyError(*exc_args)
+        self.validate_app_dependencies(app_name, app_cfg)
+
+        if self.AD.plugins.any_plugin_inactive():
+            self.logger.warning("Cannot start app '%s' while a plugin is inactive", app_name)
+            return
 
         try:
             await self.initialize_app(app_name)
@@ -558,11 +564,71 @@ class AppManagement:
             return True
 
     async def restart_app(self, app: str) -> None:
-        await self.stop_app(app, delete=False)
+        await self._start_configured_app(app, restart=True)
+
+    def _reserve_app_start(self, app_name: str) -> asyncio.Event:
+        reservation = asyncio.Event()
+        self.pending_app_start_reservations.setdefault(app_name, set()).add(reservation)
+        return reservation
+
+    def _release_app_start(self, app_name: str, reservation: asyncio.Event) -> None:
+        reservations = self.pending_app_start_reservations.get(app_name)
+        if reservations is None:
+            return
+        reservations.discard(reservation)
+        if not reservations:
+            self.pending_app_start_reservations.pop(app_name, None)
+
+    def _schedule_app_start(self, app_name: str, *, restart: bool = False) -> None:
+        reservation = self._reserve_app_start(app_name)
+        asyncio.create_task(self._start_configured_app(app_name, restart=restart, reservation=reservation))
+
+    async def _start_configured_app(
+        self,
+        app_name: str,
+        *,
+        restart: bool = False,
+        reservation: asyncio.Event | None = None,
+    ) -> None:
+        reservation = reservation or self._reserve_app_start(app_name)
+        # A scanner-held initializer can start an app whose object already exists.
+        creation_lock = contextlib.nullcontext() if app_name in self.objects else self.check_updates_lock
         try:
-            await self.start_app(app)
+            async with creation_lock:
+                if reservation.is_set() or not self.AD.apps_enabled:
+                    return
+
+                match self.app_config.root.get(app_name):
+                    case AppConfig() as app_cfg:
+                        pass
+                    case _:
+                        return
+
+                if self.AD.plugins.any_plugin_inactive():
+                    self.logger.warning("Cannot start app '%s' while a plugin is inactive", app_name)
+                    return
+
+                self.validate_app_dependencies(app_name, app_cfg)
+
+                if not self.cached_app_module_source_exists(app_name):
+                    self.logger.warning("Cannot start app '%s' because its module source is missing", app_name)
+                    return
+
+                restart = restart and app_name in self.objects
+                if app_name not in self.objects:
+                    if await self.create_app_object(app_name) is None:
+                        return
+                    await self.AD.threading.assign_app_threads()
+
+            if restart and not reservation.is_set():
+                await self.stop_app(app_name, delete=False)
+
+            if not reservation.is_set():
+                await self.start_app(app_name)
         except ade.AppDaemonException as e:
             self.logger.warning(e)
+        finally:
+            self._release_app_start(app_name, reservation)
 
     def get_app_debug_level(self, name: str):
         if obj := self.objects.get(name):
@@ -607,6 +673,11 @@ class AppManagement:
                 else:
                     should_be_pinned = cfg.pin_app if cfg.pin_app is not None else self.AD.config.pin_apps
 
+                    if should_be_pinned:
+                        await self.AD.threading.create_initial_threads()
+                        if not self.AD.threading.thread_count:
+                            await self.AD.threading.add_thread()
+
                     # This happens if you try to pin an app to a thread number that's too high
                     if should_be_pinned and cfg.pin_thread is not None:
                         if cfg.pin_thread < 0:
@@ -619,7 +690,6 @@ class AppManagement:
 
                     # Assign a thread ID if necessary
                     if should_be_pinned and cfg.pin_thread is None:
-                        await self.AD.threading.create_initial_threads()
                         counts = self.AD.threading.thread_app_counts()
                         _, min_tid = min((v, k) for k, v in counts.items())
                         pin_thread = min_tid
@@ -1732,11 +1802,6 @@ class AppManagement:
         """Used to edit an app, which is already in Yaml. It is expecting the app's name"""
 
         executed = True
-        app_config = copy.deepcopy(self.app_config[app])
-        new_config = OrderedDict()
-
-        # now update the app config
-        app_config.update(kwargs)
 
         # now get the app's file
         app_file = self.get_app_file(app)
@@ -1745,20 +1810,21 @@ class AppManagement:
             return False
 
         # now open the file and edit the yaml
-        new_config.update(self.read_config_file(app_file))
-
-        # now load up the new config
-        new_config[app].update(app_config)
+        file_config = read_config_file(app_file, resolve_references=False)
+        if file_config is None or not isinstance(app_config := file_config.get(app), dict):
+            self.logger.warning("App %s is not defined directly in its config file. Cannot edit the app", app)
+            return False
+        file_config[app] = app_config | kwargs
 
         # now update the file with the new data
         try:
-            write_config_file(app_file, **new_config)
+            write_config_file(app_file, **file_config)
 
             data = {
                 "event_type": "app_edited",
-                "data": {"app": app, **app_config},
+                "data": {"app": app, **kwargs},
             }
-            self.AD.loop.create_task(self.AD.events.process_event("admin", data))
+            self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
         except Exception:
             self.error.warning("-" * 60)
@@ -1851,7 +1917,10 @@ class AppManagement:
             return False
 
         # now open the file and edit the yaml
-        file_config = self.read_config_file(app_file)
+        file_config = read_config_file(app_file, resolve_references=False)
+        if file_config is None or app not in file_config:
+            self.logger.warning("Unable to find app %s in its config file. Cannot remove the app", app)
+            return False
 
         # now now delete the app's config
         result = file_config.pop(app)
@@ -1869,7 +1938,7 @@ class AppManagement:
                 "event_type": "app_removed",
                 "data": {"app": app},
             }
-            self.AD.loop.create_task(self.AD.events.process_event("admin", data))
+            self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
         except Exception:
             self.error.warning("-" * 60)
@@ -1880,9 +1949,12 @@ class AppManagement:
 
         return result
 
-    def get_app_file(self, app: str) -> str:
+    def get_app_file(self, app: str) -> Path | None:
         """Used to get the file an app is located"""
-        return self.AD.threading.run_coroutine_threadsafe(self.get_state(app, attribute="config_path"))
+        match self.app_config.root.get(app):
+            case AppConfig(config_path=Path() as config_path):
+                return config_path
+        return None
 
     async def manage_services(
         self,
@@ -1894,47 +1966,30 @@ class AppManagement:
         **kwargs,
     ) -> None | bool | Any:
         assert namespace == "admin" and domain == "app"
-        match service:
-            case "reload" | "create":
-                pass
-            case _:
-                if app not in self.get_managed_app_names(include_globals=False):
-                    if (
-                        service == "start"
-                        and app not in self.objects
-                        and app in self.cancelled_app_start_seeds
+        if service not in {"reload", "create"}:
+            if service == "stop":
+                valid_app = (
+                    app in self.get_managed_app_names(include_globals=False)
+                    or (
+                        app in self.pending_app_start_reservations
                         and isinstance(self.app_config.root.get(app), AppConfig)
-                    ):
-                        pass
-                    else:
-                        self.logger.warning("Specified app '%s' for service '%s' is not valid from %s", app, service, __name)
-                        return
+                    )
+                )
+            else:
+                valid_app = isinstance(self.app_config.root.get(app), AppConfig)
+            if not valid_app:
+                self.logger.warning("Specified app '%s' for service '%s' is not valid from %s", app, service, __name)
+                return
 
         match (service, app):
             case ("start", str()):
-                if app in self.cancelled_app_start_seeds and app not in self.objects:
-                    async def create_and_start_cancelled_app() -> None:
-                        async with self.check_updates_lock:
-                            if (
-                                app not in self.cancelled_app_start_seeds
-                                or not isinstance(self.app_config.root.get(app), AppConfig)
-                            ):
-                                return
-                            if not self.cached_app_module_source_exists(app):
-                                return
-                            if app not in self.objects:
-                                if await self.create_app_object(app) is None:
-                                    return
-                                await self.AD.threading.assign_app_threads()
-                            await self.start_app(app)
-
-                    asyncio.create_task(create_and_start_cancelled_app())
-                else:
-                    asyncio.create_task(self.start_app(app))
+                self._schedule_app_start(app)
             case ("stop", str()):
+                for reservation in self.pending_app_start_reservations.get(app, ()):
+                    reservation.set()
                 asyncio.create_task(self.stop_app(app, delete=False))
             case ("restart", str()):
-                asyncio.create_task(self.restart_app(app))
+                self._schedule_app_start(app, restart=True)
             case ("reload", _):
                 asyncio.create_task(self.check_app_updates(mode=UpdateMode.RELOAD_APPS))
             case (_, str()):
