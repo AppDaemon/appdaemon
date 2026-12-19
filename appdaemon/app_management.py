@@ -470,6 +470,7 @@ class AppManagement:
                     raise ade.AppDependencyError(*exc_args)
 
         try:
+            self.objects[app_name].running = True
             await self.initialize_app(app_name)
         except Exception as e:
             self.logger.warning(f"App '{app_name}' failed to start")
