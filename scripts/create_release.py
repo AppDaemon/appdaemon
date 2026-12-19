@@ -1,6 +1,7 @@
 """Print release notes with ``uv run scripts/create_release.py``.
 
 Set GH_TOKEN or GITHUB_TOKEN to a GitHub personal access token before running.
+Run from a clean dev branch synchronized with origin/dev and ahead of origin/master.
 """
 
 import os
@@ -27,8 +28,35 @@ def history_section(history: str, version: str) -> tuple[str, str]:
     return history[headings[0].start() : headings[1].start()].strip(), headings[1].group(1)
 
 
-def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8").stdout
+def git(*args: str, timeout: float | None = None) -> str:
+    return subprocess.run(["git", *args], cwd=ROOT, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=timeout).stdout
+
+
+def validate_release_state() -> None:
+    if git("branch", "--show-current").strip() != "dev":
+        raise ValueError("The current branch must be dev.")
+    if git("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none").strip():
+        raise ValueError("The worktree must be clean, including untracked files.")
+
+    refs = {}
+    for line in git("ls-remote", "--heads", "origin", "refs/heads/dev", "refs/heads/master", timeout=30).splitlines():
+        sha, ref = line.split("\t", 1)
+        refs[ref] = sha
+    if "refs/heads/dev" not in refs or "refs/heads/master" not in refs:
+        raise ValueError("Both origin/dev and origin/master must exist.")
+
+    if git("rev-parse", "HEAD").strip() != refs["refs/heads/dev"]:
+        raise ValueError("dev must be up to date with origin/dev and have no unpushed commits.")
+
+    master = refs["refs/heads/master"]
+    try:
+        git("cat-file", "-e", f"{master}^{{commit}}")
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("The current origin/master commit is unavailable locally; run git fetch origin master.") from exc
+
+    behind, ahead = (int(count) for count in git("rev-list", "--left-right", "--count", f"{master}...HEAD").split())
+    if behind or not ahead:
+        raise ValueError("dev must be ahead of origin/master and not behind it.")
 
 
 def release_commits(previous_version: str) -> list[tuple[str, str, bool]]:
@@ -79,6 +107,7 @@ def generate_release_text(version: str) -> str:
         raise ValueError("Set GH_TOKEN or GITHUB_TOKEN. Generate a token at https://github.com/settings/personal-access-tokens/new")
     if version == "unknown":
         raise ValueError("Unable to determine the AppDaemon version.")
+    validate_release_state()
     section, previous_version = history_section((ROOT / "docs" / "HISTORY.md").read_text(encoding="utf-8"), version)
     commits = release_commits(previous_version)
     commit_ids = {sha for sha, _, _ in commits}
@@ -108,7 +137,7 @@ def main():
         print(generate_release_text(__version__))
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Git failed: {exc.stderr.strip() or exc}") from exc
-    except (OSError, ValueError, requests.RequestException) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired, requests.RequestException) as exc:
         raise SystemExit(f"Unable to generate release notes: {exc}") from exc
 
 
