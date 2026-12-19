@@ -459,13 +459,7 @@ class AppManagement:
 
             await self.increase_inactive_apps(app_name)
 
-            await self.AD.callbacks.clear_callbacks(app_name)
-
-            self.AD.futures.cancel_futures(app_name)
-
-            self.AD.services.clear_services(app_name)
-
-            await self.AD.sched.terminate_app(app_name)
+            await self._clear_app_non_http_resources(app_name)
 
             await self.set_state(app_name, state="terminated")
             await self.set_state(app_name, instancecallbacks=0)
@@ -476,6 +470,12 @@ class AppManagement:
 
             if self.AD.http is not None:
                 await self.AD.http.terminate_app(app_name)
+
+    async def _clear_app_non_http_resources(self, app_name: str) -> None:
+        await self.AD.callbacks.clear_callbacks(app_name)
+        self.AD.futures.cancel_futures(app_name)
+        self.AD.services.clear_services(app_name)
+        await self.AD.sched.terminate_app(app_name)
 
     async def start_app(self, app_name: str):
         """Initializes a new object and runs the initialize function of the app.
@@ -519,9 +519,13 @@ class AppManagement:
         except Exception as e:
             self.logger.warning(f"App '{app_name}' failed to start")
 
+            self.objects[app_name].running = False
+            await self._clear_app_non_http_resources(app_name)
+            if self.AD.http is not None:
+                await self.AD.http.terminate_app(app_name)
             await self.increase_inactive_apps(app_name)
             await self.set_state(app_name, state="initialize_error")
-            self.objects[app_name].running = False
+            await self.set_state(app_name, instancecallbacks=0)
             raise ade.InitializationFail(app_name) from e
         else:
             await self.increase_active_apps(app_name)

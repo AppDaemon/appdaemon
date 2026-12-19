@@ -102,6 +102,10 @@ Optionally, a class can add a ``terminate()`` function. This function
 will be called ahead of the reload to allow the class to perform any
 tidy up that is necessary.
 
+If ``initialize()`` fails, AppDaemon clears the app's registrations and
+cancels its tracked futures. It does not call ``terminate()`` as part of
+this failure cleanup.
+
 WARNING: Unlike other types of callback, calls to ``initialize()`` and
 ``terminate()`` are synchronous to AppDaemon's management code to ensure
 that initialization or cleanup is completed before the App is loaded or

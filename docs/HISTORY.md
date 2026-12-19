@@ -33,7 +33,7 @@
 - Report failed Home Assistant state updates to the calling app instead of updating local state
 - Do not recreate the example app configuration in existing Docker apps directories
 - Stop running apps and their dependents when their configuration is disabled
-
+- Clean up app registrations when initialization fails so retries can register them again
 
 **Breaking Changes**
 

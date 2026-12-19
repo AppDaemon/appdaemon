@@ -2,11 +2,17 @@ import asyncio
 import os
 from pathlib import Path
 from shutil import copyfile
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from appdaemon.exceptions import InitializationFail
+from appdaemon.http import HTTP
+from appdaemon.models.config import MainConfig
+from appdaemon.models.config.http import HTTPConfig
 from appdaemon.models.internal.app_management import UpdateMode
 from appdaemon.utils.file import read_config_file
+from pydantic import HttpUrl
 
 from tests.conftest import ConfiguredAppDaemonFunc
 
@@ -161,6 +167,96 @@ async def test_editing_already_disabled_app_does_not_stop_manual_start(
         await apps.check_app_updates()
         assert apps.is_app_running(APP_NAME)
         assert apps.get_app(APP_NAME) is original
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.parametrize("async_initialize", [False, True])
+@pytest.mark.parametrize("http_enabled", [False, True])
+@pytest.mark.asyncio(loop_scope="session")
+async def test_failed_initialization_cleans_resources_before_retry(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    async_initialize: bool,
+    http_enabled: bool,
+) -> None:
+    app_cfgs = {APP_NAME: {"module": "hello", "class": "HelloWorld"}}
+    http = None
+    try:
+        async with configured_appdaemon(app_cfgs=app_cfgs) as (ad, _):
+            await ad.utility.app_update_event.wait()
+            apps = ad.app_management
+            assert await apps.stop_app(APP_NAME)
+            app = apps.get_app(APP_NAME)
+            if http_enabled:
+                http = HTTP(ad, MainConfig(appdaemon=ad.config, http=HTTPConfig(url=HttpUrl("http://127.0.0.1:5050"))))
+                monkeypatch.setattr(http, "stream_update", AsyncMock())
+                ad.http = http
+
+            async def callback(*args, **kwargs):
+                return "ok", 200
+
+            if http is not None:
+                await http.register_endpoint(callback, "other-endpoint", CREATED_APP)
+                await http.register_route(callback, "other-route", CREATED_APP)
+            pending = asyncio.get_running_loop().create_future()
+            ad.futures.add_future(APP_NAME, pending)
+            attempts = 0
+            terminated = []
+
+            def terminate(self):
+                terminated.append(True)
+
+            def initialize(self):
+                nonlocal attempts
+                attempts += 1
+                self.register_endpoint(callback, "failed-app-endpoint")
+                self.register_route(callback, "failed-app-route")
+                self.listen_event(callback, "failure-test-event")
+                self.run_in(callback, 600)
+                self.register_service("failure/test", callback)
+                if attempts == 1:
+                    raise ValueError("initialization failed after registration")
+
+            async def initialize_async(self):
+                nonlocal attempts
+                attempts += 1
+                await self.register_endpoint(callback, "failed-app-endpoint")
+                await self.register_route(callback, "failed-app-route")
+                await self.listen_event(callback, "failure-test-event")
+                await self.run_in(callback, 600)
+                self.register_service("failure/test", callback)
+                if attempts == 1:
+                    raise ValueError("initialization failed after registration")
+
+            monkeypatch.setattr(type(app), "initialize", initialize_async if async_initialize else initialize)
+            monkeypatch.setattr(type(app), "terminate", terminate, raising=False)
+
+            with pytest.raises(InitializationFail) as exc_info:
+                await apps.start_app(APP_NAME)
+            assert isinstance(exc_info.value.__cause__, ValueError)
+            assert not terminated
+            assert not apps.is_app_running(APP_NAME)
+            assert await apps.get_state(APP_NAME) == "initialize_error"
+            if http is not None:
+                assert APP_NAME not in http.app_endpoints
+                assert APP_NAME not in http.app_routes
+                assert CREATED_APP in http.app_endpoints
+                assert CREATED_APP in http.app_routes
+            assert APP_NAME not in ad.callbacks.callbacks
+            assert APP_NAME not in ad.sched.schedule
+            assert not ad.services.list_app_services(APP_NAME)
+            assert pending.cancelled()
+
+            await apps.start_app(APP_NAME)
+            assert apps.is_app_running(APP_NAME)
+            if http is not None:
+                assert len(http.app_endpoints[APP_NAME]) == 1
+                assert len(http.app_routes[APP_NAME]) == 1
+            assert not terminated
+    finally:
+        if http is not None:
+            http.executor.shutdown(wait=True)
 
 
 @pytest.mark.ci
