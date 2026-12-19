@@ -8,12 +8,51 @@ import yaml
 logger = logging.getLogger("AppDaemon._utility.file.yaml")
 
 
+class _YamlReference(str):
+    # Keep tagged keys distinct from string literals with the same text.
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _YamlReference) and str.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    def __hash__(self) -> int:
+        return hash((_YamlReference, str(self)))
+
+
+class _RoundTripLoader(yaml.SafeLoader):
+    pass
+
+
+class _RoundTripDumper(yaml.SafeDumper):
+    pass
+
+
+def _read_reference(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> _YamlReference:
+    return _YamlReference(f"{node.tag} {loader.construct_scalar(node)}")
+
+
+def _write_reference(dumper: yaml.SafeDumper, reference: _YamlReference) -> yaml.ScalarNode:
+    tag, value = reference.split(" ", 1)
+    return dumper.represent_scalar(tag, value)
+
+
+for _tag in ("!include", "!env_var", "!secret"):
+    _RoundTripLoader.add_constructor(_tag, _read_reference)
+_RoundTripDumper.add_representer(_YamlReference, _write_reference)
+
+
 def write_yaml_config(path, **kwargs):
     with open(path, "w") as stream:
-        yaml.dump(kwargs, stream, Dumper=yaml.SafeDumper)
+        yaml.dump(kwargs, stream, Dumper=_RoundTripDumper)
 
 
-def read_yaml_config(file: Path) -> dict[str, dict[str, Any]] | None:
+def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str, dict[str, Any]] | None:
+    if not resolve_references:
+        with file.open("r") as stream:
+            config = yaml.load(stream, Loader=_RoundTripLoader)
+        return config if isinstance(config, dict) else None
+
     #
     # First locate secrets file
     #
