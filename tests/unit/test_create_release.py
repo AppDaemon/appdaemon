@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import subprocess
 import warnings
 from pathlib import Path
@@ -170,6 +171,111 @@ def test_release_checks_run_before_generating_notes(monkeypatch: pytest.MonkeyPa
     with pytest.raises(ValueError, match="not safe to release"):
         create_release.generate_release_text("1.1.0", "test-token")
     session.assert_not_called()
+
+
+@pytest.fixture
+def bump_repo(release_repo):
+    repo, _, git = release_repo
+    (repo / "pyproject.toml").write_text('[project]\nname = "appdaemon"\nversion = "1.2.9"\n', encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "HISTORY.md").write_text("# Change Log\n\n## 1.2.9 - Released\n\nExisting notes\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.pop("UV_LOCKED", None)
+    env.pop("UV_FROZEN", None)
+    subprocess.run(["uv", "lock", "--offline"], cwd=repo, env=env, check=True, capture_output=True)
+    return repo, git
+
+
+def test_bump_updates_project_lock_and_history_without_releasing(bump_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    repo, git = bump_repo
+    old_lock = (repo / "uv.lock").read_text(encoding="utf-8")
+    token = Mock(side_effect=AssertionError("bump must not request a token"))
+    post = Mock(side_effect=AssertionError("bump must not create a release"))
+    merge = Mock(side_effect=AssertionError("bump must not merge"))
+    monkeypatch.setattr(create_release, "github_token", token)
+    monkeypatch.setattr(create_release.requests, "post", post)
+    monkeypatch.setattr(create_release, "merge_and_push_release", merge)
+    monkeypatch.setenv("UV_LOCKED", "true")
+    monkeypatch.setenv("UV_FROZEN", "true")
+    monkeypatch.setenv("UV_NO_SYNC", "true")
+
+    create_release.main(["--bump"])
+
+    assert 'version = "1.2.10"' in (repo / "pyproject.toml").read_text(encoding="utf-8")
+    lock = (repo / "uv.lock").read_text(encoding="utf-8")
+    assert 'name = "appdaemon"\nversion = "1.2.10"' in lock
+    assert lock == old_lock.replace('version = "1.2.9"', 'version = "1.2.10"')
+    assert (repo / "docs" / "HISTORY.md").read_text(encoding="utf-8") == (
+        "# Change Log\n\n## 1.2.10\n\n**Features**\n\n**Fixes**\n\n**Breaking Changes**\n\n**Changes in Behavior**\n\n"
+        "## 1.2.9 - Released\n\nExisting notes\n"
+    )
+    assert "Version bumped to 1.2.10" in capsys.readouterr().out
+    assert git("branch", "--show-current") == "dev"
+    token.assert_not_called()
+    post.assert_not_called()
+    merge.assert_not_called()
+
+
+def test_bump_rejects_non_dev_before_modifying_files(bump_repo) -> None:
+    repo, git = bump_repo
+    git("switch", "master")
+    before = [(repo / path).read_bytes() for path in ("pyproject.toml", "uv.lock", "docs/HISTORY.md")]
+    with pytest.raises(SystemExit, match="current branch must be dev"):
+        create_release.main(["--bump"])
+    assert [(repo / path).read_bytes() for path in ("pyproject.toml", "uv.lock", "docs/HISTORY.md")] == before
+
+
+def test_bump_preserves_history_line_endings(bump_repo) -> None:
+    repo, _ = bump_repo
+    history = repo / "docs" / "HISTORY.md"
+    history.write_bytes(b"# Change Log\r\n\r\n## 1.2.9\r\n\r\nExisting notes\r\n")
+    create_release.main(["--bump"])
+    updated = history.read_bytes()
+    assert b"## 1.2.10\r\n\r\n**Features**" in updated
+    assert updated.replace(b"\r\n", b"").find(b"\n") == -1
+
+
+def test_bump_reports_uv_failure_without_writing_history(bump_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, _ = bump_repo
+    history = repo / "docs" / "HISTORY.md"
+    before = history.read_bytes()
+    original_run = subprocess.run
+
+    def failing_uv(args, **kwargs):
+        if args[:2] == ["uv", "version"]:
+            raise subprocess.CalledProcessError(1, args, stderr="lock failure")
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(create_release.subprocess, "run", failing_uv)
+    with pytest.raises(SystemExit, match="lock failure.*Check the project file before retrying"):
+        create_release.main(["--bump"])
+    assert history.read_bytes() == before
+
+
+@pytest.mark.parametrize("problem", ["version", "history", "lock"])
+def test_bump_rejects_invalid_input_without_modifying_files(bump_repo, problem: str) -> None:
+    repo, _ = bump_repo
+    if problem == "version":
+        (repo / "pyproject.toml").write_text('[project]\nname = "appdaemon"\nversion = "1.2.9rc1"\n', encoding="utf-8")
+    elif problem == "history":
+        (repo / "docs" / "HISTORY.md").write_text("# Change Log\n\n## 1.2.8\n", encoding="utf-8")
+    else:
+        lock_path = repo / "uv.lock"
+        lock_path.write_text(lock_path.read_text(encoding="utf-8").replace('version = "1.2.9"', 'version = "1.2.8"'), encoding="utf-8")
+    before = [(repo / path).read_bytes() for path in ("pyproject.toml", "uv.lock", "docs/HISTORY.md")]
+    error = {"version": "three-part numeric version", "history": "Latest history version must match", "lock": "uv.lock must contain exactly one"}
+    with pytest.raises(SystemExit, match=error[problem]):
+        create_release.main(["--bump"])
+    assert [(repo / path).read_bytes() for path in ("pyproject.toml", "uv.lock", "docs/HISTORY.md")] == before
+
+
+def test_bump_and_test_modes_cannot_be_combined(bump_repo) -> None:
+    repo, _ = bump_repo
+    before = [(repo / path).read_bytes() for path in ("pyproject.toml", "uv.lock", "docs/HISTORY.md")]
+    with pytest.raises(SystemExit) as exc:
+        create_release.main(["--bump", "--test"])
+    assert exc.value.code == 2
+    assert [(repo / path).read_bytes() for path in ("pyproject.toml", "uv.lock", "docs/HISTORY.md")] == before
 
 
 @pytest.mark.parametrize("tag_type", ["missing", "lightweight", "annotated"])

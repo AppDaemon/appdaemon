@@ -4,6 +4,7 @@ Provide a token with repository Contents read and write access when prompted,
 or set GH_TOKEN or GITHUB_TOKEN.
 Run from a clean dev branch synchronized with origin/dev and ahead of origin/master.
 Use --test to print release notes without creating a release or modifying Git.
+Use --bump on dev to increment the patch version and prepare the change log.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -64,6 +66,58 @@ def history_section(history: str, version: str) -> tuple[str, str]:
 
 def git(*args: str, timeout: float | None = None) -> str:
     return subprocess.run(["git", *args], cwd=ROOT, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=timeout).stdout
+
+
+def bump_version() -> str:
+    if git("branch", "--show-current").strip() != "dev":
+        raise ValueError("The current branch must be dev.")
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8")).get("project")
+    version = project.get("version") if isinstance(project, dict) else None
+    if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
+        raise ValueError("Project version must be a three-part numeric version.")
+    major, minor, patch = version.split(".")
+    next_version = f"{major}.{minor}.{int(patch) + 1}"
+
+    history_path = ROOT / "docs" / "HISTORY.md"
+    history = history_path.read_bytes().decode("utf-8")
+    heading = re.search(r"^##[ \t]+(\S+)(?:[ \t]+[^\r\n]*)?[ \t]*\r?$", history, re.MULTILINE)
+    if heading is None or heading.group(1) != version:
+        raise ValueError(f"Latest history version must match project version {version}.")
+    newline = "\r\n" if "\r\n" in history else "\n"
+    section = newline.join([f"## {next_version}", "", "**Features**", "", "**Fixes**", "", "**Breaking Changes**", "", "**Changes in Behavior**", "", ""])
+    updated_history = history[: heading.start()] + section + history[heading.start() :]
+
+    lock_path = ROOT / "uv.lock"
+    lock = lock_path.read_bytes().decode("utf-8")
+    lock_entries = list(re.finditer(r'(?m)^\[\[package\]\]\r?\nname = "appdaemon"\r?\nversion = "([^"\r\n]+)"\r?\nsource = \{ (?:editable|virtual) = "\." \}\r?$', lock))
+    if len(lock_entries) != 1 or lock_entries[0].group(1) != version:
+        raise ValueError(f"uv.lock must contain exactly one local appdaemon package at version {version}.")
+    lock_entry = lock_entries[0]
+    updated_lock = lock[: lock_entry.start(1)] + next_version + lock[lock_entry.end(1) :]
+
+    env = os.environ.copy()
+    env.pop("UV_LOCKED", None)
+    env.pop("UV_FROZEN", None)
+    env.pop("UV_NO_SYNC", None)
+    try:
+        subprocess.run(["uv", "version", next_version, "--frozen", "--offline"], cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        raise ValueError(f"Unable to update the project version: {detail}. Check the project file before retrying.") from exc
+    try:
+        if lock_path.read_bytes() != lock.encode("utf-8"):
+            raise ValueError("uv.lock changed during the bump. The project version was updated; check both files before retrying.")
+        lock_path.write_bytes(updated_lock.encode("utf-8"))
+    except OSError as exc:
+        raise ValueError("The project version was updated, but uv.lock could not be written. Check both files before retrying.") from exc
+    try:
+        if history_path.read_bytes() != history.encode("utf-8"):
+            raise ValueError("History changed during the bump. The project version and lockfile were updated; check all three files before retrying.")
+        history_path.write_bytes(updated_history.encode("utf-8"))
+    except OSError as exc:
+        raise ValueError("Project version and lockfile were updated, but history could not be written. Check all three files before retrying.") from exc
+    return next_version
 
 
 def validate_release_state() -> str:
@@ -294,10 +348,16 @@ def merge_and_push_release(release_commit: str) -> None:
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--test", action="store_true", help="Print release notes without creating a release or modifying Git.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", action="store_true", help="Print release notes without creating a release or modifying Git.")
+    mode.add_argument("--bump", action="store_true", help="Increment the patch version and add an empty history section.")
     args = parser.parse_args(argv)
     phase = "generate release notes"
     try:
+        if args.bump:
+            phase = "bump version"
+            print(f"Version bumped to {bump_version()}.")
+            return
         token = github_token()
         notes, release_commit = generate_release_text(__version__, token, test_mode=args.test)
         print(notes)
