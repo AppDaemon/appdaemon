@@ -36,6 +36,8 @@
 - Do not recreate the example app configuration in existing Docker apps directories
 - Stop running apps and their dependents when their configuration is disabled
 - Clean up app registrations when initialization fails so retries can register them again
+- Fix Windows CP1252 locale raises UnicodeDecodeError when loading UTF-8 YAML config
+
 
 **Breaking Changes**
 

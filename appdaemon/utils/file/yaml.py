@@ -49,7 +49,7 @@ def write_yaml_config(path, **kwargs):
 
 def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str, dict[str, Any]] | None:
     if not resolve_references:
-        with file.open("r") as stream:
+        with file.open("r", encoding="utf-8") as stream:
             config = yaml.load(stream, Loader=_RoundTripLoader)
         return config if isinstance(config, dict) else None
 
@@ -73,7 +73,7 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     # Initially load file to see if secret directive is present
     #
     yaml.add_constructor("!secret", _dummy_secret, Loader=yaml.SafeLoader)
-    with file.open("r") as yamlfd:
+    with file.open("r", encoding="utf-8") as yamlfd:
         logger.debug("Reading config file: %s", file)
         config = yaml.safe_load(yamlfd)
 
@@ -91,7 +91,7 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     #
     try:
         if secrets_file.exists():
-            with secrets_file.open("r") as yamlfd:
+            with secrets_file.open("r", encoding="utf-8") as yamlfd:
                 global secrets
                 secrets = yaml.safe_load(yamlfd)
     except Exception:
@@ -107,7 +107,7 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
 
     yaml.add_constructor("!secret", _secret_yaml, Loader=yaml.SafeLoader)
 
-    with file.open("r") as yamlfd:
+    with file.open("r", encoding="utf-8") as yamlfd:
         return yaml.safe_load(yamlfd)
 
 
@@ -138,5 +138,5 @@ def _include_yaml(loader, node):
     if not os.path.isfile(filename) or filename.split(".")[-1] != "yaml":
         raise ValueError("{} is not a valid yaml file".format(filename))
 
-    with open(filename, "r") as f:
+    with open(filename, "r", encoding="utf-8") as f:
         return yaml.load(f, Loader=yaml.SafeLoader)
