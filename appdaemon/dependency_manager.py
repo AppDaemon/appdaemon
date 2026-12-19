@@ -27,7 +27,9 @@ class Dependencies(ABC):
         self.files.update(new_files)
         for bf, mtime in deepcopy(self.bad_files):
             new_mtime = self.files.mtimes.get(bf)
-            if new_mtime != mtime:
+            if new_mtime is None:
+                self.bad_files.remove((bf, mtime))
+            elif new_mtime != mtime:
                 assert new_mtime > mtime, f"File {bf} was modified in the future"
                 self.bad_files.remove((bf, mtime))
 
