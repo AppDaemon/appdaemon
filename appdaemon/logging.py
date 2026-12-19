@@ -1,4 +1,3 @@
-import copy
 import datetime
 import json
 import logging
@@ -12,7 +11,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .appdaemon import AppDaemon
 from .utils.functools import _sanitize_kwargs
-from .utils.misc import Singleton
+from .utils.misc import Singleton, callback_kwargs_metadata
+from .utils.misc import deepcopy as ad_deepcopy
 from .utils.threading import run_in_executor
 
 if TYPE_CHECKING:
@@ -581,7 +581,7 @@ class Logging(metaclass=Singleton):
             for thislevel in self.log_levels:
                 if self.log_levels[thislevel] >= self.log_levels[level]:
                     handle = uuid.uuid4().hex
-                    cb_kwargs = copy.deepcopy(kwargs)
+                    cb_kwargs = ad_deepcopy(kwargs)
                     if log is not None:
                         cb_kwargs["log"] = log
                     cb_kwargs["level"] = thislevel
@@ -624,7 +624,7 @@ class Logging(metaclass=Singleton):
                             "pinned_thread": pin_thread,
                             "fired": 0,
                             "executed": 0,
-                            "kwargs": cb_kwargs,
+                            "kwargs": callback_kwargs_metadata(cb_kwargs),
                         },
                     )
 

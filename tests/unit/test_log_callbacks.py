@@ -1,5 +1,6 @@
 import asyncio
 import logging as stdlib_logging
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -58,6 +59,26 @@ async def test_listen_log_defaults_to_all_log_types_and_preserves_explicit_filte
         "main_log",
         "all_logs",
     ]
+
+
+@pytest.mark.asyncio
+async def test_log_levels_preserve_object_identity_with_independent_kwargs():
+    logging = _make_logging()
+    obj = threading.RLock()
+    nested = {"object": obj}
+    handles = await logging.add_log_callback(
+        namespace="admin",
+        name="all_logs",
+        callback=lambda **kwargs: None,
+        level="WARNING",
+        nested=nested,
+    )
+
+    callbacks = [logging.AD.callbacks.callbacks["all_logs"][handle] for handle in handles]
+    assert {callback["kwargs"]["level"] for callback in callbacks} == {"WARNING", "ERROR", "CRITICAL"}
+    assert len({id(callback["kwargs"]) for callback in callbacks}) == 3
+    assert len({id(callback["kwargs"]["nested"]) for callback in callbacks}) == 3
+    assert all(callback["kwargs"]["nested"]["object"] is obj for callback in callbacks)
 
 
 def test_log_subscription_handler_accepts_debug_records():

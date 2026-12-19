@@ -7,6 +7,7 @@
 - Logs can be written as one JSON object per line with `output_format: json`
 - Optimization of the file dependency graph
 - Load apps added in new directories without restarting AppDaemon
+- Allow objects in listener and scheduled callback keyword arguments
 
 **Fixes**
 
@@ -30,6 +31,7 @@
 - Fixed scheduler callback keyword arguments being nested instead of passed through
 - Restart MQTT-dependent apps after the broker reconnects
 - Report failed Home Assistant state updates to the calling app instead of updating local state
+
 
 **Breaking Changes**
 

@@ -1721,6 +1721,11 @@ Users are able to specify additional keyword arguments to be passed to the
 callback via the standard Python ``**kwargs`` mechanism. Keyword arguments
 are then available as a standard Python dictionary in the callback.
 
+User-defined object values are passed through without copying the objects.
+Built-in containers are copied for dispatch. Admin callback metadata is a
+snapshot: non-primitive objects are represented by their type, and recursive
+references by ``<recursive>``.
+
 The only restriction is that they cannot be the same as any constraint name
 for obvious reasons. For example, to pass the parameter ``arg1=123``
 through to a callback you would register a callback as follows:

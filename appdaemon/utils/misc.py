@@ -1,4 +1,5 @@
 from logging import Logger
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -34,35 +35,61 @@ def rreplace(s, old, new, occurrence):
     return new.join(li)
 
 
-def deepcopy(data):
-    result = None
-
-    if isinstance(data, dict):
+def deepcopy(data, memo: dict[int, Any] | None = None):
+    memo = {} if memo is None else memo
+    data_id = id(data)
+    if data_id in memo:
+        return memo[data_id]
+    if type(data) is dict:
         result = {}
+        memo[data_id] = result
         for key, value in data.items():
-            result[key] = deepcopy(value)
-
-        assert id(result) != id(data)
-
-    elif isinstance(data, list):
+            result[key] = deepcopy(value, memo)
+    elif type(data) is list:
         result = []
+        memo[data_id] = result
         for item in data:
-            result.append(deepcopy(item))
-
-        assert id(result) != id(data)
-
-    elif isinstance(data, tuple):
-        aux = []
-        for item in data:
-            aux.append(deepcopy(item))
-        result = tuple(aux)
-
-        assert id(result) != id(data)
-
+            result.append(deepcopy(item, memo))
+    elif type(data) is tuple:
+        result = tuple(deepcopy(item, memo) for item in data)
+        if data_id in memo:
+            return memo[data_id]
+        memo[data_id] = result
     else:
         result = data
 
     return result
+
+
+def callback_kwargs_metadata(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Create copyable, JSON-compatible callback metadata without copying user objects."""
+    def describe(value: Any) -> str:
+        cls = type(value)
+        return f"<{cls.__module__}.{cls.__qualname__}>"
+
+    def key_string(key: Any) -> str:
+        if type(key) is str:
+            return key
+        if key is None or type(key) in (int, float, bool):
+            return str(key)
+        return describe(key)
+
+    def snapshot(value: Any, ancestors: set[int]) -> Any:
+        if value is None or type(value) in (str, bool, int, float):
+            return value
+        if type(value) not in (dict, list, tuple):
+            return describe(value)
+        if id(value) in ancestors:
+            return "<recursive>"
+        ancestors.add(id(value))
+        try:
+            if type(value) is dict:
+                return {key_string(key): snapshot(item, ancestors) for key, item in value.items()}
+            return [snapshot(item, ancestors) for item in value]
+        finally:
+            ancestors.remove(id(value))
+
+    return snapshot(kwargs, set())
 
 
 def deprecation_warnings(model: BaseModel, logger: Logger):

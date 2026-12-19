@@ -14,6 +14,7 @@ from . import exceptions as ade
 from .types import TimeDeltaLike
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
+from .utils.misc import callback_kwargs_metadata
 from .utils.state import ADWritebackType, PersistentDict, find_unreadable_store_files
 from .utils.str import dt_to_str
 
@@ -401,7 +402,7 @@ class State:
                 "pinned_thread": pin_thread,
                 "fired": 0,
                 "executed": 0,
-                "kwargs": kwargs,
+                "kwargs": callback_kwargs_metadata(kwargs),
             },
         )
 
