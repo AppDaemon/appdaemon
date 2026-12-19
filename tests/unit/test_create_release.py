@@ -219,19 +219,129 @@ def test_main_creates_draft_from_generated_notes(release_repo, monkeypatch: pyte
     assert payload["tag_name"] == "1.1.0"
     assert payload["target_commitish"] == commit
     assert payload["body"] == "## 1.1.0\n\nNew feature\n\n## Merged pull requests\n\nNone\n\n## Direct commits\n\n- Alice: 2 commits"
-    assert "Draft release created: https://github.com/AppDaemon/appdaemon/releases/1" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Draft release created: https://github.com/AppDaemon/appdaemon/releases/1" in output
+    assert "Merged dev into master, pushed master, and returned to dev." in output
+    assert git("branch", "--show-current") == "dev"
+    assert git("rev-parse", "master") == commit
+    assert git("ls-remote", "--heads", "origin", "master").split()[0] == commit
 
 
 def test_main_reports_draft_creation_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(create_release, "github_token", lambda: "test-token")
     monkeypatch.setattr(create_release, "generate_release_text", lambda *args, **kwargs: ("Release notes", "commit"))
+    monkeypatch.setattr(create_release, "validate_merge_state", lambda commit: None)
     monkeypatch.setattr(create_release, "create_draft_release", Mock(side_effect=requests.HTTPError("GitHub validation failed")))
     with pytest.raises(SystemExit, match="Unable to create draft release: GitHub validation failed"):
         create_release.main([])
 
 
-@pytest.mark.parametrize("skip_branch_checks", [False, True])
-def test_create_draft_rejects_tag_on_different_commit(release_repo, monkeypatch: pytest.MonkeyPatch, skip_branch_checks: bool) -> None:
+def test_merge_fast_forwards_stale_local_master(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    git("commit", "--allow-empty", "-m", "another dev commit")
+    git("push", "origin", "dev")
+    git("push", "origin", "dev^:master")
+    git("config", "push.followTags", "true")
+    git("tag", "-a", "unrelated", "-m", "do not push")
+    commit = git("rev-parse", "HEAD")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+
+    create_release.merge_and_push_release(commit)
+
+    assert git("branch", "--show-current") == "dev"
+    assert git("rev-parse", "master") == commit
+    assert git("ls-remote", "--heads", "origin", "master").split()[0] == commit
+    assert git("ls-remote", "--tags", "origin", "unrelated") == ""
+
+
+def test_merge_state_rejects_local_master_with_unpushed_commits(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    git("switch", "master")
+    git("commit", "--allow-empty", "-m", "local master commit")
+    git("switch", "dev")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    with pytest.raises(ValueError, match="Local master must exist and be at or behind origin/master"):
+        create_release.validate_merge_state(git("rev-parse", "HEAD"))
+
+
+def test_merge_state_rejects_different_github_master(release_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, _, git = release_repo
+    other_remote = tmp_path / "github.git"
+    subprocess.run(["git", "init", "--bare", str(other_remote)], check=True, capture_output=True)
+    git("push", str(other_remote), "dev:master")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(other_remote))
+    with pytest.raises(ValueError, match="origin/master must match GitHub"):
+        create_release.validate_merge_state(git("rev-parse", "HEAD"))
+
+
+def test_changed_dev_after_draft_does_not_merge(release_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    _, remote, git = release_repo
+    commit = git("rev-parse", "HEAD")
+    master = git("rev-parse", "master")
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    monkeypatch.setattr(create_release, "github_token", lambda: "test-token")
+    monkeypatch.setattr(create_release, "generate_release_text", lambda *args, **kwargs: ("Release notes", commit))
+    response = Mock(status_code=201)
+    response.json.return_value = {"draft": True, "tag_name": create_release.__version__, "html_url": "https://github.com/AppDaemon/appdaemon/releases/1"}
+
+    def post(*args, **kwargs):
+        git("commit", "--allow-empty", "-m", "change after draft")
+        return response
+
+    monkeypatch.setattr(create_release.requests, "post", post)
+    with pytest.raises(SystemExit, match="Unable to merge dev into master and push"):
+        create_release.main([])
+    assert "Draft release created: https://github.com/AppDaemon/appdaemon/releases/1" in capsys.readouterr().out
+    assert git("branch", "--show-current") == "dev"
+    assert git("rev-parse", "master") == master
+    assert git("ls-remote", "--heads", "origin", "master").split()[0] == master
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_failed_push_reports_error_and_attempts_return_to_dev(release_repo, monkeypatch: pytest.MonkeyPatch, restore_fails: bool) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    original_git = create_release.git
+
+    def failing_git(*args: str, timeout: float | None = None) -> str:
+        if args[0] == "push":
+            raise subprocess.CalledProcessError(1, args, stderr="push rejected")
+        if args == ("switch", "dev") and restore_fails:
+            raise subprocess.CalledProcessError(1, args, stderr="switch rejected")
+        return original_git(*args, timeout=timeout)
+
+    monkeypatch.setattr(create_release, "git", failing_git)
+    commit = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError) as exc:
+        create_release.merge_and_push_release(commit)
+    assert "push rejected" in str(exc.value)
+    assert "Local master was advanced" in str(exc.value)
+    if restore_fails:
+        assert "switch rejected" in str(exc.value)
+    assert git("branch", "--show-current") == ("master" if restore_fails else "dev")
+    assert git("rev-parse", "master") == commit
+    assert git("ls-remote", "--heads", "origin", "master").split()[0] != commit
+
+
+def test_successful_push_reports_failure_to_return_to_dev(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, remote, git = release_repo
+    monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
+    original_git = create_release.git
+
+    def failing_switch(*args: str, timeout: float | None = None) -> str:
+        if args == ("switch", "dev"):
+            raise subprocess.CalledProcessError(1, args, stderr="switch rejected")
+        return original_git(*args, timeout=timeout)
+
+    monkeypatch.setattr(create_release, "git", failing_switch)
+    commit = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="master was pushed, but switching back to dev failed"):
+        create_release.merge_and_push_release(commit)
+    assert git("branch", "--show-current") == "master"
+    assert git("ls-remote", "--heads", "origin", "master").split()[0] == commit
+
+
+def test_create_draft_rejects_tag_on_different_commit(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
     _, remote, git = release_repo
     monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
     monkeypatch.setenv("GH_TOKEN", "test-token")
@@ -240,7 +350,7 @@ def test_create_draft_rejects_tag_on_different_commit(release_repo, monkeypatch:
     post = Mock()
     monkeypatch.setattr(create_release.requests, "post", post)
     with pytest.raises(ValueError, match="already points to a different commit"):
-        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token", skip_branch_checks=skip_branch_checks)
+        create_release.create_draft_release("1.1.0", "Release notes", git("rev-parse", "HEAD"), "test-token")
     post.assert_not_called()
 
 
@@ -252,15 +362,7 @@ def test_create_draft_rejects_changed_dev(release_repo, monkeypatch: pytest.Monk
     post.assert_not_called()
 
 
-def test_create_draft_rejects_changed_head_when_skipping_checks(release_repo, monkeypatch: pytest.MonkeyPatch) -> None:
-    post = Mock()
-    monkeypatch.setattr(create_release.requests, "post", post)
-    with pytest.raises(ValueError, match="HEAD changed"):
-        create_release.create_draft_release("1.1.0", "Release notes", "old-commit", "test-token", skip_branch_checks=True)
-    post.assert_not_called()
-
-
-def test_skip_branch_checks_creates_draft_on_dirty_non_dev_branch(release_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+def test_test_mode_only_prints_notes_on_dirty_non_dev_branch(release_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     repo, remote, git = release_repo
     git("switch", "-c", "testing")
     (repo / "docs").mkdir()
@@ -268,7 +370,6 @@ def test_skip_branch_checks_creates_draft_on_dirty_non_dev_branch(release_repo, 
     git("add", "docs/HISTORY.md")
     git("commit", "-m", "history")
     git("tag", "1.0.0", "master")
-    git("push", "origin", "testing", "--tags")
     commit = git("rev-parse", "HEAD")
     (repo / "tracked").write_text("uncommitted change", encoding="utf-8")
     monkeypatch.setenv("GH_TOKEN", "test-token")
@@ -276,25 +377,44 @@ def test_skip_branch_checks_creates_draft_on_dirty_non_dev_branch(release_repo, 
     monkeypatch.setattr(create_release, "REPOSITORY_URL", str(remote))
     guard = Mock(side_effect=AssertionError("branch checks must be skipped"))
     monkeypatch.setattr(create_release, "validate_release_state", guard)
-    monkeypatch.setattr(create_release, "associated_pull_requests", lambda session, sha, *, require_commit=False: [])
-    response = Mock(status_code=201)
-    response.json.return_value = {"draft": True, "tag_name": "1.1.0", "html_url": "https://github.com/AppDaemon/appdaemon/releases/1"}
-    post = Mock(return_value=response)
-    monkeypatch.setattr(create_release.requests, "post", post)
 
-    create_release.main(["--skip-branch-checks"])
+    def associated_pull_requests(session, sha, *, require_commit=False):
+        assert not require_commit
+        return []
+
+    monkeypatch.setattr(create_release, "associated_pull_requests", associated_pull_requests)
+    original_git = create_release.git
+
+    def read_only_git(*args: str, timeout: float | None = None) -> str:
+        assert args[0] in {"rev-parse", "merge-base", "log"}
+        return original_git(*args, timeout=timeout)
+
+    monkeypatch.setattr(create_release, "git", read_only_git)
+    post = Mock(side_effect=AssertionError("test mode must not create a release"))
+    monkeypatch.setattr(create_release.requests, "post", post)
+    merge = Mock(side_effect=AssertionError("test mode must not merge"))
+    monkeypatch.setattr(create_release, "merge_and_push_release", merge)
+
+    create_release.main(["--test"])
 
     guard.assert_not_called()
-    assert post.call_args.kwargs["json"]["target_commitish"] == commit
-    assert post.call_args.kwargs["json"]["draft"] is True
-    assert "Branch and worktree checks are skipped" in capsys.readouterr().err
+    post.assert_not_called()
+    merge.assert_not_called()
+    assert "Test release" in capsys.readouterr().out
+    assert git("branch", "--show-current") == "testing"
+    assert git("rev-parse", "HEAD") == commit
+    assert git("status", "--porcelain") == "M tracked"
+    assert git("ls-remote", "--heads", "origin", "master").split()[0] == git("rev-parse", "master")
 
 
-def test_skip_branch_checks_is_not_in_help(capsys: pytest.CaptureFixture) -> None:
+def test_test_mode_is_in_help_and_old_option_is_rejected(capsys: pytest.CaptureFixture) -> None:
     with pytest.raises(SystemExit) as exc:
         create_release.main(["--help"])
     assert exc.value.code == 0
-    assert "--skip-branch-checks" not in capsys.readouterr().out
+    assert "--test" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        create_release.main(["--skip-branch-checks"])
+    assert exc.value.code == 2
 
 
 def test_create_draft_requires_same_github_dev(release_repo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

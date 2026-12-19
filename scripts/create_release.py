@@ -1,8 +1,9 @@
-"""Create a draft GitHub release with ``uv run scripts/create_release.py``.
+"""Create a draft release and merge dev into master with ``uv run scripts/create_release.py``.
 
 Provide a token with repository Contents read and write access when prompted,
 or set GH_TOKEN or GITHUB_TOKEN.
 Run from a clean dev branch synchronized with origin/dev and ahead of origin/master.
+Use --test to print release notes without creating a release or modifying Git.
 """
 
 import argparse
@@ -147,10 +148,10 @@ def associated_pull_requests(session: requests.Session, sha: str, *, require_com
         page += 1
 
 
-def generate_release_text(version: str, token: str, *, skip_branch_checks: bool = False) -> tuple[str, str]:
+def generate_release_text(version: str, token: str, *, test_mode: bool = False) -> tuple[str, str]:
     if version == "unknown":
         raise ValueError("Unable to determine the AppDaemon version.")
-    release_commit = git("rev-parse", "HEAD").strip() if skip_branch_checks else validate_release_state()
+    release_commit = git("rev-parse", "HEAD").strip() if test_mode else validate_release_state()
     section, previous_version = history_section((ROOT / "docs" / "HISTORY.md").read_text(encoding="utf-8"), version)
     commits = release_commits(previous_version, release_commit)
     commit_ids = {sha for sha, _, _ in commits}
@@ -160,7 +161,11 @@ def generate_release_text(version: str, token: str, *, skip_branch_checks: bool 
         session.headers.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
         session.headers["Authorization"] = f"Bearer {token}"
         for sha, _, _ in commits:
-            matched = [pr for pr in associated_pull_requests(session, sha, require_commit=sha == release_commit) if pr["merged_at"] is not None and pr["merge_commit_sha"] in commit_ids]
+            matched = [
+                pr
+                for pr in associated_pull_requests(session, sha, require_commit=not test_mode and sha == release_commit)
+                if pr["merged_at"] is not None and pr["merge_commit_sha"] in commit_ids
+            ]
             associations[sha] = matched
             for pr in matched:
                 pull_requests[pr["number"]] = pr
@@ -176,32 +181,29 @@ def generate_release_text(version: str, token: str, *, skip_branch_checks: bool 
     return notes, release_commit
 
 
-def create_draft_release(version: str, notes: str, release_commit: str, token: str, *, skip_branch_checks: bool = False) -> str:
-    current_commit = git("rev-parse", "HEAD").strip() if skip_branch_checks else validate_release_state()
+def create_draft_release(version: str, notes: str, release_commit: str, token: str) -> str:
+    current_commit = validate_release_state()
     if current_commit != release_commit:
-        raise ValueError(f"{'HEAD' if skip_branch_checks else 'dev'} changed while generating release notes; run the script again.")
+        raise ValueError("dev changed while generating release notes; run the script again.")
 
     tag = f"refs/tags/{version}"
     git("check-ref-format", tag)
     refs = {}
-    patterns = [tag, f"{tag}^{{}}"]
-    if not skip_branch_checks:
-        patterns.extend(["refs/heads/dev", "refs/heads/master"])
+    patterns = [tag, f"{tag}^{{}}", "refs/heads/dev", "refs/heads/master"]
     for line in git("ls-remote", REPOSITORY_URL, *patterns, timeout=30).splitlines():
         sha, ref = line.split("\t", 1)
         refs[ref] = sha
-    if not skip_branch_checks:
-        if refs.get("refs/heads/dev") != release_commit:
-            raise ValueError("GitHub's dev branch does not match the verified release commit.")
-        master = refs.get("refs/heads/master")
-        if not master:
-            raise ValueError("GitHub's master branch was not found.")
-        try:
-            behind, ahead = (int(count) for count in git("rev-list", "--left-right", "--count", f"{master}...{release_commit}").split())
-        except subprocess.CalledProcessError as exc:
-            raise ValueError("Unable to compare GitHub's master branch; fetch it and try again.") from exc
-        if behind or not ahead:
-            raise ValueError("dev must be ahead of GitHub's master branch and not behind it.")
+    if refs.get("refs/heads/dev") != release_commit:
+        raise ValueError("GitHub's dev branch does not match the verified release commit.")
+    master = refs.get("refs/heads/master")
+    if not master:
+        raise ValueError("GitHub's master branch was not found.")
+    try:
+        behind, ahead = (int(count) for count in git("rev-list", "--left-right", "--count", f"{master}...{release_commit}").split())
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Unable to compare GitHub's master branch; fetch it and try again.") from exc
+    if behind or not ahead:
+        raise ValueError("dev must be ahead of GitHub's master branch and not behind it.")
     if tag in refs and refs.get(f"{tag}^{{}}", refs[tag]) != release_commit:
         raise ValueError(f"GitHub tag {version} already points to a different commit.")
 
@@ -253,20 +255,62 @@ def create_draft_release(version: str, notes: str, release_commit: str, token: s
     return result["html_url"]
 
 
+def validate_merge_state(release_commit: str) -> None:
+    if validate_release_state() != release_commit:
+        raise ValueError("dev changed since release notes were generated.")
+    origin_master = git("ls-remote", "--heads", "origin", "refs/heads/master", timeout=30).split()
+    github_master = git("ls-remote", "--heads", REPOSITORY_URL, "refs/heads/master", timeout=30).split()
+    if len(origin_master) != 2 or origin_master != github_master:
+        raise ValueError("origin/master must match GitHub's master branch.")
+    try:
+        local_master = git("rev-parse", "--verify", "refs/heads/master^{commit}").strip()
+        git("merge-base", "--is-ancestor", local_master, origin_master[0])
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("Local master must exist and be at or behind origin/master, without divergent commits.") from exc
+
+
+def merge_and_push_release(release_commit: str) -> None:
+    validate_merge_state(release_commit)
+    git("switch", "master")
+    try:
+        git("merge", "--ff-only", release_commit)
+        try:
+            git("push", "--no-follow-tags", "origin", "refs/heads/master:refs/heads/master", timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Push timed out and may have succeeded; local master was advanced. Check origin/master before retrying.") from exc
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"Push failed: {exc.stderr.strip()}. Local master was advanced; check origin/master before retrying.") from exc
+    finally:
+        original_error = sys.exception()
+        try:
+            git("switch", "dev")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as restore_exc:
+            restore_error = restore_exc.stderr if isinstance(restore_exc, subprocess.CalledProcessError) else restore_exc
+            if original_error is None:
+                raise ValueError(f"master was pushed, but switching back to dev failed: {restore_error}") from restore_exc
+            error = original_error.stderr if isinstance(original_error, subprocess.CalledProcessError) else original_error
+            raise ValueError(f"Merge or push failed: {error}; also failed to switch back to dev: {restore_error}") from original_error
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--skip-branch-checks", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--test", action="store_true", help="Print release notes without creating a release or modifying Git.")
     args = parser.parse_args(argv)
     phase = "generate release notes"
     try:
-        if args.skip_branch_checks:
-            print("WARNING: Branch and worktree checks are skipped; the draft will target the current commit.", file=sys.stderr)
         token = github_token()
-        notes, release_commit = generate_release_text(__version__, token, skip_branch_checks=args.skip_branch_checks)
+        notes, release_commit = generate_release_text(__version__, token, test_mode=args.test)
         print(notes)
+        if args.test:
+            return
+        phase = "validate merge state"
+        validate_merge_state(release_commit)
         phase = "create draft release"
-        url = create_draft_release(__version__, notes, release_commit, token, skip_branch_checks=args.skip_branch_checks)
-        print(f"\nDraft release created: {url}")
+        url = create_draft_release(__version__, notes, release_commit, token)
+        print(f"\nDraft release created: {url}", flush=True)
+        phase = "merge dev into master and push"
+        merge_and_push_release(release_commit)
+        print("Merged dev into master, pushed master, and returned to dev.")
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Unable to {phase}: Git failed: {exc.stderr.strip() or exc}") from exc
     except (OSError, ValueError, subprocess.TimeoutExpired, requests.RequestException) as exc:
