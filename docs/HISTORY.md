@@ -22,7 +22,8 @@
 - Ensure log files and standard output streams use UTF-8 encoding
 - Fixed an issue that could cause a retry loop for SMB mounted files
 - Fixed an issue where listen_log requires log parameter instead of defaulting
-- Deleted apps are now correctly re,oved frm memory
+- Deleted apps are now correctly removed frm memory
+- run_every(), run_at_sunset(), run_daily() now correctly honor constraints
 
 **Breaking Changes**
 

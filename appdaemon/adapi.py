@@ -2825,11 +2825,12 @@ class ADAPI:
         delay = parse.parse_timedelta(delay)
         self.logger.debug(f"Registering run_in in {format_timedelta(delay)} for {self.name}")
         exec_time = (await self.get_now()) + delay
-        sched_func = functools.partial(callback, *args, **kwargs)
+        sched_func = functools.partial(callback, *args)
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=exec_time,
             callback=sched_func,
+            kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -2994,11 +2995,12 @@ class ADAPI:
 
         func = functools.partial(
             func,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             random_start=random_start_td,
             random_end=random_end_td,
             pin=pin,
             pin_thread=pin_thread,
+            kwargs=kwargs,
         )
         return await func()  # type: ignore
 
@@ -3324,9 +3326,10 @@ class ADAPI:
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=next_period,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             repeat=True,
             interval=interval,
+            kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -3400,10 +3403,11 @@ class ADAPI:
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=sunset,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             repeat=repeat,
             type_="next_setting",
             offset=offset_td,
+            kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -3476,10 +3480,11 @@ class ADAPI:
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=sunrise,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             repeat=repeat,
             type_="next_rising",
             offset=offset_td,
+            kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
