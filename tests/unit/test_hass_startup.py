@@ -4,13 +4,26 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from appdaemon.models.config.plugin import HASSConfig
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.state import State
+from pydantic import ValidationError
 
 pytestmark = [
     pytest.mark.ci,
     pytest.mark.unit,
 ]
+
+
+def test_hass_websocket_message_size_defaults_to_unlimited():
+    config = HASSConfig(type="hass", name="HASS", token="test")
+
+    assert config.ws_max_msg_size == 0
+
+
+def test_hass_websocket_message_size_rejects_negative_values():
+    with pytest.raises(ValidationError):
+        HASSConfig(type="hass", name="HASS", token="test", ws_max_msg_size=-1)
 
 
 @pytest.mark.asyncio
