@@ -97,6 +97,13 @@ class AppManagement:
         self.diag = ad.logging.get_diag()
         self.filter_files = {}
         self.objects = {}
+        # Namespace -> apps that were stopped when the plugin failed.
+        self.stopped_plugin_apps: dict[str, set[str]] = {}
+        self.last_app_namespaces: dict[str, str] = {}
+        self.stale_namespace_apps: set[str] = set()
+        self.deferred_app_starts: set[str] = set()
+        self.cancelled_app_start_seeds: set[str] = set()
+        self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
 
         # Add Path for adbase
         sys.path.insert(0, os.path.dirname(__file__))
@@ -170,7 +177,11 @@ class AppManagement:
 
     @property
     def valid_apps(self) -> set[str]:
-        return self.running_apps | self.loaded_globals
+        manually_stopped = {
+            name for name, managed in self.objects.items()
+            if managed.type == "app" and managed.manually_stopped
+        }
+        return self.running_apps | self.loaded_globals | manually_stopped
 
     async def start(self) -> None:
         """Start the app management subsystem.
@@ -285,6 +296,26 @@ class AppManagement:
                 return module_path
         raise KeyError("No module path for app object %s", app_obj)
 
+    def cached_app_module_source_exists(self, app_name: str) -> bool:
+        match self.app_config.root.get(app_name):
+            case AppConfig(module_name=str(module_name)):
+                module = sys.modules.get(module_name)
+            case _:
+                return True
+
+        if module is None:
+            return True
+
+        module_file = getattr(module, "__file__", None)
+        if not isinstance(module_file, str):
+            module_spec = getattr(module, "__spec__", None)
+            module_file = getattr(module_spec, "origin", None)
+
+        if not isinstance(module_file, str) or module_file in {"built-in", "frozen"}:
+            return True
+
+        return Path(module_file).is_file()
+
     async def init_admin_stats(self):
         # create sensors
         await self.add_entity(self.active_apps_sensor, 0, {"friendly_name": "Active Apps"})
@@ -330,7 +361,7 @@ class AppManagement:
 
     def get_app_instance(self, name: str, id: str):
         match self.objects.get(name):
-            case ManagedObject(type="app", object=obj, id=str(oid)) if oid == id:
+            case ManagedObject(type="app", object=obj, id=str(oid), running=True) if oid == id:
                 return obj
 
     def get_app_pin(self, name: str) -> bool:
@@ -389,7 +420,38 @@ class AppManagement:
         finally:
             self.AD.utility.record_progress()
 
+    def validate_app_dependencies(self, app_name: str, app_cfg: AppConfig) -> None:
+        dependencies = app_cfg.dependencies
+        for dep_name in dependencies:
+            rel_path = self.app_cfg_rel_path(app_name)
+            exc_args = (
+                app_name,
+                rel_path,
+                dep_name,
+                dependencies,
+            )
+            match self.app_config.root.get(dep_name):
+                case AppConfig():
+                    if not self.is_app_running(dep_name):
+                        raise ade.DependencyNotRunning(*exc_args)
+                case GlobalModule() as dep_cfg:
+                    if dep_cfg.module_name not in sys.modules:
+                        raise ade.GlobalNotLoaded(*exc_args)
+                case _:
+                    raise ade.AppDependencyError(*exc_args)
+
     async def terminate_app(self, app_name: str, *, delete: bool = True) -> bool:
+        managed = self.objects.get(app_name)
+        if (
+            isinstance(self.app_config.root.get(app_name), AppConfig)
+            and isinstance(managed, ManagedObject)
+            and managed.type == "app"
+        ):
+            if not delete:
+                managed.manually_stopped = True
+            if managed.running and isinstance(namespace := getattr(managed.object, "namespace", None), str):
+                self.last_app_namespaces[app_name] = namespace
+
         try:
             if (obj := self.objects.get(app_name)) and (terminate := getattr(obj.object, "terminate", None)):
                 self.logger.info("Calling terminate() for '%s'", app_name)
@@ -424,13 +486,7 @@ class AppManagement:
 
             await self.increase_inactive_apps(app_name)
 
-            await self.AD.callbacks.clear_callbacks(app_name)
-
-            self.AD.futures.cancel_futures(app_name)
-
-            self.AD.services.clear_services(app_name)
-
-            await self.AD.sched.terminate_app(app_name)
+            await self._clear_app_non_http_resources(app_name)
 
             await self.set_state(app_name, state="terminated")
             await self.set_state(app_name, instancecallbacks=0)
@@ -442,6 +498,12 @@ class AppManagement:
             if self.AD.http is not None:
                 await self.AD.http.terminate_app(app_name)
 
+    async def _clear_app_non_http_resources(self, app_name: str) -> None:
+        await self.AD.callbacks.clear_callbacks(app_name)
+        self.AD.futures.cancel_futures(app_name)
+        self.AD.services.clear_services(app_name)
+        await self.AD.sched.terminate_app(app_name)
+
     async def start_app(self, app_name: str):
         """Initializes a new object and runs the initialize function of the app.
 
@@ -450,6 +512,9 @@ class AppManagement:
         Args:
             app_name (str): Name of the app to start
         """
+        if not self.AD.apps_enabled:
+            return
+
         match self.app_config.root.get(app_name):
             case AppConfig() as app_cfg:
                 pass
@@ -469,46 +534,35 @@ class AppManagement:
             self.logger.warning(f"Cannot start app {app_name}, as it is already running")
             return
 
-        # assert dependencies
-        dependencies = app_cfg.dependencies
-        for dep_name in dependencies:
-            rel_path = self.app_cfg_rel_path(app_name)
-            exc_args = (
-                app_name,
-                rel_path,
-                dep_name,
-                dependencies
-            )
-            match self.app_config.root.get(dep_name):
-                case AppConfig():
-                    # There is a valid app configuration for this dependency
-                    match self.objects.get(dep_name):
-                        case ManagedObject(type="app", running=False):
-                            # There is an app being managed that matches the dependency and isn't running
-                            raise ade.DependencyNotRunning(*exc_args)
-                case GlobalModule() as dep_cfg:
-                    # The dependency is a legacy global module
-                    module = dep_cfg.module_name
-                    if module not in sys.modules:
-                        # The module hasn't been loaded, so raise an exception
-                        raise ade.GlobalNotLoaded(*exc_args)
-                case _:
-                    # There was no valid configuration for the dependency
-                    raise ade.AppDependencyError(*exc_args)
+        self.validate_app_dependencies(app_name, app_cfg)
+
+        if self.AD.plugins.any_plugin_inactive():
+            self.logger.warning("Cannot start app '%s' while a plugin is inactive", app_name)
+            return
 
         try:
+            self.objects[app_name].running = True
             await self.initialize_app(app_name)
         except Exception as e:
             self.logger.warning(f"App '{app_name}' failed to start")
 
+            self.objects[app_name].running = False
+            await self._clear_app_non_http_resources(app_name)
+            if self.AD.http is not None:
+                await self.AD.http.terminate_app(app_name)
             await self.increase_inactive_apps(app_name)
             await self.set_state(app_name, state=INITIALIZE_ERROR)
-            self.objects[app_name].running = False
+            await self.set_state(app_name, instancecallbacks=0)
             raise ade.InitializationFail(app_name) from e
         else:
             await self.increase_active_apps(app_name)
             await self.set_state(app_name, state="idle")
             self.objects[app_name].running = True
+            self.objects[app_name].manually_stopped = False
+            self.last_app_namespaces.pop(app_name, None)
+            self.stale_namespace_apps.discard(app_name)
+            self.deferred_app_starts.discard(app_name)
+            self.cancelled_app_start_seeds.discard(app_name)
 
             event_data = {
                 "event_type": "app_initialized",
@@ -523,7 +577,7 @@ class AppManagement:
             bool: Whether stopping was successful or not
         """
         try:
-            if isinstance(self.app_config[app_name], AppConfig):
+            if isinstance(self.app_config.root.get(app_name), AppConfig):
                 self.logger.debug("Stopping app '%s'", app_name)
             await self.terminate_app(app_name, delete=delete)
         except Exception:
@@ -537,14 +591,76 @@ class AppManagement:
                 self.logger.warning("Logged an error to %s", self.AD.logging.get_filename("error_log"))
             return False
         else:
+            if not delete:
+                self.deferred_app_starts.discard(app_name)
             return True
 
     async def restart_app(self, app: str) -> None:
-        await self.stop_app(app, delete=False)
+        await self._start_configured_app(app, restart=True)
+
+    def _reserve_app_start(self, app_name: str) -> asyncio.Event:
+        reservation = asyncio.Event()
+        self.pending_app_start_reservations.setdefault(app_name, set()).add(reservation)
+        return reservation
+
+    def _release_app_start(self, app_name: str, reservation: asyncio.Event) -> None:
+        reservations = self.pending_app_start_reservations.get(app_name)
+        if reservations is None:
+            return
+        reservations.discard(reservation)
+        if not reservations:
+            self.pending_app_start_reservations.pop(app_name, None)
+
+    def _schedule_app_start(self, app_name: str, *, restart: bool = False) -> None:
+        reservation = self._reserve_app_start(app_name)
+        asyncio.create_task(self._start_configured_app(app_name, restart=restart, reservation=reservation))
+
+    async def _start_configured_app(
+        self,
+        app_name: str,
+        *,
+        restart: bool = False,
+        reservation: asyncio.Event | None = None,
+    ) -> None:
+        reservation = reservation or self._reserve_app_start(app_name)
+        # A scanner-held initializer can start an app whose object already exists.
+        creation_lock = contextlib.nullcontext() if app_name in self.objects else self.check_updates_lock
         try:
-            await self.start_app(app)
+            async with creation_lock:
+                if reservation.is_set() or not self.AD.apps_enabled:
+                    return
+
+                match self.app_config.root.get(app_name):
+                    case AppConfig() as app_cfg:
+                        pass
+                    case _:
+                        return
+
+                if self.AD.plugins.any_plugin_inactive():
+                    self.logger.warning("Cannot start app '%s' while a plugin is inactive", app_name)
+                    return
+
+                self.validate_app_dependencies(app_name, app_cfg)
+
+                if not self.cached_app_module_source_exists(app_name):
+                    self.logger.warning("Cannot start app '%s' because its module source is missing", app_name)
+                    return
+
+                restart = restart and app_name in self.objects
+                if app_name not in self.objects:
+                    if await self.create_app_object(app_name) is None:
+                        return
+                    await self.AD.threading.assign_app_threads()
+
+            if restart and not reservation.is_set():
+                await self.stop_app(app_name, delete=False)
+
+            if not reservation.is_set():
+                await self.start_app(app_name)
         except ade.AppDaemonException as e:
             self.logger.warning(e)
+        finally:
+            self._release_app_start(app_name, reservation)
 
     def get_app_debug_level(self, name: str):
         if obj := self.objects.get(name):
@@ -589,6 +705,11 @@ class AppManagement:
                 else:
                     should_be_pinned = cfg.pin_app if cfg.pin_app is not None else self.AD.config.pin_apps
 
+                    if should_be_pinned:
+                        await self.AD.threading.create_initial_threads()
+                        if not self.AD.threading.thread_count:
+                            await self.AD.threading.add_thread()
+
                     # This happens if you try to pin an app to a thread number that's too high
                     if should_be_pinned and cfg.pin_thread is not None:
                         if cfg.pin_thread < 0:
@@ -601,7 +722,6 @@ class AppManagement:
 
                     # Assign a thread ID if necessary
                     if should_be_pinned and cfg.pin_thread is None:
-                        await self.AD.threading.create_initial_threads()
                         counts = self.AD.threading.thread_app_counts()
                         _, min_tid = min((v, k) for k, v in counts.items())
                         pin_thread = min_tid
@@ -749,19 +869,31 @@ class AppManagement:
         combined_configs = reduce(update, models, {})
         return AllAppConfig.model_validate(combined_configs)
 
-    async def check_app_config_files(self, update_actions: UpdateActions):
+    async def check_app_config_files(self, update_actions: UpdateActions) -> dict[str, set[str]] | None:
         """Updates self.mtimes_config and self.app_config"""
+        previous_rev_graph = {
+            name: set(dependents)
+            for name, dependents in self.dependency_manager.app_deps.rev_graph.items()
+        }
+        previous_dep_graph = self.dependency_manager.app_deps.dep_graph
+        for app_name in self.running_apps - previous_dep_graph.keys():
+            if isinstance(cfg := self.app_config.root.get(app_name), AppConfig):
+                previous_rev_graph.setdefault(app_name, set())
+                for dependency in cfg.dependencies:
+                    previous_rev_graph.setdefault(dependency, set()).add(app_name)
         # get_files_in_other_thread = executor_decorator(self.get_app_config_files)
         files = await self.get_app_config_files_async()
         self.dependency_manager.app_deps.update(files)
+        config_changed = self.config_filecheck.there_were_changes
 
         # If there were config file changes
-        if self.config_filecheck.there_were_changes:
+        if config_changed:
             self.logger.debug(" Config file changes ".center(75, "="))
             self.config_filecheck.log_changes(self.logger, self.AD.app_dir)
 
             # Read any new/modified files into a fresh config model
             files_to_read = self.config_filecheck.new | self.config_filecheck.modified
+            files_to_check = files_to_read | self.config_filecheck.deleted
             freshly_read_cfg = await self.read_all(files_to_read)
 
             # TODO: Move this behavior to the model validation step eventually
@@ -782,7 +914,28 @@ class AppManagement:
                     self._compare_sequences(update_actions, cfg, files_to_read)
                     continue
 
-                if name in self.non_apps or cfg.disable:
+                if name in self.non_apps:
+                    continue
+
+                previous_cfg = self.app_config.root.get(name)
+                config_modified = (
+                    previous_cfg is not None
+                    and cfg.model_dump() != previous_cfg.model_dump()
+                )
+                if previous_cfg is None or config_modified:
+                    self.cancelled_app_start_seeds.discard(name)
+                if isinstance(cfg, AppConfig) and config_modified:
+                    self.stale_namespace_apps.add(name)
+
+                if cfg.disable:
+                    if (
+                        isinstance(cfg, AppConfig)
+                        and isinstance(previous_cfg, AppConfig)
+                        and not previous_cfg.disable
+                        and self.is_app_running(name)
+                    ):
+                        self.logger.info("App config disabled: %s", name)
+                        update_actions.apps.term.add(name)
                     continue
 
                 # New config found
@@ -790,39 +943,46 @@ class AppManagement:
                     if isinstance(cfg, GlobalModule):
                         self.logger.info(f"New global module: {name}[{cfg.module_name}]")
                     else:
+                        if name in self.cancelled_app_start_seeds and previous_cfg is not None:
+                            continue
                         self.logger.info(f"New app config: {name}")
                     update_actions.apps.init.add(name)
                 else:
-                    # If an app exists, compare to the current config
-                    prev_app = self.app_config.root[name].model_dump()
-                    current_app = cfg.model_dump()
-                    if not deep_compare(current_app, prev_app):
+                    if config_modified:
                         self.logger.info("App config modified: %s", name)
                         update_actions.apps.reload.add(name)
 
-            prev_apps_from_read_files = self.app_config.apps_from_file(files_to_read) & current_apps
+            prev_apps_from_read_files = self.app_config.apps_from_file(files_to_check)
             deleted_apps = set(
                 n for n in prev_apps_from_read_files
                 if n not in freshly_read_cfg.app_names()
             )  # fmt: skip
             update_actions.apps.term |= deleted_apps
             for name in deleted_apps:
-                # del self.app_config.root[name]
+                self.app_config.root.pop(name, None)
+                self.last_app_namespaces.pop(name, None)
+                self.stale_namespace_apps.discard(name)
+                self.deferred_app_starts.discard(name)
+                self.cancelled_app_start_seeds.discard(name)
+                for stopped_apps in self.stopped_plugin_apps.values():
+                    stopped_apps.discard(name)
                 self.logger.info("App config deleted: %s", name)
 
             self.app_config.root.update(freshly_read_cfg.root)
-
-        if update_actions.apps.init_set:
-            # If there are any new/modified apps, the dependency graph needs to be updated
             self.dependency_manager.app_deps.refresh_dep_graph()
 
-        update_actions.apps.init |= {
-            name for name, cfg in self.app_config.root.items()
-            if name not in self.objects
-            and isinstance(cfg, AppConfig)
-            and not cfg.disable
-            and await self.get_state(name) != COMPILE_ERROR
-        }  # fmt: skip
+        if self.AD.plugins.any_plugin_inactive():
+            self.logger.debug("Skipping init repopulation because a plugin is inactive")
+        else:
+            update_actions.apps.init |= {
+                name for name, cfg in self.app_config.root.items()
+                if name not in self.objects
+                and isinstance(cfg, AppConfig)
+                and not cfg.disable
+                and name not in self.cancelled_app_start_seeds
+                and await self.get_state(name) != COMPILE_ERROR
+            }  # fmt: skip
+        return previous_rev_graph
 
     @executor_decorator
     def read_config_file(self, file: Path) -> AllAppConfig:
@@ -832,8 +992,6 @@ class AppManagement:
         """
         assert threading.current_thread().name.startswith("ThreadPool")
         raw_cfg = read_config_file(file, app_config=True)
-        if not bool(raw_cfg):
-            self.logger.warning(f"Loaded an empty config file: {file.relative_to(self.AD.app_dir.parent)}")
         config_model = AllAppConfig.model_validate(raw_cfg)
         return config_model
 
@@ -993,7 +1151,7 @@ class AppManagement:
                     update_actions.apps.reload |= all_apps
                     update_actions.modules.reload |= modules
 
-            await self.check_app_config_files(update_actions)
+            previous_rev_graph = await self.check_app_config_files(update_actions)
 
             await self._handle_sequence_change(update_actions, mode)
 
@@ -1008,35 +1166,34 @@ class AppManagement:
                 update_actions.modules = LoadingActions()
                 running_apps = self.get_managed_app_names(include_globals=False, running=True)
                 update_actions.apps = LoadingActions(term=running_apps)
+                await self._stop_apps(update_actions, previous_rev_graph)
+                return
             # else:
             # self._add_reload_apps(update_actions)
             # self._check_for_deleted_modules(update_actions)
 
+            reconnect_candidates = None
+            retained_plugin_stops: set[str] = set()
             match mode:
                 case UpdateMode.PLUGIN_FAILED:
-                    await self._stop_plugin_apps(plugin_ns, update_actions)
+                    retained_plugin_stops = await self._stop_plugin_apps(plugin_ns, update_actions)
                 case UpdateMode.PLUGIN_RESTART:
-                    await self._start_plugin_apps(plugin_ns, update_actions)
+                    reconnect_candidates = await self._start_plugin_apps(plugin_ns, update_actions)
 
             await self._import_modules(update_actions)
 
-            await self._stop_apps(update_actions)
+            await self._stop_apps(update_actions, previous_rev_graph, retained_plugin_stops)
 
             if mode == UpdateMode.TESTING and bool(update_actions.apps.init):
                 self.logger.debug("Skipping starting apps in testing mode")
             else:
-                await self._create_and_start_apps(update_actions)
+                await self._create_and_start_apps(update_actions, mode, plugin_ns, reconnect_candidates)
 
     @executor_decorator
-    def _process_import_paths(self):
-        """Process one time static additions to sys.path"""
+    def _process_import_paths(self, python_files: set[Path] | None = None, include_configured_paths: bool = True):
+        """Add directories containing app modules to sys.path."""
 
-        # pre_existing_paths = set(map(Path, sys.path))
-
-        pre_existing_paths = {
-            path for p in sys.path
-            if (path := Path(p)).is_relative_to(self.AD.config_dir)
-        }  # fmt: skip
+        pre_existing_paths = set(map(Path, sys.path))
 
         # Always start with the app_dir
         if self.AD.app_dir not in pre_existing_paths:
@@ -1048,7 +1205,7 @@ class AppManagement:
                 # Get unique set of the absolute paths of all the subdirectories containing python files
                 python_file_parents = set(
                     f.parent.resolve()
-                    for f in self.get_python_files()
+                    for f in (python_files if python_files is not None else self.get_python_files())
                 )  # fmt: skip
 
                 # Filter out any that have __init__.py files in them
@@ -1077,6 +1234,9 @@ class AppManagement:
 
                 for path in sorted(import_dirs, reverse=True):
                     self.add_to_import_path(path)
+
+                if not include_configured_paths:
+                    return
 
                 # Add any additional import paths
                 for path in map(Path, self.AD.import_paths):
@@ -1166,6 +1326,9 @@ class AppManagement:
     async def check_app_python_files(self, update_actions: UpdateActions):
         """Checks the python files in the app directory. Part of self.check_app_updates sequence"""
         files = await self.get_python_files_async()
+        if files - self.python_filecheck.mtimes.keys():
+            await self._process_import_paths(files, include_configured_paths=False)
+            importlib.invalidate_caches()
         self.dependency_manager.update_python_files(files)
 
         # We only need to init the modules necessary for the new apps, not reloaded ones
@@ -1185,6 +1348,8 @@ class AppManagement:
 
                 affected = self.dependency_manager.dependent_apps(module_names)
                 self.logger.info("Modification affects apps %s", affected)
+                self.stale_namespace_apps |= affected
+                self.cancelled_app_start_seeds.difference_update(affected)
                 update_actions.apps.reload |= affected
 
             if deleted := self.python_filecheck.deleted:
@@ -1192,7 +1357,22 @@ class AppManagement:
                 module_names = set(get_full_module_name(f) for f in deleted)
                 affected = self.dependency_manager.dependent_apps(module_names)
                 self.logger.info("Deletion affects apps %s", affected)
+                self.stale_namespace_apps |= affected
                 update_actions.apps.term |= affected
+                self.deferred_app_starts.difference_update(affected)
+                self._discard_plugin_app_snapshots(affected)
+                self._discard_cached_modules(self.dependency_manager.dependent_modules(module_names))
+
+            if new := self.python_filecheck.new:
+                module_names = set(get_full_module_name(f) for f in new)
+                modules = self.dependency_manager.dependent_modules(module_names)
+                affected = self.dependency_manager.dependent_apps(module_names)
+                if affected:
+                    self.logger.info("New Python files affect apps %s", affected)
+                    self.stale_namespace_apps |= affected
+                    self.cancelled_app_start_seeds.difference_update(affected)
+                    update_actions.apps.reload |= affected
+                    update_actions.modules.reload |= modules
 
     def get_namespace_apps(self, namespace: str) -> set[str]:
         return set(
@@ -1203,30 +1383,137 @@ class AppManagement:
             mo.object.namespace == namespace                    # Its namespace matches
         )  # fmt: skip
 
-    async def _stop_plugin_apps(self, plugin_ns: str | None, update_actions: UpdateActions):
+    def _discard_plugin_app_snapshots(self, app_names: set[str]) -> None:
+        for stopped_apps in self.stopped_plugin_apps.values():
+            stopped_apps.difference_update(app_names)
+
+    @staticmethod
+    def _discard_cached_modules(module_names: Iterable[str]) -> None:
+        names = set(module_names)
+        cached_modules = {
+            cached_name
+            for cached_name in sys.modules
+            if any(cached_name == name or cached_name.startswith(f"{name}.") for name in names)
+        }
+        for module_name in cached_modules:
+            sys.modules.pop(module_name, None)
+        importlib.invalidate_caches()
+
+    def _retained_namespace_apps(self) -> set[str]:
+        return {
+            app_name
+            for app_name in self.last_app_namespaces
+            if app_name not in self.stale_namespace_apps
+            and isinstance(cfg := self.app_config.root.get(app_name), AppConfig)
+            and not cfg.disable
+            and isinstance(managed := self.objects.get(app_name), ManagedObject)
+            and managed.type == "app"
+            and managed.manually_stopped
+        }
+
+    async def _stop_plugin_apps(self, plugin_ns: str | None, update_actions: UpdateActions) -> set[str]:
+        """Stops the apps running in the namespace of a plugin that just failed, so they can be
+        restored by :py:meth:`~_start_plugin_apps` when the plugin reconnects."""
         if plugin_ns is not None:
             self.logger.info(f"Stopping apps from namespace '{plugin_ns}' because the plugin failed")
-            app_names = self.get_namespace_apps(plugin_ns)
-            deps = self.dependency_manager.app_deps.get_dependents(app_names)
-            update_actions.apps.term |= deps
+            running_apps = self.get_namespace_apps(plugin_ns) & self.running_apps
+            previously_snapshotted = set().union(*self.stopped_plugin_apps.values()) if self.stopped_plugin_apps else set()
+            retained_apps = self._retained_namespace_apps()
+            namespace_retained_apps = {
+                app_name
+                for app_name in retained_apps
+                if self.last_app_namespaces.get(app_name) == plugin_ns
+            }
+            cached_apps = {
+                app_name
+                for app_name, namespace in self.last_app_namespaces.items()
+                if namespace == plugin_ns
+                and app_name not in previously_snapshotted
+                and isinstance(self.app_config.root.get(app_name), AppConfig)
+            }
+            app_names = running_apps | (cached_apps - namespace_retained_apps)
+            dependency_seeds = app_names | namespace_retained_apps
+            snapshot = self.stopped_plugin_apps.setdefault(plugin_ns, set())
+            snapshot |= app_names
+            deps = self.dependency_manager.app_deps.get_dependents(dependency_seeds)
+            preserved_apps = (
+                retained_apps
+                - update_actions.apps.term_set
+                - update_actions.apps.init_set
+            )
+            update_actions.apps.term |= deps - preserved_apps
+            return preserved_apps
+        return set()
 
-    async def _start_plugin_apps(self, plugin_ns: str | None, update_actions: UpdateActions):
+    async def _start_plugin_apps(self, plugin_ns: str | None, update_actions: UpdateActions) -> set[str]:
         """If a plugin ever re-connects after the initial startup, the apps that use it's plugin
         all need to be started. They should already have been stopped by the plugin disconnecting.
         The apps that belong to the plugin are determined by namespace.
+
+        Apps whose ManagedObjects were deleted by the plugin failure are recovered from the
+        snapshot recorded in _stop_plugin_apps.
         """
         if plugin_ns is not None:
             self.logger.info(f"Processing restart for plugin namespace '{plugin_ns}'")
-            app_names = self.get_namespace_apps(plugin_ns)
-            deps = self.dependency_manager.app_deps.get_dependents(app_names)
-            update_actions.apps.init |= deps
+            app_names = self.get_namespace_apps(plugin_ns) & self.running_apps
+            app_names |= {
+                name for name, namespace in self.last_app_namespaces.items()
+                if namespace == plugin_ns
+                and isinstance(cfg := self.app_config.root.get(name), AppConfig)
+                and not cfg.disable
+                and name not in self.stale_namespace_apps
+                and (
+                    (managed := self.objects.get(name)) is None
+                    or (managed.type == "app" and not managed.manually_stopped)
+                )
+            }
+            retained_apps = self._retained_namespace_apps()
+            namespace_retained_apps = {
+                name for name in retained_apps
+                if self.last_app_namespaces.get(name) == plugin_ns
+            }
+            if popped := self.stopped_plugin_apps.pop(plugin_ns, set()):
+                # Filter out apps whose config is gone, disabled, or not an app anymore
+                app_names |= {
+                    name for name in popped
+                    if isinstance(cfg := self.app_config.root.get(name), AppConfig)
+                    and not cfg.disable
+                    and name not in self.stale_namespace_apps
+                }  # fmt: skip
+            running_namespaces = {
+                name: getattr(managed.object, "namespace", None)
+                for name, managed in self.objects.items()
+                if managed.type == "app" and managed.running
+            }
+            app_names -= {
+                name for name, namespace in running_namespaces.items()
+                if namespace != plugin_ns
+            }
+            deps = self.dependency_manager.app_deps.get_dependents(app_names | namespace_retained_apps)
+            known_apps = set(running_namespaces) | set(self.last_app_namespaces)
+            known_apps |= set().union(*self.stopped_plugin_apps.values()) if self.stopped_plugin_apps else set()
+            eligible_apps = (
+                (deps & (known_apps | app_names))
+                - retained_apps
+                - self.cancelled_app_start_seeds
+            )
+            update_actions.apps.init |= eligible_apps
+            return eligible_apps
+        return set()
 
-    async def _stop_apps(self, update_actions: UpdateActions):
+    async def _stop_apps(
+        self,
+        update_actions: UpdateActions,
+        previous_rev_graph: dict[str, set[str]] | None = None,
+        retained_plugin_stops: set[str] | None = None,
+    ):
         """Terminate the apps from the update actions, including any dependent ones.
 
         Part of self.check_app_updates sequence
         """
-        stop_order = update_actions.apps.term_sort(self.dependency_manager)
+        stop_order = update_actions.apps.term_sort(self.dependency_manager, previous_rev_graph)
+        if retained_plugin_stops:
+            stop_order = [app_name for app_name in stop_order if app_name not in retained_plugin_stops]
         indirect_stops = set(stop_order) - update_actions.apps.term_set
         if stop_order:
             self.logger.info("Stopping apps: %s", stop_order)
@@ -1235,7 +1522,7 @@ class AppManagement:
 
         failed_to_stop = set()  # stores apps that had a problem terminating
         for app_name in stop_order:
-            successfully_stopped = await self.stop_app(app_name)
+            successfully_stopped = await self.stop_app(app_name, delete=True)
             if successfully_stopped:
                 self.logger.info("Stopped app '%s'", app_name)
                 if app_name in indirect_stops:
@@ -1264,14 +1551,68 @@ class AppManagement:
                                 tracker.pop(app_name, None)
         return trackers
 
-    async def _create_and_start_apps(self, update_actions: UpdateActions) -> None:
+    def _inactive_plugin_namespaces(self) -> set[str]:
+        return {
+            namespace
+            for namespace, plugin in self.AD.plugins.plugin_objs.items()
+            if not plugin.get("active", True)
+        }
+
+    def _blocked_app_starts(self, mode: UpdateMode, plugin_ns: str | None) -> set[str]:
+        inactive_namespaces = self._inactive_plugin_namespaces()
+        if not inactive_namespaces:
+            return set()
+
+        return {
+            name for name, cfg in self.app_config.root.items()
+            if isinstance(cfg, AppConfig)
+        }
+
+    async def _create_and_start_apps(
+        self,
+        update_actions: UpdateActions,
+        mode: UpdateMode,
+        plugin_ns: str | None,
+        reconnect_candidates: set[str] | None = None,
+    ) -> None:
         """Creates and starts apps that are in the init set of the update actions."""
         if failed := update_actions.apps.failed:
             self.logger.warning("Failed to start apps: %s", failed)
 
-        start_order = update_actions.apps.start_sort(self.dependency_manager, self.logger)
+        enabled_apps = {
+            name for name, cfg in self.app_config.root.items()
+            if isinstance(cfg, AppConfig) and not cfg.disable
+        }
+        self.deferred_app_starts.intersection_update(enabled_apps)
+        initially_manually_stopped = {
+            name for name, managed in self.objects.items()
+            if managed.type == "app" and managed.manually_stopped
+        }
+        self.deferred_app_starts.difference_update(initially_manually_stopped)
+        update_actions.apps.init |= self.deferred_app_starts
+
+        initial_inactive_namespaces = self._inactive_plugin_namespaces()
+        blocked_apps = self._blocked_app_starts(mode, plugin_ns)
+        eligible_apps = reconnect_candidates if self.AD.plugins.any_plugin_inactive() else None
+        start_order = update_actions.apps.start_sort(
+            self.dependency_manager,
+            self.logger,
+            blocked_apps,
+            eligible_apps,
+            self.running_apps,
+            set(self.last_app_namespaces),
+        )
         indirect_starts = set(start_order) - update_actions.apps.init_set
         self._filter_running_apps(indirect_starts, start_order)
+        requested_apps = update_actions.apps.init_set - self.running_apps
+        self.deferred_app_starts.update(
+            name
+            for name in requested_apps - set(start_order)
+            if name in enabled_apps
+            and name not in update_actions.apps.failed
+            and name not in initially_manually_stopped
+        )
+        self.deferred_app_starts.difference_update(start_order)
 
         if not start_order:
             return
@@ -1303,7 +1644,7 @@ class AppManagement:
             self.logger.warning("Failures of other apps prevented these apps from starting: %s", prevented_apps)
         start_order = [a for a in start_order if a not in (failed | failed_deps)]
 
-        for app_name in start_order:
+        for index, app_name in enumerate(start_order):
             match self.app_config.root.get(app_name):
                 case GlobalModule(module_name=str(mod_name)):
                     assert mod_name in sys.modules, f"{mod_name} not in sys.modules"
@@ -1317,6 +1658,39 @@ class AppManagement:
                             raise ade.AppStartFailure(app_name) from exc
 
                     if await self.get_state(app_name) != COMPILE_ERROR:
+                        managed = self.objects.get(app_name)
+                        if (
+                            isinstance(managed, ManagedObject)
+                            and managed.manually_stopped
+                            and (app_name not in initially_manually_stopped or app_name in requested_apps)
+                        ):
+                            self.deferred_app_starts.discard(app_name)
+                            continue
+                        if self._inactive_plugin_namespaces() - initial_inactive_namespaces:
+                            newly_manually_stopped = {
+                                name for name, stopped_app in self.objects.items()
+                                if stopped_app.type == "app" and stopped_app.manually_stopped
+                            } - initially_manually_stopped
+                            cancelled_app_starts = newly_manually_stopped | find_all_dependents(
+                                newly_manually_stopped,
+                                self.dependency_manager.app_deps.rev_graph,
+                            )
+                            self.cancelled_app_start_seeds.update(
+                                (cancelled_app_starts & requested_apps) - newly_manually_stopped
+                            )
+                            self.deferred_app_starts.difference_update(cancelled_app_starts)
+                            self.deferred_app_starts.update(
+                                name
+                                for name in set(start_order[index:]) & requested_apps
+                                if name in enabled_apps
+                                and name not in cancelled_app_starts
+                                and name not in update_actions.apps.failed
+                                and not (
+                                    isinstance(managed := self.objects.get(name), ManagedObject)
+                                    and managed.manually_stopped
+                                )
+                            )
+                            break
                         await safe_start(self)
 
     async def _import_modules(self, update_actions: UpdateActions) -> set[str]:
@@ -1343,8 +1717,14 @@ class AppManagement:
                         await self.import_module(module_name)
                     except Exception as e:
                         dm: DependencyManager = self.dependency_manager
-                        update_actions.modules.failed |= dm.dependent_modules(module_name)
-                        update_actions.apps.failed |= dm.dependent_apps(module_name)
+                        failed_modules = dm.dependent_modules(module_name)
+                        failed_apps = dm.dependent_apps(module_name)
+                        update_actions.modules.failed |= failed_modules
+                        update_actions.apps.failed |= failed_apps
+                        self.stale_namespace_apps |= failed_apps
+                        self.deferred_app_starts.difference_update(failed_apps)
+                        self._discard_plugin_app_snapshots(failed_apps)
+                        self._discard_cached_modules(failed_modules)
                         for app_name in update_actions.apps.failed:
                             await self.set_state(app_name, state=COMPILE_ERROR)
                             await self.increase_inactive_apps(app_name)
@@ -1461,11 +1841,6 @@ class AppManagement:
         """Used to edit an app, which is already in Yaml. It is expecting the app's name"""
 
         executed = True
-        app_config = copy.deepcopy(self.app_config[app])
-        new_config = OrderedDict()
-
-        # now update the app config
-        app_config.update(kwargs)
 
         # now get the app's file
         app_file = self.get_app_file(app)
@@ -1474,20 +1849,21 @@ class AppManagement:
             return False
 
         # now open the file and edit the yaml
-        new_config.update(self.read_config_file(app_file))
-
-        # now load up the new config
-        new_config[app].update(app_config)
+        file_config = read_config_file(app_file, resolve_references=False)
+        if file_config is None or not isinstance(app_config := file_config.get(app), dict):
+            self.logger.warning("App %s is not defined directly in its config file. Cannot edit the app", app)
+            return False
+        file_config[app] = app_config | kwargs
 
         # now update the file with the new data
         try:
-            write_config_file(app_file, **new_config)
+            write_config_file(app_file, **file_config)
 
             data = {
                 "event_type": "app_edited",
-                "data": {"app": app, **app_config},
+                "data": {"app": app, **kwargs},
             }
-            self.AD.loop.create_task(self.AD.events.process_event("admin", data))
+            self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
         except Exception:
             self.error.warning("-" * 60)
@@ -1580,7 +1956,10 @@ class AppManagement:
             return False
 
         # now open the file and edit the yaml
-        file_config = self.read_config_file(app_file)
+        file_config = read_config_file(app_file, resolve_references=False)
+        if file_config is None or app not in file_config:
+            self.logger.warning("Unable to find app %s in its config file. Cannot remove the app", app)
+            return False
 
         # now now delete the app's config
         result = file_config.pop(app)
@@ -1598,7 +1977,7 @@ class AppManagement:
                 "event_type": "app_removed",
                 "data": {"app": app},
             }
-            self.AD.loop.create_task(self.AD.events.process_event("admin", data))
+            self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
         except Exception:
             self.error.warning("-" * 60)
@@ -1609,9 +1988,12 @@ class AppManagement:
 
         return result
 
-    def get_app_file(self, app: str) -> str:
+    def get_app_file(self, app: str) -> Path | None:
         """Used to get the file an app is located"""
-        return self.AD.threading.run_coroutine_threadsafe(self.get_state(app, attribute="config_path"))
+        match self.app_config.root.get(app):
+            case AppConfig(config_path=Path() as config_path):
+                return config_path
+        return None
 
     async def manage_services(
         self,
@@ -1623,21 +2005,30 @@ class AppManagement:
         **kwargs,
     ) -> None | bool | Any:
         assert namespace == "admin" and domain == "app"
-        match service:
-            case "reload" | "create":
-                pass
-            case _:
-                if app not in self.get_managed_app_names(include_globals=False):
-                    self.logger.warning("Specified app '%s' for service '%s' is not valid from %s", app, service, __name)
-                    return
+        if service not in {"reload", "create"}:
+            if service == "stop":
+                valid_app = (
+                    app in self.get_managed_app_names(include_globals=False)
+                    or (
+                        app in self.pending_app_start_reservations
+                        and isinstance(self.app_config.root.get(app), AppConfig)
+                    )
+                )
+            else:
+                valid_app = isinstance(self.app_config.root.get(app), AppConfig)
+            if not valid_app:
+                self.logger.warning("Specified app '%s' for service '%s' is not valid from %s", app, service, __name)
+                return
 
         match (service, app):
             case ("start", str()):
-                asyncio.create_task(self.start_app(app))
+                self._schedule_app_start(app)
             case ("stop", str()):
+                for reservation in self.pending_app_start_reservations.get(app, ()):
+                    reservation.set()
                 asyncio.create_task(self.stop_app(app, delete=False))
             case ("restart", str()):
-                asyncio.create_task(self.restart_app(app))
+                self._schedule_app_start(app, restart=True)
             case ("reload", _):
                 asyncio.create_task(self.check_app_updates(mode=UpdateMode.RELOAD_APPS))
             case (_, str()):

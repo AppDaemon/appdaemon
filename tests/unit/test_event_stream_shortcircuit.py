@@ -30,7 +30,7 @@ def _make_events(handlers):
     ad.http.stream.handlers = handlers
     ad.http.stream_update = AsyncMock()
     ad.state = MagicMock()
-    ad.state.set_state_simple = AsyncMock()
+    ad.state.set_state_simple = MagicMock()
     ad.state.process_state_callbacks = AsyncMock()
     return Events(ad), ad
 

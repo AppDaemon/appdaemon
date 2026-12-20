@@ -27,11 +27,18 @@ class Dependencies(ABC):
         self.files.update(new_files)
         for bf, mtime in deepcopy(self.bad_files):
             new_mtime = self.files.mtimes.get(bf)
-            if new_mtime != mtime:
+            if new_mtime is None:
+                self.bad_files.remove((bf, mtime))
+            elif new_mtime != mtime:
                 assert new_mtime > mtime, f"File {bf} was modified in the future"
                 self.bad_files.remove((bf, mtime))
 
-        self.refresh_dep_graph()
+        if self.needs_refresh:
+            self.refresh_dep_graph()
+
+    @property
+    def needs_refresh(self) -> bool:
+        return True
 
     def refresh_dep_graph(self):
         raise NotImplementedError
@@ -64,8 +71,12 @@ class PythonDeps(Dependencies):
     ext: str = ".py"
 
     def update(self, new_files: Iterable[Path]):
-        """This also refreshes the dependency graph"""
+        """This also refreshes the dependency graph if any files changed"""
         return super().update(new_files)
+
+    @property
+    def needs_refresh(self) -> bool:
+        return self.files.there_were_changes
 
     def refresh_dep_graph(self):
         """This causes the all python files to get read from disk"""

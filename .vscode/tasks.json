@@ -34,6 +34,26 @@
                 },
         },
         {
+            "label": "Draft Release",
+            "detail": "Creates a draft GitHub release for the current version",
+            "type": "process",
+            "problemMatcher": [],
+            "command": "uv",
+            "args": ["run", "--quiet", "scripts/draft_release.py"],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "presentation":
+                {
+                    "echo": true,
+                    "reveal": "always",
+                    "focus": false,
+                    "panel": "shared",
+                    "showReuseMessage": true,
+                    "clear": true
+                },
+        },
+        {
             "label": "Build Docker Image",
             "detail": "Builds the Docker image for the application",
             "dependsOn": "Build Package",

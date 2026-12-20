@@ -67,10 +67,10 @@ class StartupWaitCondition:
 class HassPlugin(PluginBase):
     config: HASSConfig
     id: int
-    session: aiohttp.ClientSession
-    """http connection pool for general use"""
-    ws: aiohttp.ClientWebSocketResponse
-    """websocket dedicated for event loop"""
+    session: aiohttp.ClientSession | None
+    """http connection pool for general use, ``None`` until a websocket connect succeeds."""
+    ws: aiohttp.ClientWebSocketResponse | None
+    """websocket dedicated for event loop, ``None`` until a websocket connect succeeds"""
     metadata: dict[str, Any]
     services: dict[
         str,  # Domain
@@ -108,15 +108,19 @@ class HassPlugin(PluginBase):
         self.startup_conditions = []
         self.maintenance_tasks = []
 
+        self.ws = None
+        self.session = None
+
         self.service_logger = self.diag.getChild("services")
         self.logger.info("HASS Plugin initialization complete")
 
     async def stop(self):
-        await self.ws.close()
-        self.logger.debug("Websocket closed for '%s'", self.name)
-
-        await self.session.close()
-        self.logger.debug("aiohttp session closed for '%s'", self.name)
+        if self.ws is not None:
+            await self.ws.close()
+            self.logger.debug("Websocket closed for '%s'", self.name)
+        if self.session is not None:
+            await self.session.close()
+            self.logger.debug("aiohttp session closed for '%s'", self.name)
 
     def _create_maintenance_task(self, coro: Coroutine, name: str) -> asyncio.Task:
         task = self.AD.loop.create_task(coro, name=name)
@@ -262,7 +266,14 @@ class HassPlugin(PluginBase):
             # Services registered while Home Assistant was starting are missing from the list fetched on connect
             await self.get_hass_services()
 
-        await self.notify_plugin_started(meta=await self.get_hass_config(), state=await self.get_complete_state())
+        meta = await self.get_hass_config()
+        state = await self.get_complete_state()
+        if state is None:
+            self.logger.warning("Failed to get Home Assistant state during initialization; reconnecting")
+            await self.ws.close()
+            return
+
+        await self.notify_plugin_started(meta=meta, state=state)
         self.first_time = False
 
         self.logger.info(f"Completed initialization in {self.time_str()}")
@@ -879,32 +890,28 @@ class HassPlugin(PluginBase):
             case _:
                 return  # websocket_send_json will log warnings if something happens on the AD side
 
-    @warning_decorator(error_text="Unexpected error setting state")
     async def set_plugin_state(
         self,
         namespace: str,
         entity_id: str,
         state: Any | None = None,
         attributes: Any | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any]:
         self.logger.debug("set_plugin_state() %s %s %s %s", namespace, entity_id, state, attributes)
 
         # if we get a request for not our namespace something has gone very wrong
         assert namespace == self.namespace
 
-        @warning_decorator(error_text=f"Error setting state for {entity_id}")
-        async def safe_set_state(self: "HassPlugin"):
-            return await self.http_method("post", f"api/states/{entity_id}", state=state, attributes=attributes)
-
-        resp = await safe_set_state(self)
+        resp = await self.http_method("post", f"api/states/{entity_id}", state=state, attributes=attributes)
         match resp:
-            case ClientResponseError(message=str(msg)):
-                self.logger.error("Error setting state: %s", msg)
-                return None
+            case ClientResponseError() as error:
+                raise error
             case dict():
                 return resp
+            case None:
+                raise HassConnectionError(f"Unable to set state for {entity_id}: no usable response from Home Assistant")
             case _:
-                return None
+                raise ValueError(f"Unexpected response setting state for {entity_id}: {resp!r}")
 
     @warning_decorator(error_text="Unexpected error getting state")
     async def get_plugin_state(

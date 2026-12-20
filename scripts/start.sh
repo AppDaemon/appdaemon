@@ -14,10 +14,6 @@ fi
 # if apps folder doesn't exist, copy the default
 if [ ! -d $CONF/apps ]; then
   cp -r $CONF_SRC/apps $CONF/apps
-fi
-
-# if apps file doesn't exist, copy the default
-if [ ! -f $CONF/apps/apps.yaml -a ! -f $CONF/apps/apps.toml ]; then
   cp $CONF_SRC/apps/apps.yaml.example $CONF/apps/apps.yaml
 fi
 

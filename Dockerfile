@@ -9,7 +9,18 @@
 # The image is written out literally (not via ARGs) so Dependabot can keep its digest up to date; Dependabot only
 # refreshes the digest of this tag, moving to a new Python or Alpine version is a manual change.
 ARG PYTHON_RELEASE=3.12
+FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:0.10.2@sha256:94a23af2d50e97b87b522d3cea24aaf8a1faedec1344c952767434f69585cbf9 AS uv-arm64
+
 FROM python:3.12-alpine3.23@sha256:9a7b46da82fe49a9118e0aa7e35ac3b831aa53ad4f4ebf3e16654732bc958a62 AS base
+
+ARG TARGETARCH
+ARG TARGETVARIANT
+
+# Alpine 3.23's ARM64 uv uses jemalloc built for 4 KiB pages. The upstream
+# ARM64 build also supports hosts with 16 KiB and 64 KiB pages.
+RUN --mount=type=bind,from=uv-arm64,source=/uv,target=/tmp/uv \
+    --mount=type=cache,id=apk-${TARGETARCH}-${TARGETVARIANT},sharing=locked,target=/var/cache/apk/ \
+    if [ "$TARGETARCH" = "arm64" ]; then install -m 755 /tmp/uv /usr/local/bin/uv; else apk add uv; fi
 
 # Image for building dependencies (on architectures that don't provide a ready-made Python wheel)
 FROM base AS builder
@@ -28,9 +39,6 @@ ENV UV_PROJECT_ENVIRONMENT=/usr/local
 ENV UV_SYSTEM_PYTHON=true
 ENV UV_NO_MANAGED_PYTHON=true
 ENV PYTHONPATH="/usr/lib/python${PYTHON_RELEASE}/site-packages"
-
-RUN --mount=type=cache,id=apk-${TARGETARCH}-${TARGETVARIANT},sharing=locked,target=/var/cache/apk/ \
-    apk add uv
 
 ENV PATH="/root/.local/bin/:$PATH"
 
@@ -92,6 +100,3 @@ VOLUME /certs
 
 WORKDIR /conf
 ENTRYPOINT [ "/start.sh" ]
-
-RUN --mount=type=cache,id=apk-${TARGETARCH}-${TARGETVARIANT},sharing=locked,target=/var/cache/apk/ \
-    apk add uv

@@ -8,7 +8,7 @@ import traceback
 import uuid
 from collections import OrderedDict
 from copy import deepcopy
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone, tzinfo
 from logging import Logger
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Callable
@@ -20,6 +20,7 @@ from astral.location import Location
 from .utils import parse
 from .utils.datetime import SUN_EVENT_INTERVAL, ensure_timezone, now_is_between
 from .utils.functools import _sanitize_kwargs, get_kwargs, resolve_offset, unwrapped, validate_offset_within_interval
+from .utils.misc import callback_kwargs_metadata
 from .utils.str import dt_to_str, format_seconds
 from .utils.threading import run_in_executor
 
@@ -141,10 +142,10 @@ class Scheduler:
         else:
             self.endtime = None
 
-        self.last_fired = await self.get_now(pytz.utc)
+        self.last_fired = datetime.now(pytz.utc)
         if not self.AD.real_time:
             self.logger.info("Starting time travel ...")
-            self.logger.info("Setting clocks to %s", self.last_fired.isoformat())
+            self.logger.info("Setting clocks to %s", self.now.isoformat())
             if self.AD.timewarp == 0:
                 self.logger.info("Time displacement factor infinite")
             else:
@@ -165,18 +166,24 @@ class Scheduler:
         random_end: timedelta | None = None,
         pin: bool | None = None,
         pin_thread: int | None = None,
+        callback_kwargs: dict[str, Any] | None = None,
         **kwargs,
     ) -> str:
         interval = interval if interval is not None else timedelta()
         offset = offset if offset is not None else timedelta()
+        if callback_kwargs is not None:
+            kwargs.update(callback_kwargs)
 
         assert isinstance(aware_dt, datetime), "aware_dt must be a datetime object"
         assert aware_dt.tzinfo is not None, "aware_dt must be timezone aware"
         # aware_dt will include a timezone of some sort - convert to utc timezone
         basetime = aware_dt.astimezone(pytz.utc)
+        local_basetime: datetime | None = None
+        if type_ == "daily":
+            local_basetime = parse.convert_to_tz(aware_dt, self.AD.tz).replace(tzinfo=None)
 
         pin_app, pin_thread = self.AD.threading.determine_thread(name, pin, pin_thread)
-        self.logger.debug("App '%s' scheduled on pinned thread", name, pin_app, pin_thread)
+        self.logger.debug("App '%s' scheduled with pin_app=%s, pin_thread=%s", name, pin_app, pin_thread)
 
         # Ensure that there's a dict available for this app name
         if name not in self.schedule:
@@ -194,6 +201,8 @@ class Scheduler:
                     validate_offset_within_interval(offset, SUN_EVENT_INTERVAL, "sunrise", random_start, random_end)
                 case "next_setting":
                     validate_offset_within_interval(offset, SUN_EVENT_INTERVAL, "sunset", random_start, random_end)
+                case "daily":
+                    validate_offset_within_interval(offset, interval, "daily", random_start, random_end)
                 case _ if interval.total_seconds() > 0:
                     validate_offset_within_interval(offset, interval, "interval", random_start, random_end)
 
@@ -207,6 +216,7 @@ class Scheduler:
             "timestamp": timestamp,
             "interval": interval,
             "basetime": basetime,
+            "local_basetime": local_basetime,
             "repeat": repeat,
             "offset": offset,
             "random_start": random_start,
@@ -238,7 +248,7 @@ class Scheduler:
                 "pinned_thread": pin_thread,
                 "fired": 0,
                 "executed": 0,
-                "kwargs": kwargs,
+                "kwargs": callback_kwargs_metadata(kwargs),
             },
         )
         # verbose_log(conf.logger, "INFO", conf.schedule[name][handle])
@@ -279,6 +289,14 @@ class Scheduler:
                         args["basetime"] = await self.next_sunrise(days_offset)
                     case {"type": "next_setting"}:
                         args["basetime"] = await self.next_sunset(days_offset)
+            case {"type": "daily", "local_basetime": datetime() as local_basetime, "interval": timedelta() as interval}:
+                # Advance wall-clock time in the configured local timezone so daily
+                # schedules stay at the same local time across DST transitions.
+                local_basetime += interval
+                args["local_basetime"] = local_basetime
+                args["basetime"] = parse.localize_naive(local_basetime, self.AD.tz).astimezone(pytz.utc)
+            case {"type": "daily"}:
+                raise ValueError("Malformed daily scheduler args, expected 'local_basetime' and 'interval' keys")
             case {"interval": interval}:
                 # Just increment the basetime with the repeat interval
                 args["basetime"] += interval
@@ -322,7 +340,13 @@ class Scheduler:
                 return False
 
         self.logger.debug("Resetting timer %s for %s", handle, name)
-        args["basetime"] = await self.get_now()
+        now = await self.get_now()
+        args["basetime"] = now.astimezone(pytz.utc)
+        if args.get("type") == "daily":
+            # Intentionally re-anchors daily timers to the current local wall-clock time
+            # (matching existing run_every/reset_timer countdown semantics) while keeping
+            # the new wall-clock time DST-safe.
+            args["local_basetime"] = parse.convert_to_tz(now, self.AD.tz).replace(tzinfo=None)
         args = await self.restart_timer(handle, args)
         self.schedule[name][handle] = args
 
@@ -572,8 +596,7 @@ class Scheduler:
         result = False
         idle_time = 1
         delay = 0
-        loop_now = datetime.now(pytz.utc)
-        now_local = loop_now.astimezone(self.AD.tz)
+        now_local = self.now.astimezone(self.AD.tz)
         old_dst_offset = now_local.dst()
         while not self.AD.stopping:
             try:
@@ -603,9 +626,9 @@ class Scheduler:
 
                     self.now += parse.parse_timedelta(delta)
 
-                self.last_fired = await self.get_now(pytz.utc)
-                self.logger.debug("self.now   utc=%s", self.last_fired.isoformat())
-                self.logger.debug("self.now local=%s", self.last_fired.astimezone(self.AD.tz).isoformat())
+                self.last_fired = loop_now
+                self.logger.debug("self.now   utc=%s", self.now.isoformat())
+                self.logger.debug("self.now local=%s", self.now.astimezone(self.AD.tz).isoformat())
 
                 #
                 # Now we're awake and know what time it is
@@ -796,7 +819,7 @@ class Scheduler:
         else:
             return dt.astimezone(self.AD.tz).dst() != timedelta(0)
 
-    async def get_now(self, tz: str | pytz.BaseTzInfo | None = None) -> datetime:
+    async def get_now(self, tz: str | tzinfo | None = None) -> datetime:
         """Get the current time for the scheduler.
 
         The time represented will be the same regardless of the timestamp. The timezone only influences how the time is
@@ -805,17 +828,19 @@ class Scheduler:
         Args:
             tz: The timezone to use for the current time. If None, uses the timezone configured in appdaemon.yaml.
         """
+        match tz:
+            case None:
+                resolved_tz: tzinfo = self.AD.tz
+            case str() as tz_str:
+                resolved_tz = pytz.timezone(tz_str)
+            case tzinfo() as tz_info:
+                resolved_tz = tz_info
+            case _:
+                raise TypeError(f"Unsupported timezone type: {type(tz).__name__}")
         if self.realtime:
-            match tz:
-                case None:
-                    tz = self.AD.tz
-                case str() as tz_str:
-                    tz = pytz.timezone(tz_str)
-                case pytz.BaseTzInfo() as tz_info:
-                    tz = tz_info
-            return datetime.now(tz)
+            return datetime.now(resolved_tz)
         else:
-            return self.now
+            return self.now.astimezone(resolved_tz)
 
     # Non async version of get_now(), required for logging time formatter - no locking but only used during time travel
     # so should be OK ...

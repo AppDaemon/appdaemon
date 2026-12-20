@@ -22,7 +22,8 @@ class ScheduleEntry:
     """Time interval in seconds between executions when it's being restarted"""
     repeat: bool = False
     """Whether the callback should be restarted after execution"""
-    type: Literal["next_rising", "next_setting"] | None = None
+    type: Literal["next_rising", "next_setting", "daily"] | None = None
+    local_basetime: datetime | None = None
     pin_app: bool | None = None
     pin_thread: int | None = None
     kwargs: dict = field(default_factory=dict)

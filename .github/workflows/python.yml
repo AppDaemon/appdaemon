@@ -150,3 +150,36 @@ jobs:
         run: uv pip install dist/*.whl
       - name: Run tests
         run: uv run --verbose pytest -m ci
+  update_master:
+    name: Update master to stable release
+    needs: test
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Fast-forward master
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Not a stable release - skipping master update"
+            exit 0
+          fi
+
+          git fetch origin master
+
+          if ! git merge-base --is-ancestor origin/master HEAD; then
+            echo "::error::Cannot fast-forward master to release commit"
+            exit 1
+          fi
+
+          git push origin HEAD:refs/heads/master

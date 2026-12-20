@@ -1,5 +1,7 @@
+import threading
+
 import pytest
-from appdaemon.utils.misc import deep_compare
+from appdaemon.utils.misc import deep_compare, deepcopy
 
 pytestmark = [
     pytest.mark.ci,
@@ -26,3 +28,20 @@ def test_deep_compare_missing_top_level_key_returns_false() -> None:
     data = {}
 
     assert deep_compare(check, data) is False
+
+
+def test_deepcopy_preserves_objects_and_recursive_container_references() -> None:
+    lock = threading.RLock()
+    items = [lock]
+    recursive = (items,)
+    items.append(recursive)
+    original = {"first": items, "second": items, "tuple": recursive}
+
+    result = deepcopy(original)
+
+    assert result is not original
+    assert result["first"] is result["second"]
+    assert result["first"] is not items
+    assert result["first"][0] is lock
+    assert result["first"][1] is result["tuple"]
+    assert result["tuple"][0] is result["first"]

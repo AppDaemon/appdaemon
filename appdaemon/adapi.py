@@ -230,7 +230,7 @@ class ADAPI:
         **kwargs,
     ) -> None:
         if ascii_encode:
-            msg = str(msg).encode("utf-8", "replace").decode("ascii", "replace")
+            msg = str(msg).encode("ascii", "replace").decode("ascii")
 
         match level:
             case str():
@@ -315,7 +315,7 @@ class ADAPI:
         msg: str,
         *args,
         level: str | int = "INFO",
-        ascii_encode: bool = True,
+        ascii_encode: bool | None = None,
         stack_info: bool = False,
         stacklevel: int = 1,
         extra: Mapping[str, object] | None = None,
@@ -350,7 +350,7 @@ class ADAPI:
             msg,
             level,
             *args,
-            ascii_encode=ascii_encode or self.AD.config.ascii_encode,
+            ascii_encode=self.AD.config.ascii_encode if ascii_encode is None else ascii_encode,
             stack_info=stack_info,
             stacklevel=stacklevel,
             extra=extra,
@@ -367,7 +367,7 @@ class ADAPI:
         pin: bool | None = None,
         pin_thread: int | None = None,
         **kwargs,
-    ) -> list[str] | None:
+    ) -> list[str]:
         """Register a callback for whenever an app logs a message.
 
         Args:
@@ -386,12 +386,13 @@ class ADAPI:
             **kwargs (optional): One or more keyword arguments to supply to the callback.
 
         Returns:
-            A handle that can be used to cancel the callback.
+            A list of handles, one for each logging level at or above the requested level. Pass this list to
+            :meth:`cancel_listen_log` to cancel all callbacks.
 
         Examples:
             Listen to all ``WARNING`` log messages of the system.
 
-            >>> self.handle = self.listen_log(self.cb, "WARNING")
+            >>> self.handles = self.listen_log(self.cb, "WARNING")
 
             Sample callback:
 
@@ -418,17 +419,17 @@ class ADAPI:
         )
 
     @sync_decorator
-    async def cancel_listen_log(self, handle: str) -> None:
-        """Cancels the log callback for the App.
+    async def cancel_listen_log(self, handle: str | list[str]) -> None:
+        """Cancels one or more log callbacks for the App.
 
         Args:
-            handle: The handle returned when the `listen_log` call was made.
+            handle: A handle or list of handles returned by `listen_log`.
 
         Returns:
-            Boolean.
+            None.
 
         Examples:
-              >>> self.cancel_listen_log(handle)
+              >>> self.cancel_listen_log(handles)
 
         """
         self.logger.debug("Canceling listen_log for %s", self.name)
@@ -1778,6 +1779,11 @@ class ADAPI:
         Returns:
             A dictionary that represents the new state of the updated entity.
 
+        Raises:
+            aiohttp.ClientResponseError: If Home Assistant rejects the state update.
+            appdaemon.plugins.hass.exceptions.HassConnectionError: If Home Assistant provides no usable response.
+            ValueError: If Home Assistant returns an unexpected response.
+
         Examples:
             Update the state of an entity.
 
@@ -2824,11 +2830,12 @@ class ADAPI:
         delay = parse.parse_timedelta(delay)
         self.logger.debug(f"Registering run_in in {format_timedelta(delay)} for {self.name}")
         exec_time = (await self.get_now()) + delay
-        sched_func = functools.partial(callback, *args, **kwargs)
+        sched_func = functools.partial(callback, *args)
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=exec_time,
             callback=sched_func,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -2979,7 +2986,18 @@ class ADAPI:
 
                 now = await self.get_now()  # type: ignore
                 _, offset = parse.resolve_time_str(start_str, now=now, location=self.AD.sched.location)
-                func = functools.partial(func, *args, repeat=True, offset=offset)
+                # These are callback kwargs for run_at, but scheduler options for run_at_sunrise/sunset.
+                callback_only = {key: kwargs.pop(key) for key in ("offset", "repeat") if key in kwargs}
+                if callback_only:
+                    callback = functools.partial(callback, **callback_only)
+                func = functools.partial(func, callback, *args, repeat=True, offset=offset)
+                return await func(
+                    random_start=random_start_td,
+                    random_end=random_end_td,
+                    pin=pin,
+                    pin_thread=pin_thread,
+                    **kwargs,
+                )
             case _:
                 # For run_at, always schedule for the next occurrence (today=False)
                 # This ensures that times in the past are scheduled for tomorrow
@@ -2993,11 +3011,12 @@ class ADAPI:
 
         func = functools.partial(
             func,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             random_start=random_start_td,
             random_end=random_end_td,
             pin=pin,
             pin_thread=pin_thread,
+            callback_kwargs=kwargs,
         )
         return await func()  # type: ignore
 
@@ -3013,7 +3032,10 @@ class ADAPI:
         pin_thread: int | None = None,
         **kwargs,
     ) -> str:
-        """Run a function at the same time every day.
+        """Run a function at the same local wall-clock time every day.
+
+        Wall-clock schedules automatically preserve local time across Daylight Saving Time (DST) transitions.
+        For fixed elapsed-time intervals (e.g., every 86,400 seconds regardless of DST), use :meth:`run_every`.
 
         Args:
             callback: Function that will be called every day at the specified time. It must conform to the standard
@@ -3074,25 +3096,26 @@ class ADAPI:
                 now = await self.get_now()  # type: ignore
                 _, offset = parse.resolve_time_str(start_str, now=now, location=self.AD.sched.location)
                 func = functools.partial(func, callback, *args, repeat=True, offset=offset)
+                return await func(
+                    random_start=random_start,
+                    random_end=random_end,
+                    pin=pin,
+                    pin_thread=pin_thread,
+                    **kwargs,
+                )
             case _:
-                func = functools.partial(
-                    self.run_every,
+                return await self._run_periodic(
                     callback,
                     start,
-                    timedelta(days=1).total_seconds(),
+                    timedelta(days=1),
+                    "daily",
                     *args,
-                )  # fmt: skip
-
-        # Add additional kwargs here
-        func = functools.partial(
-            func,
-            random_start=random_start,
-            random_end=random_end,
-            pin=pin,
-            pin_thread=pin_thread,
-            **kwargs
-        )  # fmt: skip
-        return await func()  # type: ignore
+                    random_start=random_start,
+                    random_end=random_end,
+                    pin=pin,
+                    pin_thread=pin_thread,
+                    **kwargs,
+                )
 
     @sync_decorator
     async def run_hourly(
@@ -3310,12 +3333,41 @@ class ADAPI:
                     def timed_callback(self, **kwargs): ...  # example callback
 
         """
+        return await self._run_periodic(
+            callback,
+            start,
+            interval,
+            None,
+            *args,
+            random_start=random_start,
+            random_end=random_end,
+            pin=pin,
+            pin_thread=pin_thread,
+            **kwargs,
+        )
+
+    async def _run_periodic(
+        self,
+        callback: Callable,
+        start: str | dt.time | dt.datetime | None,
+        interval: TimeDeltaLike,
+        schedule_type: str | None,
+        /,
+        *args,
+        random_start: TimeDeltaLike | None = None,
+        random_end: TimeDeltaLike | None = None,
+        pin: bool | None = None,
+        pin_thread: int | None = None,
+        **kwargs,
+    ) -> str:
+        """Shared implementation for periodic repeating schedules (`run_every` and `run_daily`)."""
         interval = parse.parse_timedelta(interval)
         next_period = await self.AD.sched.get_next_period(interval, start)
 
         self.logger.debug(
-            "Registering %s for run_every in %s intervals, starting %s",
-            callback.__name__,
+            "Registering %s for %s in %s intervals, starting %s",
+            getattr(callback, "__name__", repr(callback)),
+            "run_daily" if schedule_type == "daily" else "run_every",
             format_seconds(interval),
             next_period,
         )
@@ -3323,9 +3375,11 @@ class ADAPI:
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=next_period,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             repeat=True,
+            type_=schedule_type,
             interval=interval,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -3399,10 +3453,11 @@ class ADAPI:
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=sunset,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             repeat=repeat,
             type_="next_setting",
             offset=offset_td,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,
@@ -3475,10 +3530,11 @@ class ADAPI:
         return await self.AD.sched.insert_schedule(
             name=self.name,
             aware_dt=sunrise,
-            callback=functools.partial(callback, *args, **kwargs),
+            callback=functools.partial(callback, *args),
             repeat=repeat,
             type_="next_rising",
             offset=offset_td,
+            callback_kwargs=kwargs,
             random_start=parse.parse_timedelta_or_none(random_start),
             random_end=parse.parse_timedelta_or_none(random_end),
             pin=pin,

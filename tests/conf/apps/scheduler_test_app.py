@@ -1,5 +1,23 @@
+import asyncio
+from datetime import date, datetime
+
 from appdaemon.adapi import ADAPI
+from appdaemon.plugins.hass.hassapi import Hass
 from appdaemon.utils.str import format_timedelta
+
+
+class ConstraintSchedulerTestApp(ADAPI):
+    constrain_input_boolean = Hass.constrain_input_boolean
+
+    async def initialize(self):
+        await self.add_entity("input_boolean.scheduler_test", state="off")
+        self.constraints.append("constrain_input_boolean")
+        self.execute_event = asyncio.Event()
+        self.callback_kwargs = None
+
+    async def scheduled_callback(self, **kwargs):
+        self.callback_kwargs = kwargs
+        self.execute_event.set()
 
 
 class RunInTestApp(ADAPI):
@@ -42,22 +60,16 @@ class RunEveryTestApp(ADAPI):
         interval (int): Interval in seconds for run_every. Required.
         msg (str): Message to pass to callback. Required.
     """
+
     def initialize(self):
         self.set_log_level("DEBUG")
-        self.logger.info("%s initialized",self.__class__.__name__)
+        self.logger.info("%s initialized", self.__class__.__name__)
         self.set_namespace("test")
 
         match self.args:
             case {"interval": interval, "msg": str(msg)}:
                 self.logger.info("Registering callbacks every %s", format_timedelta(interval))
-                self.run_every(
-                    self.run_every_callback,
-                    interval=interval,
-                    msg=msg,
-                    start=self.args.get("start", "now"),
-                    pin=self.args.get('cb_pin_app'),
-                    pin_thread=self.args.get('cb_pin_thread')
-                )
+                self.run_every(self.run_every_callback, interval=interval, msg=msg, start=self.args.get("start", "now"), pin=self.args.get("cb_pin_app"), pin_thread=self.args.get("cb_pin_thread"))
                 return
         raise ValueError("Invalid arguments for run_every")
 
@@ -83,3 +95,26 @@ class TestSchedulerRunDaily(ADAPI):
         """Callback function for run_daily."""
         self.logger.info("Executed scheduled callback")
         self.logger.info("Run daily callback executed with kwargs: %s", kwargs)
+
+
+class AsyncRunDailyTestApp(ADAPI):
+    """Async test app that records the actual simulated local time of each run_daily firing."""
+
+    fired_times: list[datetime]
+    done_event: asyncio.Event
+
+    def initialize(self):
+        self.set_log_level("DEBUG")
+        self.fired_times = []
+        self.done_event = asyncio.Event()
+        self._end_date: date = date.fromisoformat(self.args["end_date"])
+        self.run_daily(self.scheduled_callback, self.args["time"])
+        self.logger.info(f"{self.__class__.__name__} initialized")
+
+    async def scheduled_callback(self, **kwargs) -> None:
+        """Record the actual local datetime when the callback executes."""
+        now = await self.get_now()
+        self.fired_times.append(now)
+        self.logger.info("Executed async run_daily callback at %s", now.isoformat())
+        if now.date() >= self._end_date:
+            self.done_event.set()
