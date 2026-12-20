@@ -936,7 +936,8 @@ or HADashboard are enabled. They take precedence over HADashboard, so a dashboar
 
 ``GET /livez``
     Whether the AppDaemon process is alive and not wedged. It returns ``503`` only when the utility loop has made no progress for
-    300 seconds (or ten times ``utility_delay``, if that is larger). Progress is the utility loop finishing an iteration or any app
+    300 seconds (or ten times ``utility_delay``, if that is larger) plus the ``refresh_timeout`` of each enabled plugin, since the loop
+    can wait that long for the plugins' state refreshes. Progress is the utility loop finishing an iteration or any app
     finishing its ``initialize()`` (successfully or not), wherever that was triggered from, such as a reload, an API restart or a plugin
     reconnect. A long reload of many apps is therefore not a stall.
 
@@ -1021,7 +1022,7 @@ to ``observedValue``.
     {
       "status": "fail",
       "checks": {
-        "utility:lastProgress": [{"status": "fail", "observedValue": 312.0, "observedUnit": "s", "time": "2026-11-06T10:07:23+00:00", "output": "no progress in 312s; app 'slow_app' has been initializing since 2026-11-06T10:02:11+00:00"}]
+        "utility:lastProgress": [{"status": "fail", "observedValue": 342.0, "observedUnit": "s", "time": "2026-11-06T10:07:53+00:00", "output": "no progress in 342s; app 'slow_app' has been initializing since 2026-11-06T10:02:11+00:00"}]
       }
     }
 

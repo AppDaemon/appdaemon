@@ -17,6 +17,7 @@ from appdaemon import health, utility_loop
 from appdaemon.app_management import INITIALIZING, AppManagement
 from appdaemon.http import HTTP, route_secure, secure, securedata
 from appdaemon.models.config import MainConfig
+from appdaemon.models.config.plugin import PluginConfig
 from appdaemon.plugin_management import PluginManagement
 from appdaemon.plugins.hass.hassplugin import PluginBase
 from appdaemon.utility_loop import Utility
@@ -28,6 +29,9 @@ pytestmark = [
 ]
 
 FLOOR = health.MIN_PROGRESS_TIMEOUT
+DEFAULT_REFRESH = PluginConfig.model_fields["refresh_timeout"].default
+THRESHOLD = FLOOR + DEFAULT_REFRESH.total_seconds()
+"""Liveness threshold of the default ``_make_ad()``, with one plugin"""
 CONTENT_TYPE = "application/health+json"
 
 
@@ -35,11 +39,13 @@ def _entity(state: str, last_changed: str = "2026-11-06T10:00:00+00:00") -> dict
     return {"state": state, "last_changed": last_changed}
 
 
-def _add_plugin(ad: MagicMock, name: str, *, ready: bool = True, active: bool = True) -> None:
+def _add_plugin(
+    ad: MagicMock, name: str, *, ready: bool = True, active: bool = True, refresh_timeout: timedelta = DEFAULT_REFRESH
+) -> None:
     plugin = create_autospec(PluginBase, instance=True)
     plugin.name = name
     plugin.is_ready = ready
-    ad.plugins.config[name] = MagicMock(disabled=False)
+    ad.plugins.config[name] = MagicMock(disabled=False, refresh_timeout=refresh_timeout)
     ad.plugins.plugin_objs[name.lower()] = {"object": plugin, "active": active, "name": name}
 
 
@@ -208,7 +214,7 @@ async def test_livez_pass():
 
 
 async def test_livez_threshold_floor_is_300s(clock):
-    ad = _make_ad()
+    ad = _make_ad(plugins={})
     assert _stalled_for(ad, clock, FLOOR)["status"] == "pass"
     check = _stalled_for(ad, clock, FLOOR + 1)
     assert (check["status"], check["observedValue"], check["observedUnit"]) == ("fail", FLOOR + 1, "s")
@@ -216,14 +222,23 @@ async def test_livez_threshold_floor_is_300s(clock):
 
 
 async def test_livez_threshold_scales_with_utility_delay(clock):
-    ad = _make_ad(utility_delay=60)
+    ad = _make_ad(plugins={}, utility_delay=60)
     assert _stalled_for(ad, clock, 590)["status"] == "pass"
     assert _stalled_for(ad, clock, 601)["status"] == "fail"
 
 
+async def test_livez_threshold_allows_each_enabled_plugins_refresh_timeout(clock):
+    """The loop can wait out each plugin's state refresh in turn, which is not a stall."""
+    ad = _make_ad()
+    _add_plugin(ad, "MQTT", refresh_timeout=timedelta(seconds=600))
+    ad.plugins.config["OFF"] = MagicMock(disabled=True, refresh_timeout=timedelta(seconds=1000))
+    assert _stalled_for(ad, clock, THRESHOLD + 600)["status"] == "pass"
+    assert _stalled_for(ad, clock, THRESHOLD + 601)["status"] == "fail"
+
+
 async def test_livez_fail_status_code_on_stale_loop(clock):
     ad = _make_ad()
-    ad.utility.last_progress = clock.now - FLOOR - 5
+    ad.utility.last_progress = clock.now - THRESHOLD - 5
     status, body = await _health(_make_http(ad), "/livez")
     assert (status, body["status"]) == (503, "fail")
 
@@ -251,8 +266,8 @@ async def test_livez_ignores_disconnected_plugin_and_failed_apps():
 
 
 async def test_livez_stall_without_initializing_app_says_so(clock):
-    output = _stalled_for(_make_ad(), clock, FLOOR + 1)["output"]
-    assert output == f"utility loop has made no progress in {FLOOR + 1:g}s"
+    output = _stalled_for(_make_ad(), clock, THRESHOLD + 1)["output"]
+    assert output == f"utility loop has made no progress in {THRESHOLD + 1:g}s"
 
 
 async def test_livez_names_the_longest_initializing_app(clock):
@@ -262,8 +277,8 @@ async def test_livez_names_the_longest_initializing_app(clock):
         "app.older": _entity(INITIALIZING, "2026-11-06T10:02:11+00:00"),
         "app.idle": _entity("idle", "2026-11-06T09:00:00+00:00"),
     }
-    output = _stalled_for(ad, clock, FLOOR + 12)["output"]
-    assert output == f"no progress in {FLOOR + 12:g}s; app 'older' has been initializing since 2026-11-06T10:02:11+00:00"
+    output = _stalled_for(ad, clock, THRESHOLD + 12)["output"]
+    assert output == f"no progress in {THRESHOLD + 12:g}s; app 'older' has been initializing since 2026-11-06T10:02:11+00:00"
 
 
 def _app_management_with_fake_state(utility: Utility, init) -> tuple[AppManagement, dict]:
@@ -311,7 +326,7 @@ async def test_livez_fails_on_a_hung_initialize_and_names_the_app(clock):
     ad.utility, ad.app_management = utility, am
     task = asyncio.create_task(am.initialize_app("app"))
     await asyncio.sleep(0)
-    clock.now += FLOOR + 12
+    clock.now += THRESHOLD + 12
     check = health.liveness_checks(ad)["utility:lastProgress"][0]
     assert check["status"] == "fail"
     assert "app 'app' has been initializing since 2026-11-06T10:02:11+00:00" in check["output"]

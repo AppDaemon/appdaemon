@@ -38,10 +38,20 @@ def overall_status(checks: Checks) -> Status:
     return "pass"
 
 
+def progress_timeout(ad: "AppDaemon") -> float:
+    """Seconds without progress that count as wedged.
+
+    Each loop iteration can wait out every enabled plugin's ``refresh_timeout`` in turn, so those are added to the floor.
+    """
+    floor = max(MIN_PROGRESS_TIMEOUT, 10 * ad.config.utility_delay.total_seconds())
+    refreshes = sum(cfg.refresh_timeout.total_seconds() for cfg in ad.plugins.config.values() if not cfg.disabled)
+    return floor + refreshes
+
+
 def liveness_checks(ad: "AppDaemon") -> Checks:
     """Checks only things a restart would fix, so nothing here may depend on a plugin."""
     utility = ad.utility
-    timeout = max(MIN_PROGRESS_TIMEOUT, 10 * ad.config.utility_delay.total_seconds())
+    timeout = progress_timeout(ad)
     task = getattr(utility, "loop_task", None)
 
     if task is not None and task.done() and not ad.stopping:
