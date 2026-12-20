@@ -182,8 +182,8 @@ class Utility:
         # Start the scheduler
         self.AD.sched.start()
 
+        self.record_progress()
         if self.AD.apps_enabled:
-            self.record_progress()
             await self.AD.app_management.start()
 
             # Fire APPD Started Event

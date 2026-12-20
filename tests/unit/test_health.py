@@ -382,6 +382,7 @@ async def test_init_loop_startup_completes_with_apps_disabled():
     utility, _ = _utility_for_init_loop(apps_enabled=False)
     await utility._init_loop()
     assert utility.startup_complete is True
+    assert utility.last_progress is not None  # so a stall in the first loop iteration can fail /livez
 
 
 async def test_init_loop_startup_incomplete_when_stopping_early():
