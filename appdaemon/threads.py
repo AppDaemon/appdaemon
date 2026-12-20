@@ -1148,12 +1148,12 @@ class Threading:
                     )
                 with self.log_lock:
                     error_logger = logging.getLogger("Error.{}".format(name))
-                    error_logger.warning("-" * 60)
-                    error_logger.warning("Unexpected error in worker for App %s:", name)
-                    error_logger.warning("Worker Args: %s", args)
-                    error_logger.warning("-" * 60)
-                    error_logger.warning(traceback.format_exc())
-                    error_logger.warning("-" * 60)
+                    error_logger.error("-" * 60)
+                    error_logger.error("Unexpected error in worker for App %s:", name)
+                    error_logger.error("Worker Args: %s", args)
+                    error_logger.error("-" * 60)
+                    error_logger.error(traceback.format_exc())
+                    error_logger.error("-" * 60)
                 if self.AD.logging.separate_error_log() is True:
                     self.logger.warning("Logged an error to %s", self.AD.logging.get_filename("error_log"))
 
@@ -1164,11 +1164,11 @@ class Threading:
             self.logger.error("Error in callback signature in %s, for App=%s", funcref, name)
         except BaseException:
             with self.log_lock:
-                error_logger.warning("-" * 60)
-                error_logger.warning("Unexpected error validating callback format in %s, for App=%s", funcref, name)
-                error_logger.warning("-" * 60)
-                error_logger.warning(traceback.format_exc())
-                error_logger.warning("-" * 60)
+                error_logger.error("-" * 60)
+                error_logger.error("Unexpected error validating callback format in %s, for App=%s", funcref, name)
+                error_logger.error("-" * 60)
+                error_logger.error(traceback.format_exc())
+                error_logger.error("-" * 60)
             if self.AD.logging.separate_error_log() is True:
                 self.logger.warning(
                     "Logged an error to %s",

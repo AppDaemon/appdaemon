@@ -467,10 +467,10 @@ class AppManagement:
 
         except Exception:
             error_logger = logging.getLogger(f"Error.{app_name}")
-            error_logger.warning("-" * 60)
-            error_logger.warning("Unexpected error running terminate() for %s", app_name)
-            error_logger.warning("-" * 60 + '\n' + traceback.format_exc())
-            error_logger.warning("-" * 60)
+            error_logger.error("-" * 60)
+            error_logger.error("Unexpected error running terminate() for %s", app_name)
+            error_logger.error("-" * 60 + '\n' + traceback.format_exc())
+            error_logger.error("-" * 60)
             if self.AD.logging.separate_error_log() is True:
                 self.logger.warning(
                     "Logged an error to %s",
@@ -582,11 +582,11 @@ class AppManagement:
             await self.terminate_app(app_name, delete=delete)
         except Exception:
             error_logger = logging.getLogger(f"Error.{app_name}")
-            error_logger.warning("-" * 60)
-            error_logger.warning("Unexpected error terminating app: %s:", app_name)
-            error_logger.warning("-" * 60)
-            error_logger.warning(traceback.format_exc())
-            error_logger.warning("-" * 60)
+            error_logger.error("-" * 60)
+            error_logger.error("Unexpected error terminating app: %s:", app_name)
+            error_logger.error("-" * 60)
+            error_logger.error(traceback.format_exc())
+            error_logger.error("-" * 60)
             if self.AD.logging.separate_error_log() is True:
                 self.logger.warning("Logged an error to %s", self.AD.logging.get_filename("error_log"))
             return False
@@ -1056,11 +1056,11 @@ class AppManagement:
                     try:
                         subprocess.Popen(command_line, shell=True)
                     except Exception:
-                        self.logger.warning("-" * 60)
-                        self.logger.warning("Unexpected running filter on: %s:", file)
-                        self.logger.warning("-" * 60)
-                        self.logger.warning(traceback.format_exc())
-                        self.logger.warning("-" * 60)
+                        self.logger.error("-" * 60)
+                        self.logger.error("Unexpected running filter on: %s:", file)
+                        self.logger.error("-" * 60)
+                        self.logger.error(traceback.format_exc())
+                        self.logger.error("-" * 60)
 
     @staticmethod
     def check_file(file: str):
@@ -1866,11 +1866,11 @@ class AppManagement:
             self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
         except Exception:
-            self.error.warning("-" * 60)
-            self.error.warning("Unexpected error while writing to file: %s", app_file)
-            self.error.warning("-" * 60)
-            self.error.warning(traceback.format_exc())
-            self.error.warning("-" * 60)
+            self.error.error("-" * 60)
+            self.error.error("Unexpected error while writing to file: %s", app_file)
+            self.error.error("-" * 60)
+            self.error.error(traceback.format_exc())
+            self.error.error("-" * 60)
             executed = False
 
         return executed
@@ -1980,11 +1980,11 @@ class AppManagement:
             self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
         except Exception:
-            self.error.warning("-" * 60)
-            self.error.warning("Unexpected error while writing to file: %s", app_file)
-            self.error.warning("-" * 60)
-            self.error.warning(traceback.format_exc())
-            self.error.warning("-" * 60)
+            self.error.error("-" * 60)
+            self.error.error("Unexpected error while writing to file: %s", app_file)
+            self.error.error("-" * 60)
+            self.error.error(traceback.format_exc())
+            self.error.error("-" * 60)
 
         return result
 

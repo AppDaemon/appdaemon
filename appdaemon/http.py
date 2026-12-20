@@ -257,11 +257,11 @@ class HTTP:
                 self.loop.create_task(self.update_rss())
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in HTTP module")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in HTTP module")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
 
     @property
     def logging(self):
@@ -439,11 +439,11 @@ class HTTP:
 
             return response
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in logon_response()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in logon_response()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Server error in logon_response()")
 
     # noinspection PyUnusedLocal
@@ -505,11 +505,11 @@ class HTTP:
 
                     await self.AD.utility.sleep(1, timeout_ok=True)
                 except Exception:
-                    self.logger.warning("-" * 60)
-                    self.logger.warning("Unexpected error in update_rss()")
-                    self.logger.warning("-" * 60)
-                    self.logger.warning(traceback.format_exc())
-                    self.logger.warning("-" * 60)
+                    self.logger.error("-" * 60)
+                    self.logger.error("Unexpected error in update_rss()")
+                    self.logger.error("-" * 60)
+                    self.logger.error(traceback.format_exc())
+                    self.logger.error("-" * 60)
 
     #
     # REST API
@@ -534,12 +534,12 @@ class HTTP:
 
             return web.json_response({"state": state}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_entity()")
-            self.logger.warning("Namespace: %s, entity: %s", namespace, entity_id)
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_entity()")
+            self.logger.error("Namespace: %s, entity: %s", namespace, entity_id)
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_entity()")
 
     @securedata
@@ -558,12 +558,12 @@ class HTTP:
 
             return web.json_response({"state": state}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_namespace()")
-            self.logger.warning("Namespace: %s", namespace)
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_namespace()")
+            self.logger.error("Namespace: %s", namespace)
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_namespace()")
 
     @securedata
@@ -582,12 +582,12 @@ class HTTP:
 
             return web.json_response({"state": state}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_namespace_entities()")
-            self.logger.warning("Namespace: %s", namespace)
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_namespace_entities()")
+            self.logger.error("Namespace: %s", namespace)
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_namespace_entities()")
 
     @securedata
@@ -599,11 +599,11 @@ class HTTP:
 
             return web.json_response({"state": state}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_namespaces()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_namespaces()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_namespaces()")
 
     @securedata
@@ -615,11 +615,11 @@ class HTTP:
 
             return web.json_response({"state": state}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_services()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_services()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_services()")
 
     @securedata
@@ -635,11 +635,11 @@ class HTTP:
 
             return web.json_response({"state": state}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_state()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_state()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_state()")
 
     @securedata
@@ -651,11 +651,11 @@ class HTTP:
 
             return web.json_response({"logs": logs}, dumps=convert_json)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in get_logs()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in get_logs()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.get_response(request, 500, "Unexpected error in get_logs()")
 
     # noinspection PyUnusedLocal
@@ -708,11 +708,11 @@ class HTTP:
             return web.json_response({"response": res}, status=200, dumps=convert_json)
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in call_service()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in call_service()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return web.Response(status=500)
 
     @securedata
@@ -743,11 +743,11 @@ class HTTP:
             return web.Response(status=200)
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in fire_event()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in fire_event()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return web.Response(status=500)
 
     # noinspection PyUnusedLocal
@@ -1134,11 +1134,11 @@ class HTTP:
             return rendered_template
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error creating logon page")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error creating logon page")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
 
     def generate_error_page(self, scheme, url):
         try:
@@ -1155,8 +1155,8 @@ class HTTP:
             return rendered_template
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error creating logon page")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error creating logon page")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)

@@ -235,13 +235,13 @@ def warning_decorator(
                 result = await func(self, *args, **kwargs)
             except SyntaxError as e:
                 logger.warning(error_text)
-                log_warning_block(error_logger, header=error_text, exception_text="".join(traceback.format_exception(e, limit=-1)))
+                log_error_block(error_logger, header=error_text, exception_text="".join(traceback.format_exception(e, limit=-1)))
             except ade.AppDaemonException as e:
                 raise e
             except ValidationError as e:
-                log_warning_block(error_logger, header=error_text, exception_text=str(e))
+                log_error_block(error_logger, header=error_text, exception_text=str(e))
             except Exception as e:
-                log_warning_block(
+                log_error_block(
                     error_logger,
                     exception_text=format_exception(e),
                     header=error_text,
@@ -274,9 +274,9 @@ def format_exception(e):
     return traceback.format_exc()
 
 
-def log_warning_block(logger: Logger, exception_text: str, header: str | None = None, width: int = 60) -> None:
-    logger.warning("-" * width)
-    logger.warning(header or "Unexpe")
+def log_error_block(logger: Logger, exception_text: str, header: str | None = None, width: int = 60) -> None:
+    logger.error("-" * width)
+    logger.error(header or "Unexpe")
     exception_text = ("-" * 60) + "\n" + exception_text
-    logger.warning(exception_text)
-    logger.warning("-" * 60)
+    logger.error(exception_text)
+    logger.error("-" * 60)

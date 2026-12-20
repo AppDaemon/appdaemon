@@ -71,11 +71,11 @@ class ADStream:
                             asyncio.ensure_future(self.handlers[handler]._event(data))
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error during 'process_event()'")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error during 'process_event()'")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
 
 
 ## Any method here that doesn't begin with "_" will be exposed to the stream

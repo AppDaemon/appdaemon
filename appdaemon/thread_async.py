@@ -48,12 +48,12 @@ class ThreadAsync:
                     case _:
                         self.logger.warning("Unexpected args format: %s", args)
             except Exception:
-                self.logger.warning("-" * 60)
-                self.logger.warning("Unexpected error during thread_async() loop()")
-                self.logger.warning("args: %s", args)
-                self.logger.warning("-" * 60)
-                self.logger.warning(traceback.format_exc())
-                self.logger.warning("-" * 60)
+                self.logger.error("-" * 60)
+                self.logger.error("Unexpected error during thread_async() loop()")
+                self.logger.error("args: %s", args)
+                self.logger.error("-" * 60)
+                self.logger.error(traceback.format_exc())
+                self.logger.error("-" * 60)
 
     def call_async_no_wait(self, function, *args, **kwargs):
         self.appq.put_nowait({"function": function, "args": args, "kwargs": kwargs})

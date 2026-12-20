@@ -6,6 +6,7 @@
 
 - Added `/livez` and `/readyz` health endpoints to the HTTP component, in the IETF health check format #739
 - Logs can be written as one JSON object per line with `output_format: json`
+- Logs written to STDOUT or STDERR can prefix each line with its syslog priority (`level_prefix: syslog`), so systemd-journald records the real level
 - Optimization of the file dependency graph
 - Load apps added in new directories without restarting AppDaemon
 - Allow objects in listener and scheduled callback keyword arguments
@@ -51,6 +52,7 @@
 - Default message size (`ws_max_msg_size1) for the hass plugin has been changed to 0 (unlimited)
 - A dashboard named `livez` or `readyz` is now shadowed by the health endpoints
 - Login cookies are rejected unless their bcrypt cost matches the configured `work_factor`, so users must log in again after changing it
+- Unexpected internal exceptions (for example in the scheduler) and their tracebacks are now logged at ERROR instead of WARNING
 
 ## 4.5.16 (2026-11-13)
 
