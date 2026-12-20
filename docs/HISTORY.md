@@ -4,6 +4,7 @@
 
 **Features**
 
+- Added `/livez` and `/readyz` health endpoints to the HTTP component, in the IETF health check format #739
 - Logs can be written as one JSON object per line with `output_format: json`
 - Logs written to STDOUT or STDERR can prefix each line with its syslog priority (`level_prefix: syslog`), so systemd-journald records the real level
 - Optimization of the file dependency graph
@@ -39,6 +40,7 @@
 - Stop running apps and their dependents when their configuration is disabled
 - Clean up app registrations when initialization fails so retries can register them again
 - Fix Windows CP1252 locale raises UnicodeDecodeError when loading UTF-8 YAML config
+- A malformed login cookie returned a 500 instead of failing authentication, and a wrong cookie on the API returned no response
 
 **Breaking Changes**
 
@@ -48,6 +50,8 @@
 
 - GitHub issues and pull requests are no longer automatically marked or closed as stale.
 - Default message size (`ws_max_msg_size1) for the hass plugin has been changed to 0 (unlimited)
+- A dashboard named `livez` or `readyz` is now shadowed by the health endpoints
+- Login cookies are rejected unless their bcrypt cost matches the configured `work_factor`, so users must log in again after changing it
 - Unexpected internal exceptions (for example in the scheduler) and their tracebacks are now logged at ERROR instead of WARNING
 
 ## 4.5.16 (2026-11-13)
