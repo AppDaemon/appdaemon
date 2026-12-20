@@ -290,12 +290,12 @@ class Events:
                 await self.AD.http.stream_update(namespace, mydata)
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error during process_event()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning(json.dumps(data, indent=4))
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error during process_event()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error(json.dumps(data, indent=4))
+            self.logger.error("-" * 60)
 
     async def has_log_callback(self, name: str):
         """Returns ``True`` if the app has a log callback, ``False`` otherwise.

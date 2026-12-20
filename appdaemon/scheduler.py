@@ -470,16 +470,16 @@ class Scheduler:
 
         except Exception:
             error_logger = logging.getLogger("Error.{}".format(name))
-            error_logger.warning("-" * 60)
-            error_logger.warning("Unexpected error during exec_schedule() for App: %s", name)
-            error_logger.warning("Args: %s", args)
-            error_logger.warning("-" * 60)
-            error_logger.warning(traceback.format_exc())
-            error_logger.warning("-" * 60)
+            error_logger.error("-" * 60)
+            error_logger.error("Unexpected error during exec_schedule() for App: %s", name)
+            error_logger.error("Args: %s", args)
+            error_logger.error("-" * 60)
+            error_logger.error(traceback.format_exc())
+            error_logger.error("-" * 60)
             if self.AD.logging.separate_error_log() is True:
                 self.logger.warning("Logged an error to %s", self.AD.logging.get_filename("error_log"))
-            error_logger.warning("Scheduler entry has been deleted")
-            error_logger.warning("-" * 60)
+            error_logger.error("Scheduler entry has been deleted")
+            error_logger.error("-" * 60)
             await self.AD.state.remove_entity("admin", "scheduler_callback.{}".format(uuid_))
             self.schedule[name].pop(uuid_, None)
 
@@ -728,11 +728,11 @@ class Scheduler:
                     await asyncio.sleep(0)
 
             except Exception:
-                self.logger.warning("-" * 60)
-                self.logger.warning("Unexpected error in scheduler loop")
-                self.logger.warning("-" * 60)
-                self.logger.warning(traceback.format_exc())
-                self.logger.warning("-" * 60)
+                self.logger.error("-" * 60)
+                self.logger.error("Unexpected error in scheduler loop")
+                self.logger.error("-" * 60)
+                self.logger.error(traceback.format_exc())
+                self.logger.error("-" * 60)
                 # Prevent spamming of the logs
                 await self.sleep(1)
         self.logger.debug("End of scheduler loop()")

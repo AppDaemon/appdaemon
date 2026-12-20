@@ -5,6 +5,7 @@
 **Features**
 
 - Logs can be written as one JSON object per line with `output_format: json`
+- Logs written to STDOUT or STDERR can prefix each line with its syslog priority (`level_prefix: syslog`), so systemd-journald records the real level
 - Optimization of the file dependency graph
 - Load apps added in new directories without restarting AppDaemon
 - Allow objects in listener and scheduled callback keyword arguments
@@ -47,6 +48,7 @@
 
 - GitHub issues and pull requests are no longer automatically marked or closed as stale.
 - Default message size (`ws_max_msg_size1) for the hass plugin has been changed to 0 (unlimited)
+- Unexpected internal exceptions (for example in the scheduler) and their tracebacks are now logged at ERROR instead of WARNING
 
 ## 4.5.16 (2026-11-13)
 

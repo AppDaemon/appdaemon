@@ -327,11 +327,11 @@ class PluginManagement:
                 except ade.AppDaemonException as e:
                     ade.user_exception_block(self.error, e, self.AD.app_dir, f"Plugin failure for '{name}'")
                 except Exception:
-                    self.logger.warning("-" * 60)
-                    self.logger.warning("error loading plugin: %s - ignoring", name)
-                    self.logger.warning("-" * 60)
-                    self.logger.warning(traceback.format_exc())
-                    self.logger.warning("-" * 60)
+                    self.logger.error("-" * 60)
+                    self.logger.error("error loading plugin: %s - ignoring", name)
+                    self.logger.error("-" * 60)
+                    self.logger.error(traceback.format_exc())
+                    self.logger.error("-" * 60)
 
     def _register_plugin(self, name: str, plugin: PluginBase, namespace: str) -> None:
         """Records an instantiated plugin in ``plugin_objs`` and seeds its state-refresh timestamp.
@@ -383,11 +383,11 @@ class PluginManagement:
                         else:
                             stop_func()
                     except Exception:
-                        self.logger.warning("-" * 60)
-                        self.logger.warning("Error stopping plugin: %s - continuing shutdown", name)
-                        self.logger.warning("-" * 60)
-                        self.logger.warning(traceback.format_exc())
-                        self.logger.warning("-" * 60)
+                        self.logger.error("-" * 60)
+                        self.logger.error("Error stopping plugin: %s - continuing shutdown", name)
+                        self.logger.error("-" * 60)
+                        self.logger.error(traceback.format_exc())
+                        self.logger.error("-" * 60)
 
                     await self.AD.callbacks.clear_callbacks(name)
                     self.AD.futures.cancel_futures(name)

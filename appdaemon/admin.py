@@ -78,8 +78,8 @@ class Admin:
             return rendered_template
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error creating admin page")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error creating admin page")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)

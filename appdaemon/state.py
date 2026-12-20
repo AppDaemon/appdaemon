@@ -232,11 +232,11 @@ class State:
         try:
             state.close()
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error closing namespace '%s':", namespace)
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error closing namespace '%s':", namespace)
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
         else:
             for ns_file in state.filepath.parent.iterdir():
                 if ns_file.is_file() and ns_file.stem == state.filepath.stem:

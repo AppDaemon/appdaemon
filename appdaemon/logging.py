@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import re
 import sys
 import traceback
 import uuid
@@ -96,6 +97,54 @@ class DuplicateFilter(logging.Filter):
                     self.last_log_time = datetime.datetime.now()
                 self.current_count += 1
         return result
+
+
+class SyslogLevelPrefixFormatter(logging.Formatter):
+    """Prefixes each line from another formatter with its syslog priority (``<N>``), as read by systemd-journald and similar collectors."""
+
+    line_max = 48 * 1024
+    """journald's default ``LineMax``, in bytes."""
+
+    def __init__(self, formatter: logging.Formatter):
+        super().__init__()
+        self.formatter = formatter
+
+    @staticmethod
+    def priority(levelno: int) -> int:
+        """Returns the syslog priority for a logging level; levels between the standard ones round down to the less severe."""
+        if levelno >= logging.CRITICAL:
+            return 2
+        if levelno >= logging.ERROR:
+            return 3
+        if levelno >= logging.WARNING:
+            return 4
+        if levelno >= logging.INFO:
+            return 6
+        return 7
+
+    def format(self, record):
+        # journald starts a new entry at every newline and NUL, and after LineMax bytes, and reads each entry's prefix on its own
+        prefix = f"<{self.priority(record.levelno)}>"
+        parts = re.split(r"([\n\0])", self.formatter.format(record))
+        return "".join(part if i % 2 else self._prefix_chunks(prefix, part) for i, part in enumerate(parts))
+
+    def _prefix_chunks(self, prefix: str, line: str) -> str:
+        """Returns the line prefixed, broken with newlines into chunks journald won't split, each with the prefix."""
+        # A chunk and its prefix must be shorter than LineMax, or journald splits before reaching the newline after it
+        size = self.line_max - len(prefix) - 1
+        if len(line) <= size // 4:  # a character is at most 4 bytes in UTF-8
+            return prefix + line
+        data = line.encode("utf-8", "surrogatepass")
+        chunks = []
+        start = 0
+        while True:
+            end = min(start + size, len(data))
+            while end < len(data) and data[end] & 0xC0 == 0x80:  # don't split a multi-byte character
+                end -= 1
+            chunks.append(prefix + data[start:end].decode("utf-8", "surrogatepass"))
+            if end == len(data):
+                return "\n".join(chunks)
+            start = end
 
 
 class AppNameFormatter(logging.Formatter):
@@ -207,11 +256,11 @@ class LogSubscriptionHandler(StreamHandler):
                     },
                 )
         except Exception:
-            logger.warning("-" * 60)
-            logger.warning("Unexpected error occurred in LogSubscriptionHandler.emit()")
-            logger.warning("-" * 60)
-            logger.warning(traceback.format_exc())
-            logger.warning("-" * 60)
+            logger.error("-" * 60)
+            logger.error("Unexpected error occurred in LogSubscriptionHandler.emit()")
+            logger.error("-" * 60)
+            logger.error(traceback.format_exc())
+            logger.error("-" * 60)
 
 
 class Logging(metaclass=Singleton):
@@ -347,6 +396,11 @@ class Logging(metaclass=Singleton):
                 args["logger"] = logger
                 logger.setLevel(args.get("level", log_level if log_level is not None else "INFO"))
                 logger.propagate = False
+                level_prefix = args.get("level_prefix")
+                if level_prefix not in (None, "syslog"):
+                    raise ValueError(f"Invalid level_prefix '{level_prefix}' for log '{log}', expected 'syslog'")
+                if level_prefix is not None and args["filename"] not in ("STDOUT", "STDERR"):
+                    raise ValueError(f"level_prefix is only supported for logs written to STDOUT or STDERR, not log '{log}'")
                 if args["filename"] == "STDOUT":
                     handler = logging.StreamHandler(stream=sys.stdout)
                 elif args["filename"] == "STDERR":
@@ -359,7 +413,7 @@ class Logging(metaclass=Singleton):
                         encoding="utf-8",
                     )
                 self.config[log]["handler"] = handler
-                handler.setFormatter(formatter)
+                handler.setFormatter(formatter if level_prefix is None else SyslogLevelPrefixFormatter(formatter))
                 logger.addHandler(handler)
 
         # Setup any aliases

@@ -465,10 +465,10 @@ class ADMain:
 
             yield
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error during run()")
-            self.logger.warning("-" * 60, exc_info=True)
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error during run()")
+            self.logger.error("-" * 60, exc_info=True)
+            self.logger.error("-" * 60)
         finally:
             self.logger.debug("Exiting self.run_context")
             self.loop.set_exception_handler(None)

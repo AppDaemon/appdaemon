@@ -87,11 +87,11 @@ class Dashboard:
             check_path("javascript", self.logger, js, permissions="rwx")
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error during HADashboard initialization")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error during HADashboard initialization")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
 
         #
         # Set a start time
@@ -373,8 +373,8 @@ class Dashboard:
             return final_widget
 
         except FileNotFoundError:
-            self.logger.warning("Unable to find widget type '%s'", widget_type)
-            self.logger.warning(traceback.format_exc())
+            self.logger.error("Unable to find widget type '%s'", widget_type)
+            self.logger.error(traceback.format_exc())
             # Return some valid data so the browser will render a blank widget
             return self.error_widget("Unable to find widget type '{}'".format(widget_type))
 
@@ -679,15 +679,15 @@ class Dashboard:
             self.logger.warning("Widget type not found: %s", widget["parameters"]["widget_type"])
             return None
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error in CSS file")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error in CSS file")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             if rendered_css is not None:
-                self.logger.warning("Rendered CSS:")
-                self.logger.warning(rendered_css)
-                self.logger.warning("-" * 60)
+                self.logger.error("Rendered CSS:")
+                self.logger.error(rendered_css)
+                self.logger.error("-" * 60)
             return None
 
         if not os.path.exists(os.path.join(self.compiled_css_dir, skin)):
@@ -937,11 +937,11 @@ class Dashboard:
             return rendered_template
 
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error during DASH creation")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error during DASH creation")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
             return self.html_error()
 
     def html_error(self):

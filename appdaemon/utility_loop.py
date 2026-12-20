@@ -259,11 +259,11 @@ class Utility:
         except ade.AppDaemonException as exc:
             ade.user_exception_block(self.AD.logging.error, exc, self.AD.app_dir)
         except Exception:
-            self.logger.warning("-" * 60)
-            self.logger.warning("Unexpected error during utility()")
-            self.logger.warning("-" * 60)
-            self.logger.warning(traceback.format_exc())
-            self.logger.warning("-" * 60)
+            self.logger.error("-" * 60)
+            self.logger.error("Unexpected error during utility()")
+            self.logger.error("-" * 60)
+            self.logger.error(traceback.format_exc())
+            self.logger.error("-" * 60)
         finally:
             self.app_update_event.set()
             timing.record_time("total")
