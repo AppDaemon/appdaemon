@@ -233,11 +233,11 @@ class LogSubscriptionHandler(StreamHandler):
                     },
                 )
         except Exception:
-            logger.warning("-" * 60)
-            logger.warning("Unexpected error occurred in LogSubscriptionHandler.emit()")
-            logger.warning("-" * 60)
-            logger.warning(traceback.format_exc())
-            logger.warning("-" * 60)
+            logger.error("-" * 60)
+            logger.error("Unexpected error occurred in LogSubscriptionHandler.emit()")
+            logger.error("-" * 60)
+            logger.error(traceback.format_exc())
+            logger.error("-" * 60)
 
 
 class Logging(metaclass=Singleton):

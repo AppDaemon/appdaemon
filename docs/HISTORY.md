@@ -48,6 +48,7 @@
 
 - GitHub issues and pull requests are no longer automatically marked or closed as stale.
 - Default message size (`ws_max_msg_size1) for the hass plugin has been changed to 0 (unlimited)
+- Unexpected internal exceptions (for example in the scheduler) and their tracebacks are now logged at ERROR instead of WARNING
 
 ## 4.5.16 (2026-11-13)
 
