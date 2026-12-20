@@ -1,10 +1,15 @@
-"""Create a draft GitHub release with ``uv run scripts/draft_release.py``.
+"""Manage releases with ``uv run scripts/release_tools.py <verb>``.
 
-Provide a token with repository Contents read and write access when prompted,
-or set GH_TOKEN or GITHUB_TOKEN.
-Run from a clean dev branch synchronized with origin/dev and ahead of origin/master.
-Use --test to print release notes without creating a release or modifying Git.
-Use --bump on dev to update local master from origin, increment the patch version, and prepare the change log.
+Use ``draft`` to create a draft GitHub release from a clean dev branch synchronized
+with origin/dev and ahead of origin/master. Provide a token with repository Contents
+read and write access when prompted, or set GH_TOKEN or GITHUB_TOKEN. Use ``draft --test``
+to print release notes without creating a release or modifying Git.
+Use ``bump`` on dev to update local master from origin, increment the patch version, and prepare the change log.
+Use ``status`` to compare the latest published versions across GitHub, Docker Hub, PyPI, and Read the Docs.
+Status selects the highest three-part version tag (including prereleases), ignores aliases such as
+``dev`` and ``latest``, and only includes active, built documentation versions. PyPI reports its
+own latest version. Each service is queried independently; any failure results in a nonzero exit.
+Versions that differ from the GitHub tag are marked as mismatches and shown in red on a terminal.
 """
 
 import argparse
@@ -25,6 +30,97 @@ from appdaemon.version import __version__
 ROOT = Path(__file__).resolve().parent.parent
 API_URL = "https://api.github.com/repos/AppDaemon/appdaemon"
 REPOSITORY_URL = "https://github.com/AppDaemon/appdaemon.git"
+DOCKER_TAGS_URL = "https://hub.docker.com/v2/repositories/acockburn/appdaemon/tags"
+PYPI_URL = "https://pypi.org/pypi/appdaemon/json"
+DOCS_VERSIONS_URL = "https://readthedocs.org/api/v3/projects/appdaemon/versions/"
+
+
+def published_version(names: list[str], source: str) -> str:
+    versions = []
+    for name in names:
+        match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:(a|b|rc)([0-9]+))?", name)
+        if match:
+            major, minor, patch, prerelease, number = match.groups()
+            rank = {None: 3, "a": 0, "b": 1, "rc": 2}[prerelease]
+            versions.append(((int(major), int(minor), int(patch), rank, int(number or 0)), name))
+    if not versions:
+        raise ValueError(f"No published version tags found on {source}.")
+    return max(versions)[1]
+
+
+def paged_results(url: str, *, source: str, results_key: str | None = None, offset: bool = False) -> list[dict]:
+    results = []
+    page = 1
+    while True:
+        params = {"limit": 100, "offset": (page - 1) * 100} if offset else {"page": page, "page_size" if results_key else "per_page": 100}
+        response = requests.get(url, params=params, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        batch = data.get(results_key) if results_key and isinstance(data, dict) else data if not results_key else None
+        if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
+            raise ValueError(f"Unexpected response from {source}.")
+        results.extend(batch)
+        if len(batch) < 100:
+            return results
+        page += 1
+
+
+def release_status() -> None:
+    def github_version() -> str:
+        tags = paged_results(f"{API_URL}/tags", source="GitHub")
+        return published_version([tag["name"] for tag in tags if isinstance(tag.get("name"), str)], "GitHub")
+
+    def docker_version() -> str:
+        tags = paged_results(DOCKER_TAGS_URL, source="Docker Hub", results_key="results")
+        return published_version([tag["name"] for tag in tags if isinstance(tag.get("name"), str)], "Docker Hub")
+
+    def pypi_version() -> str:
+        response = requests.get(PYPI_URL, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        info = data.get("info") if isinstance(data, dict) else None
+        version = info.get("version") if isinstance(info, dict) else None
+        if not isinstance(version, str) or not version:
+            raise ValueError("Unexpected response from PyPI.")
+        return version
+
+    def docs_version() -> str:
+        versions = paged_results(DOCS_VERSIONS_URL, source="Read the Docs", results_key="results", offset=True)
+        names = []
+        for version in versions:
+            if version.get("type") == "tag" and version.get("active") is True and version.get("built") is True:
+                if isinstance(version.get("slug"), str):
+                    names.append(version["slug"])
+                aliases = version.get("aliases", [])
+                if not isinstance(aliases, list) or not all(isinstance(alias, dict) for alias in aliases):
+                    raise ValueError("Unexpected response from Read the Docs.")
+                names.extend(alias["slug"] for alias in aliases if alias.get("active") is True and alias.get("built") is True and isinstance(alias.get("slug"), str))
+        return published_version(names, "Read the Docs")
+
+    failures = []
+    canonical_version = None
+    for name, get_version in (
+        ("GitHub tag", github_version),
+        ("Docker Hub tag", docker_version),
+        ("PyPI version", pypi_version),
+        ("Read the Docs version", docs_version),
+    ):
+        try:
+            version = get_version()
+            if name == "GitHub tag":
+                canonical_version = version
+            elif canonical_version is None:
+                version += " (comparison unavailable)"
+            elif version.removeprefix("v") != canonical_version.removeprefix("v"):
+                version += " (does not match GitHub)"
+                if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+                    version = f"\033[31m{version}\033[0m"
+            print(f"{name}: {version}")
+        except (requests.RequestException, ValueError) as exc:
+            print(f"{name}: {exc}", file=sys.stderr)
+            failures.append(name)
+    if failures:
+        raise ValueError(f"Unable to retrieve status for {', '.join(failures)}.")
 
 
 def github_token() -> str:
@@ -313,13 +409,19 @@ def create_draft_release(version: str, notes: str, release_commit: str, token: s
 
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--test", action="store_true", help="Print release notes without creating a release or modifying Git.")
-    mode.add_argument("--bump", action="store_true", help="Fetch origin/master into local master, increment the patch version, and add an empty history section.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    draft = commands.add_parser("draft", help="Create a draft GitHub release.")
+    draft.add_argument("--test", action="store_true", help="Print release notes without creating a release or modifying Git.")
+    commands.add_parser("bump", help="Fetch origin/master into local master, increment the patch version, and add an empty history section.")
+    commands.add_parser("status", help="Show the latest published versions across release services.")
     args = parser.parse_args(argv)
     phase = "generate release notes"
     try:
-        if args.bump:
+        if args.command == "status":
+            phase = "retrieve release status"
+            release_status()
+            return
+        if args.command == "bump":
             phase = "bump version"
             print(f"Version bumped to {bump_version()}.")
             return

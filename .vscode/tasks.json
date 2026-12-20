@@ -39,7 +39,7 @@
             "type": "process",
             "problemMatcher": [],
             "command": "uv",
-            "args": ["run", "--quiet", "scripts/draft_release.py"],
+            "args": ["run", "--quiet", "scripts/release_tools.py", "draft"],
             "options": {
                 "cwd": "${workspaceFolder}"
             },
