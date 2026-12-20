@@ -270,6 +270,15 @@ async def test_livez_stall_without_initializing_app_says_so(clock):
     assert output == f"utility loop has made no progress in {THRESHOLD + 1:g}s"
 
 
+async def test_livez_stall_with_apps_disabled_fails_cleanly(clock):
+    ad = _make_ad()
+    ad.apps_enabled = False
+    del ad.app_management  # never created with apps disabled
+    ad.utility.last_progress = clock.now - THRESHOLD - 1
+    status, body = await _health(_make_http(ad), "/livez")
+    assert (status, body["checks"]["utility:lastProgress"][0]["status"]) == (503, "fail")
+
+
 async def test_livez_names_the_longest_initializing_app(clock):
     ad = _make_ad()
     ad.state.state["admin"] |= {
