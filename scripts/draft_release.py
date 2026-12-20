@@ -4,7 +4,7 @@ Provide a token with repository Contents read and write access when prompted,
 or set GH_TOKEN or GITHUB_TOKEN.
 Run from a clean dev branch synchronized with origin/dev and ahead of origin/master.
 Use --test to print release notes without creating a release or modifying Git.
-Use --bump on dev to increment the patch version and prepare the change log.
+Use --bump on dev to update local master from origin, increment the patch version, and prepare the change log.
 """
 
 import argparse
@@ -95,6 +95,8 @@ def bump_version() -> str:
         raise ValueError(f"uv.lock must contain exactly one local appdaemon package at version {version}.")
     lock_entry = lock_entries[0]
     updated_lock = lock[: lock_entry.start(1)] + next_version + lock[lock_entry.end(1) :]
+
+    git("fetch", "origin", "master:master")
 
     env = os.environ.copy()
     env.pop("UV_LOCKED", None)
@@ -313,7 +315,7 @@ def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test", action="store_true", help="Print release notes without creating a release or modifying Git.")
-    mode.add_argument("--bump", action="store_true", help="Increment the patch version and add an empty history section.")
+    mode.add_argument("--bump", action="store_true", help="Fetch origin/master into local master, increment the patch version, and add an empty history section.")
     args = parser.parse_args(argv)
     phase = "generate release notes"
     try:

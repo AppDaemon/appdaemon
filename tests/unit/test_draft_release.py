@@ -188,6 +188,8 @@ def bump_repo(release_repo):
 
 def test_bump_updates_project_lock_and_history_without_releasing(bump_repo, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
     repo, git = bump_repo
+    git("push", "origin", "dev:master")
+    assert git("rev-parse", "master") != git("rev-parse", "HEAD")
     old_lock = (repo / "uv.lock").read_text(encoding="utf-8")
     token = Mock(side_effect=AssertionError("bump must not request a token"))
     post = Mock(side_effect=AssertionError("bump must not create a release"))
@@ -209,8 +211,21 @@ def test_bump_updates_project_lock_and_history_without_releasing(bump_repo, monk
     )
     assert "Version bumped to 1.2.10" in capsys.readouterr().out
     assert git("branch", "--show-current") == "dev"
+    assert git("rev-parse", "master") == git("rev-parse", "HEAD")
     token.assert_not_called()
     post.assert_not_called()
+
+
+def test_bump_fetch_failure_does_not_modify_version_files(bump_repo) -> None:
+    repo, git = bump_repo
+    git("update-ref", "refs/heads/master", git("rev-parse", "HEAD"))
+    paths = ("pyproject.toml", "uv.lock", "docs/HISTORY.md")
+    before = [(repo / path).read_bytes() for path in paths]
+
+    with pytest.raises(SystemExit, match="Git failed"):
+        draft_release.main(["--bump"])
+
+    assert [(repo / path).read_bytes() for path in paths] == before
 
 
 def test_bump_rejects_non_dev_before_modifying_files(bump_repo) -> None:
