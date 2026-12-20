@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import re
 import sys
 import traceback
 import uuid
@@ -101,6 +102,9 @@ class DuplicateFilter(logging.Filter):
 class SyslogLevelPrefixFormatter(logging.Formatter):
     """Prefixes each line from another formatter with its syslog priority (``<N>``), as read by systemd-journald and similar collectors."""
 
+    line_max = 48 * 1024
+    """journald's default ``LineMax``, in bytes."""
+
     def __init__(self, formatter: logging.Formatter):
         super().__init__()
         self.formatter = formatter
@@ -119,9 +123,28 @@ class SyslogLevelPrefixFormatter(logging.Formatter):
         return 7
 
     def format(self, record):
-        # Every line is prefixed, because journald treats each line of a multi-line record (e.g. a traceback) as its own entry
+        # journald starts a new entry at every newline and NUL, and after LineMax bytes, and reads each entry's prefix on its own
         prefix = f"<{self.priority(record.levelno)}>"
-        return "\n".join(prefix + line for line in self.formatter.format(record).split("\n"))
+        parts = re.split(r"([\n\0])", self.formatter.format(record))
+        return "".join(part if i % 2 else self._prefix_chunks(prefix, part) for i, part in enumerate(parts))
+
+    def _prefix_chunks(self, prefix: str, line: str) -> str:
+        """Returns the line prefixed, broken with newlines into chunks journald won't split, each with the prefix."""
+        # A chunk and its prefix must be shorter than LineMax, or journald splits before reaching the newline after it
+        size = self.line_max - len(prefix) - 1
+        if len(line) <= size // 4:  # a character is at most 4 bytes in UTF-8
+            return prefix + line
+        data = line.encode("utf-8", "surrogatepass")
+        chunks = []
+        start = 0
+        while True:
+            end = min(start + size, len(data))
+            while end < len(data) and data[end] & 0xC0 == 0x80:  # don't split a multi-byte character
+                end -= 1
+            chunks.append(prefix + data[start:end].decode("utf-8", "surrogatepass"))
+            if end == len(data):
+                return "\n".join(chunks)
+            start = end
 
 
 class AppNameFormatter(logging.Formatter):

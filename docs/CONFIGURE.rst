@@ -412,7 +412,7 @@ The directives are as follows:
 - ``filter_timeout`` (optional) - timeout for log filtering. Duplicate log entries that are output less frequently than this value will not have filtering applied (default is 0.9 seconds)
 - ``filter_repeat_delay`` (optional) - when filtering, repeating messages will be printed out periodically every ``filter_repeat_delay`` seconds (default is 5 seconds)
 - ``level_prefix`` (optional) - set to ``syslog`` to start each line with its syslog priority: ``<2>`` for CRITICAL, ``<3>`` ERROR, ``<4>`` WARNING, ``<6>`` INFO and ``<7>`` DEBUG (custom levels use the nearest standard level below them).
-  This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. Every line of a multi-line entry, such as a traceback, is prefixed.
+  This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. journald starts a new entry at each newline or NUL character, and after ``LineMax`` bytes, so each of those parts is prefixed: every line of a traceback carries the level, and a line longer than journald's default ``LineMax`` (48K) is broken there.
   Only valid when ``filename`` is ``STDOUT`` or ``STDERR``. Log callbacks receive lines without the prefix.
 
 Note: Filter parameters are set globally, but are applied to individual apps and modules within AppDaemon. This means that log messages interspersed from different apps or from AppDaemon itself even though different, will not reset the filtering of log messages from an individual app if they carry on repeating.

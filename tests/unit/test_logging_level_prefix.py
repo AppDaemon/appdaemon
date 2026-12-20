@@ -19,6 +19,27 @@ MakeLogging = Callable[[dict], Logging]
 TEXT_LINE = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6} [A-Z]+ \S+: "
 
 
+def journald_entries(output: str, line_max: int = SyslogLevelPrefixFormatter.line_max) -> list[tuple[int, str]]:
+    """Splits a stream into entries as journald does (newline, NUL, line_max bytes), each with its priority (default info)."""
+    data = output.encode()
+    entries = []
+    while data:
+        window = data[:line_max]
+        newline = window.find(b"\n")
+        nul = window.find(b"\0", 0, newline if newline >= 0 else len(window))
+        if nul >= 0:
+            part, data = data[:nul], data[nul + 1 :]
+        elif newline >= 0:
+            part, data = data[:newline], data[newline + 1 :]
+        else:
+            part, data = data[:line_max], data[line_max:]
+        match = re.match(rb"<([0-7])>", part)
+        priority, text = (int(match[1]), part[match.end() :]) if match else (6, part)
+        if text:
+            entries.append((priority, text.decode()))
+    return entries
+
+
 @pytest.mark.parametrize(
     ("levelno", "priority"),
     [
@@ -67,6 +88,39 @@ def test_every_line_of_a_traceback_is_prefixed(make_logging: MakeLogging, capsys
     assert len(lines) > 2
     assert all(line.startswith("<3>") for line in lines)
     assert lines[-1] == "<3>ZeroDivisionError: division by zero"
+
+
+def test_every_part_split_at_a_nul_is_prefixed(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = make_logging({"main_log": {"filename": "STDOUT", "level_prefix": "syslog"}})
+
+    logs.get_logger().error("before\0after")
+
+    entries = journald_entries(capsys.readouterr().out)
+    assert [priority for priority, _ in entries] == [3, 3]
+    assert entries[1][1] == "after"
+
+
+def test_a_line_longer_than_line_max_is_broken_into_prefixed_lines(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = make_logging({"main_log": {"filename": "STDOUT", "level_prefix": "syslog", "format": "{message}"}})
+    message = "x" * (2 * SyslogLevelPrefixFormatter.line_max + 10)
+
+    logs.get_logger().error(message)
+
+    entries = journald_entries(capsys.readouterr().out)
+    assert [priority for priority, _ in entries] == [3, 3, 3]
+    assert "".join(text for _, text in entries) == message
+
+
+def test_a_long_line_is_not_broken_inside_a_character() -> None:
+    formatter = SyslogLevelPrefixFormatter(logging.Formatter("%(message)s"))
+    formatter.line_max = 20
+    message = "€" * 30
+
+    output = formatter.format(logging.LogRecord("test", logging.WARNING, __file__, 1, message, None, None))
+
+    entries = journald_entries(output, line_max=20)
+    assert all(priority == 4 for priority, _ in entries)
+    assert "".join(text for _, text in entries) == message
 
 
 def test_no_prefix_by_default(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
