@@ -3,7 +3,8 @@
 Use ``draft`` to create a draft GitHub release from a clean dev branch synchronized
 with origin/dev and ahead of origin/master. Provide a token with repository Contents
 read and write access when prompted, or set GH_TOKEN or GITHUB_TOKEN. Use ``draft --test``
-to print release notes without creating a release or modifying Git.
+to print release notes without creating a release or modifying Git. Release notes list
+merged Dependabot package updates separately from other pull requests.
 Use ``bump`` on dev to update local master from origin, increment the patch version, and prepare the change log.
 Use ``status`` to compare the latest published versions across GitHub, Docker Hub, PyPI, and Read the Docs.
 Status selects the highest three-part version tag (including prereleases), ignores aliases such as
@@ -300,6 +301,19 @@ def associated_pull_requests(session: requests.Session, sha: str, *, require_com
         page += 1
 
 
+def package_update(title: str) -> str:
+    match = re.fullmatch(
+        r"(?:[a-z][\w-]*(?:\([^)]*\))?!?:\s*)?"
+        r"(?:bump|update)\s+(\S+)(?:\s+requirement)?\s+from\s+(.+?)\s+to\s+(.+?)(?:\s+in\s+\S+)?",
+        title,
+        re.IGNORECASE,
+    )
+    if not match:
+        raise ValueError(f"Unable to extract a package update from Dependabot title: {title!r}")
+    package, old_version, new_version = match.groups()
+    return f"- {package}: {old_version} -> {new_version}"
+
+
 def generate_release_text(version: str, token: str, *, test_mode: bool = False) -> tuple[str, str]:
     if version == "unknown":
         raise ValueError("Unable to determine the AppDaemon version.")
@@ -323,13 +337,19 @@ def generate_release_text(version: str, token: str, *, test_mode: bool = False) 
                 pull_requests[pr["number"]] = pr
 
     direct_authors = Counter(author for sha, author, is_merge in commits if not is_merge and not associations[sha])
-    pr_lines = [
-        f"- [#{pr['number']}]({pr['html_url']}) {pr['title']} (@{pr['user']['login']})"
-        for pr in sorted(pull_requests.values(), key=lambda item: item["number"])
-        if pr["user"]["login"].casefold() not in {"dependabot[bot]", "dependabot-preview[bot]"}
-    ]
+    pr_lines = []
+    package_lines = []
+    for pr in sorted(pull_requests.values(), key=lambda item: item["number"]):
+        if pr["user"]["login"].casefold() in {"dependabot[bot]", "dependabot-preview[bot]"}:
+            package_lines.append(package_update(pr["title"]))
+        else:
+            pr_lines.append(f"- [#{pr['number']}]({pr['html_url']}) {pr['title']} (@{pr['user']['login']})")
     author_lines = [f"- {author}: {count} {'commit' if count == 1 else 'commits'}" for author, count in sorted(direct_authors.items(), key=lambda item: (-item[1], item[0].casefold()))]
-    notes = f"{section}\n\n## Merged pull requests\n\n" + ("\n".join(pr_lines) if pr_lines else "None") + "\n\n## Direct commits\n\n" + ("\n".join(author_lines) if author_lines else "None")
+    notes = (
+        f"{section}\n\n## Merged pull requests\n\n" + ("\n".join(pr_lines) if pr_lines else "None")
+        + "\n\n## Package Updates\n\n" + ("\n".join(package_lines) if package_lines else "None")
+        + "\n\n## Direct commits\n\n" + ("\n".join(author_lines) if author_lines else "None")
+    )
     return notes, release_commit
 
 

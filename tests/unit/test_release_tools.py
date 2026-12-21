@@ -169,6 +169,23 @@ def test_invalid_release_commands_are_rejected(args: list[str], monkeypatch: pyt
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Bump actions/checkout from 4 to 5", "- actions/checkout: 4 -> 5"),
+        ("build(deps): bump python from `a4ad86f` to `9a7b46d`", "- python: `a4ad86f` -> `9a7b46d`"),
+        ("build(deps): bump aiohttp from 3.9 to 3.10 in /apps", "- aiohttp: 3.9 -> 3.10"),
+    ],
+)
+def test_package_update_formats_dependabot_titles(title: str, expected: str) -> None:
+    assert release_tools.package_update(title) == expected
+
+
+def test_package_update_rejects_unrecognized_title() -> None:
+    with pytest.raises(ValueError, match="Unable to extract a package update"):
+        release_tools.package_update("Update the dependency group")
+
+
 @pytest.mark.parametrize("bot_login", ["dependabot[bot]", "dependabot-preview[bot]"])
 @pytest.mark.parametrize("token_env", ["GH_TOKEN", "GITHUB_TOKEN"])
 def test_generate_release_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bot_login: str, token_env: str) -> None:
@@ -201,6 +218,12 @@ def test_generate_release_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     git("checkout", "-")
     git("merge", "--no-ff", "dependency", "-m", "merge dependency PR")
     bot_merge = git("rev-parse", "HEAD")
+    git("checkout", "-b", "second-dependency")
+    git("commit", "--allow-empty", f"--author={bot_login} <bot@example.invalid>", "-m", "another dependency update")
+    second_bot_commit = git("rev-parse", "HEAD")
+    git("checkout", "-")
+    git("merge", "--no-ff", "second-dependency", "-m", "merge second dependency PR")
+    second_bot_merge = git("rev-parse", "HEAD")
     git("commit", "--allow-empty", "-m", "another direct change")
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs" / "HISTORY.md").write_text("# History\n\n## 1.1.0\n\nNew features\n\n## 1.0.0 (2026-01-01)\n\nOld features\n", encoding="utf-8")
@@ -213,7 +236,15 @@ def test_generate_release_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         "user": {"login": "bob"},
     }
     unrelated = dict(pr, number=8, merge_commit_sha="not-in-range")
-    bot_pr = dict(pr, number=9, merge_commit_sha=bot_merge, user={"login": bot_login})
+    bot_pr = dict(
+        pr, number=9, title="build(deps): bump aiohttp from 3.9.0 to 3.10.0",
+        html_url="https://github.com/AppDaemon/appdaemon/pull/9", merge_commit_sha=bot_merge, user={"login": bot_login},
+    )
+    second_bot_pr = dict(
+        pr, number=3, title="build(deps-dev): update uv-build requirement from <0.13.0,>=0.9.26 to >=0.9.26,<0.15.0",
+        html_url="https://github.com/AppDaemon/appdaemon/pull/3", merge_commit_sha=second_bot_merge, user={"login": bot_login},
+    )
+    unmerged_bot_pr = dict(bot_pr, number=10, merged_at=None)
     monkeypatch.setattr(release_tools, "ROOT", tmp_path)
     release_commit = git("rev-parse", "HEAD")
     monkeypatch.setattr(release_tools, "validate_release_state", lambda: release_commit)
@@ -221,13 +252,26 @@ def test_generate_release_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     def associated_pull_requests(session, sha, *, require_commit=False):
         assert session.headers["Authorization"] == "Bearer test-token"
         assert require_commit == (sha == release_commit)
-        return [pr, unrelated] if sha in {pr_commit, merge_commit} else [bot_pr] if sha in {bot_commit, bot_merge} else []
+        if sha in {pr_commit, merge_commit}:
+            return [pr, unrelated]
+        if sha in {bot_commit, bot_merge}:
+            return [bot_pr, unmerged_bot_pr]
+        if sha in {second_bot_commit, second_bot_merge}:
+            return [second_bot_pr]
+        return []
 
     monkeypatch.setattr(release_tools, "associated_pull_requests", associated_pull_requests)
 
     notes, commit = release_tools.generate_release_text("1.1.0", release_tools.github_token())
     assert commit == release_commit
-    assert notes == ("## 1.1.0\n\nNew features\n\n## Merged pull requests\n\n- [#7](https://github.com/AppDaemon/appdaemon/pull/7) A feature (@bob)\n\n## Direct commits\n\n- Alice: 2 commits")
+    assert notes == (
+        "## 1.1.0\n\nNew features\n\n"
+        "## Merged pull requests\n\n- [#7](https://github.com/AppDaemon/appdaemon/pull/7) A feature (@bob)\n\n"
+        "## Package Updates\n\n"
+        "- uv-build: <0.13.0,>=0.9.26 -> >=0.9.26,<0.15.0\n"
+        "- aiohttp: 3.9.0 -> 3.10.0\n\n"
+        "## Direct commits\n\n- Alice: 2 commits"
+    )
 
 
 @pytest.fixture
@@ -505,7 +549,7 @@ def test_main_creates_draft_from_generated_notes(release_repo, monkeypatch: pyte
     assert payload["draft"] is True
     assert payload["tag_name"] == "1.1.0"
     assert payload["target_commitish"] == commit
-    assert payload["body"] == "## 1.1.0\n\nNew feature\n\n## Merged pull requests\n\nNone\n\n## Direct commits\n\n- Alice: 2 commits"
+    assert payload["body"] == "## 1.1.0\n\nNew feature\n\n## Merged pull requests\n\nNone\n\n## Package Updates\n\nNone\n\n## Direct commits\n\n- Alice: 2 commits"
     output = capsys.readouterr().out
     assert "Draft release created: https://github.com/AppDaemon/appdaemon/releases/1" in output
     assert git("branch", "--show-current") == "dev"
