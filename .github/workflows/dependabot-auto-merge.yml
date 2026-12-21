@@ -36,11 +36,25 @@ jobs:
         with:
           github-token: ${{ github.token }}
 
-      - name: Enable auto-merge for patch updates
+      - name: Log dependency metadata
+        env:
+          DEPENDENCIES: ${{ steps.metadata.outputs.dependency-names }}
+          DEPENDENCY_TYPE: ${{ steps.metadata.outputs.dependency-type }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          MAINTAINER_CHANGES: ${{ steps.metadata.outputs.maintainer-changes }}
+        run: |
+          printf 'Dependencies: %s\n' "$DEPENDENCIES"
+          printf 'Dependency type: %s\n' "$DEPENDENCY_TYPE"
+          printf 'Update type: %s\n' "$UPDATE_TYPE"
+          printf 'Maintainer changes: %s\n' "$MAINTAINER_CHANGES"
+
+      - name: Enable auto-merge for minor and patch updates
         if: >-
-          steps.metadata.outputs.update-type ==
-            'version-update:semver-patch' &&
-          steps.metadata.outputs.maintainer-changes != 'true'
+          (steps.metadata.outputs.update-type ==
+            'version-update:semver-patch' ||
+           steps.metadata.outputs.update-type ==
+            'version-update:semver-minor') &&
+          steps.metadata.outputs.maintainer-changes == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
