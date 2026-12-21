@@ -16,6 +16,58 @@ pytestmark = [
 ]
 
 
+async def test_startup_does_not_eagerly_import_unrelated_or_lazy_modules(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    main, top, lazy, unrelated, other_importer, disabled = (
+        "import_regression_app",
+        "import_regression_top",
+        "import_regression_lazy",
+        "import_regression_unused",
+        "import_regression_other_importer",
+        "import_regression_disabled",
+    )
+    (tmp_path / f"{main}.py").write_text(
+        f"import {top}\n"
+        "from appdaemon.adapi import ADAPI\n"
+        "class Example(ADAPI):\n"
+        "    def initialize(self): pass\n"
+        "    def load_lazy(self):\n"
+        f"        import {lazy}\n"
+    )
+    (tmp_path / f"{top}.py").write_text("value = 1\n")
+    (tmp_path / f"{lazy}.py").write_text("value = 2\n")
+    (tmp_path / f"{unrelated}.py").write_text("value = 3\n")
+    (tmp_path / f"{other_importer}.py").write_text(f"import {top}\n")
+    (tmp_path / f"{disabled}.py").write_text("value = 4\n")
+    config = tmp_path / "apps.yaml"
+    app_config = {"module": main, "class": "Example"}
+    disabled_config = {"module": disabled, "class": "Example", "disable": True}
+    config.write_text(yaml.safe_dump({"example": app_config, "disabled": disabled_config}))
+
+    try:
+        async with configured_appdaemon(
+            app_cfgs={"example": {**app_config, "config_path": config}, "disabled": {**disabled_config, "config_path": config}},
+            extra_ad_cfg={"app_dir": tmp_path},
+        ) as (ad, _):
+            await ad.utility.app_update_event.wait()
+            assert ad.app_management.is_app_running("example")
+            assert main in sys.modules
+            assert top in sys.modules
+            assert lazy not in sys.modules
+            assert unrelated not in sys.modules
+            assert other_importer not in sys.modules
+            assert disabled not in sys.modules
+            ad.app_management.objects["example"].object.load_lazy()
+            assert lazy in sys.modules
+    finally:
+        for module in (main, top, lazy, unrelated, other_importer, disabled):
+            sys.modules.pop(module, None)
+
+
 @pytest.mark.parametrize("import_method", ["default", "expert", "legacy"])
 @pytest.mark.parametrize("layout", ["module", "cached_namespace", "package"])
 async def test_new_app_directory_is_importable_and_reloadable(
@@ -138,6 +190,7 @@ async def test_new_module_recovers_app_configured_before_its_source(
 ) -> None:
     monkeypatch.setattr(sys, "path", sys.path.copy())
     module_name = "dynamic_path_late_source"
+    unrelated = "dynamic_path_late_unrelated"
     app_name = "late_source_app"
 
     try:
@@ -157,10 +210,57 @@ async def test_new_module_recovers_app_configured_before_its_source(
             assert sys.modules[module_name].__file__ is None
 
             source = module_dir / f"{module_name}.py"
-            copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+            async with apps.check_updates_lock:
+                copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+                (tmp_path / f"{unrelated}.py").write_text("value = 1\n")
             await apps.check_app_updates()
 
             assert apps.is_app_running(app_name)
             assert Path(sys.modules[module_name].__file__) == source
+            assert unrelated not in sys.modules
     finally:
         sys.modules.pop(module_name, None)
+        sys.modules.pop(unrelated, None)
+
+
+async def test_new_missing_dependency_recovers_app_without_importing_unrelated_file(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    main, missing, unrelated = "import_recovery_app", "import_recovery_missing", "import_recovery_unused"
+    (tmp_path / f"{main}.py").write_text(
+        f"import {missing}\n"
+        "from appdaemon.adapi import ADAPI\n"
+        "class Example(ADAPI):\n"
+        "    def initialize(self): pass\n"
+    )
+    (tmp_path / f"{missing}.py").write_text("value = 1\n")
+    config = tmp_path / "apps.yaml"
+    app_config = {"module": main, "class": "Example"}
+    config.write_text(yaml.safe_dump({"example": app_config}))
+    try:
+        async with configured_appdaemon(
+            app_cfgs={"example": {**app_config, "config_path": config}},
+            extra_ad_cfg={"app_dir": tmp_path},
+        ) as (ad, _):
+            await ad.utility.app_update_event.wait()
+            apps = ad.app_management
+            assert apps.is_app_running("example")
+            async with apps.check_updates_lock:
+                (tmp_path / f"{missing}.py").unlink()
+            await apps.check_app_updates()
+            assert not apps.is_app_running("example")
+            async with apps.check_updates_lock:
+                (tmp_path / f"{missing}.py").write_text("value = 1\n")
+                (tmp_path / f"{unrelated}.py").write_text("value = 2\n")
+
+            await apps.check_app_updates()
+
+            assert apps.is_app_running("example")
+            assert missing in sys.modules
+            assert unrelated not in sys.modules
+    finally:
+        for module in (main, missing, unrelated):
+            sys.modules.pop(module, None)

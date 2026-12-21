@@ -1365,9 +1365,23 @@ class AppManagement:
 
             if new := self.python_filecheck.new:
                 module_names = set(get_full_module_name(f) for f in new)
-                modules = self.dependency_manager.dependent_modules(module_names)
                 affected = self.dependency_manager.dependent_apps(module_names)
+                affected -= {
+                    app for app in affected
+                    if isinstance(cfg := self.app_config.root.get(app), AppConfig)
+                    and cfg.disable and not self.is_app_running(app)
+                }
+                # Apps being initialized already load their modules, unless a prior import failed.
+                affected -= {
+                    app for app in affected & new_apps
+                    if await self.get_state(app) != COMPILE_ERROR
+                }
                 if affected:
+                    relevant_modules = {
+                        module for module in module_names
+                        if self.dependency_manager.dependent_apps(module) & affected
+                    }
+                    modules = self.dependency_manager.dependent_modules(relevant_modules)
                     self.logger.info("New Python files affect apps %s", affected)
                     self.stale_namespace_apps |= affected
                     self.cancelled_app_start_seeds.difference_update(affected)
