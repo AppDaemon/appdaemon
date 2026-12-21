@@ -1861,14 +1861,14 @@ wheels = [
 
 [[package]]
 name = "pid"
-version = "3.0.4"
+version = "3.0.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "psutil", marker = "sys_platform == 'win32'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/46/45/9e551a0e30d68d18334bc6fd8971b3ab1485423877902eb4f26cc28d7bd5/pid-3.0.4.tar.gz", hash = "sha256:0e33670e83f6a33ebb0822e43a609c3247178d4a375ff50a4689e266d853eb66", size = 16228, upload-time = "2020-07-18T20:10:33.212Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5a/6a/509bc618735259e0f2b4d0def6623ba45af250e0bcf90ff5bedb38aafc61/pid-3.0.5.tar.gz", hash = "sha256:b9493cb927de1bd67217b73b72bcf7b811abb2e819f216020d67c1dd391d5356", size = 22104, upload-time = "2026-12-10T17:15:26.821Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e0/30/7ebdc66dff1611756d4b38340effdb470aa2693c8789a8fef0bd8dd9332a/pid-3.0.4-py2.py3-none-any.whl", hash = "sha256:af2bf11c5d637bba8a80ce3368279c5eca28f08e201ac828538e1b9ad9e35ef9", size = 11975, upload-time = "2020-07-18T20:10:31.757Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/a2/ad06463e3adc1f94eb010584220885a2beabd239b6e020891cba0e0f5185/pid-3.0.5-py2.py3-none-any.whl", hash = "sha256:18bc94ac82b18fd63048ce9757f8abf04783172bdfb5c10d476531d7375fbe2c", size = 14467, upload-time = "2026-12-10T17:15:25.815Z" },
 ]
 
 [[package]]
