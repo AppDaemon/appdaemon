@@ -10,6 +10,8 @@
 
 **Changes in Behavior**
 
+- When upgrading from 4.5.x, note two changes made in 4.6.0: `set_state()` raises an exception if Home Assistant is unreachable or rejects the update, and all Python files in the apps directory are imported at startup. See "Changes in Behavior" of 4.6.0 for details
+
 ## 4.6.0 - Fix Issues Backlog (2026-12-20)
 
 **Features**
@@ -58,6 +60,8 @@
 
 **Changes in Behavior**
 
+- `set_state()` now raises an exception if Home Assistant is unreachable or rejects the update. Previously, the problem was only logged and the state was updated locally. Apps that call `set_state()` in `terminate()` are affected each time Home Assistant restarts, because the connection is already lost at that point. Catch the exception where a failed update is acceptable, see {py:meth}`~appdaemon.adapi.ADAPI.set_state` for the possible exceptions
+- All Python files in the apps directory are now imported at startup, including files that are not used by an app or that an app only imports later inside a function. Files that need some setup before they can be imported may log an import error
 - GitHub issues and pull requests are no longer automatically marked or closed as stale.
 - Default message size (`ws_max_msg_size1) for the hass plugin has been changed to 0 (unlimited)
 - A dashboard named `livez` or `readyz` is now shadowed by the health endpoints
