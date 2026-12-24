@@ -126,7 +126,6 @@ class RequestHandler:
 
     async def _event(self, data):
         # Sends yield to cancellation, disconnect, and registration of reused handles.
-        event_subscriptions = list(self.subscriptions["event"].items())
         if data["event_type"] == "state_changed":
             for handle, sub in list(self.subscriptions["state"].items()):
                 if self.subscriptions["state"].get(handle) is not sub:
@@ -146,8 +145,9 @@ class RequestHandler:
                         continue
 
                 await self._respond({"data": data, "response_id": sub["response_id"], "response_type": "state_changed"})
+            return
 
-        for handle, sub in event_subscriptions:
+        for handle, sub in list(self.subscriptions["event"].items()):
             if self.subscriptions["event"].get(handle) is not sub:
                 continue
             if sub["namespace"].endswith("*"):

@@ -9,7 +9,7 @@
 
 **Fixes**
 
-- Deliver stream updates independently to every matching state and event subscription.
+- Deliver stream updates independently to every matching subscription, while keeping state changes separate from general events.
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
 - Streamlined annoying thread count messages

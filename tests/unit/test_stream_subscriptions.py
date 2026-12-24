@@ -121,7 +121,7 @@ async def test_overlapping_state_subscriptions_and_cancellation():
         assert await notifications(socket) == []
 
 
-async def test_overlapping_event_subscriptions_and_state_events():
+async def test_overlapping_event_subscriptions_exclude_state_changes():
     async with stream_server() as (client, stream), client.ws_connect("/stream") as socket:
         for handle, namespace, pattern in [
             ("event-all", "default", "*"),
@@ -147,22 +147,27 @@ async def test_overlapping_event_subscriptions_and_state_events():
         assert_notifications(
             await notifications(socket),
             event,
-            {("request-state", "state_changed"), ("request-event-all", "event"), ("request-state-event", "event")},
+            {("request-state", "state_changed")},
         )
+        assert await request(socket, "cancel_listen_state", "cancel-state", {"handle": "state"}) is True
+        await dispatch(stream, state_event())
+        assert await notifications(socket) == []
+
         assert await request(socket, "cancel_listen_event", "cancel", {"handle": "event-all"}) is True
+        event = {"namespace": "default", "event_type": "light_changed", "data": {"value": 1}}
         await dispatch(stream, event)
         assert_notifications(
             await notifications(socket),
             event,
-            {("request-state", "state_changed"), ("request-state-event", "event")},
+            {(f"request-{handle}", "event") for handle in ("event-exact", "event-identical", "event-prefix")},
         )
 
 
-async def test_cancel_and_reregister_during_dispatch():
+@pytest.mark.parametrize("kind", ["state", "event"])
+async def test_cancel_and_reregister_during_dispatch(kind):
     async with stream_server() as (client, stream), client.ws_connect("/stream") as socket:
-        await subscribe(socket, "state", "first", "default", "*")
-        await subscribe(socket, "state", "second", "default", "*")
-        await subscribe(socket, "event", "event-second", "default", "state_changed")
+        await subscribe(socket, kind, "first", "default", "*")
+        await subscribe(socket, kind, "second", "default", "*")
         handler = next(iter(stream.handlers.values()))
         original_respond = handler._respond
         started = asyncio.Event()
@@ -175,28 +180,23 @@ async def test_cancel_and_reregister_during_dispatch():
             await original_respond(response)
 
         handler._respond = pause_first
-        event = state_event()
+        event = state_event() if kind == "state" else {"namespace": "default", "event_type": "example", "data": {}}
+        response_type = "state_changed" if kind == "state" else "event"
         delivery = asyncio.create_task(handler._event(event))
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
-            assert await request(socket, "cancel_listen_state", "cancel", {"handle": "second"}) is True
-            assert await request(socket, "cancel_listen_event", "cancel-event", {"handle": "event-second"}) is True
-            await subscribe(socket, "state", "second", "default", "*")
-            await subscribe(socket, "event", "event-second", "default", "state_changed")
+            assert await request(socket, f"cancel_listen_{kind}", "cancel", {"handle": "second"}) is True
+            await subscribe(socket, kind, "second", "default", "*")
         finally:
             release.set()
             await delivery
-        assert_notifications(await notifications(socket), event, {("request-first", "state_changed")})
+        assert_notifications(await notifications(socket), event, {("request-first", response_type)})
 
         await dispatch(stream, event)
         assert_notifications(
             await notifications(socket),
             event,
-            {
-                ("request-first", "state_changed"),
-                ("request-second", "state_changed"),
-                ("request-event-second", "event"),
-            },
+            {("request-first", response_type), ("request-second", response_type)},
         )
 
 
