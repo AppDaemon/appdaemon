@@ -141,6 +141,11 @@ async def configured_appdaemon(
     Returns a callable that accepts additional AppDaemon config parameters and returns
     an async context manager yielding a configured, started AppDaemon instance.
     """
+    # Configure propagation before pytest attaches its per-test capture handlers.
+    for cfg in logging_obj.config.values():
+        if isinstance(name := cfg.get("name"), str):
+            logging.getLogger(name).propagate = True
+
     @asynccontextmanager
     async def _run(
         app_cfgs: dict[str, dict[str, Any]] | None = None,
@@ -161,13 +166,6 @@ async def configured_appdaemon(
             ad_config_model=custom_cfg,
         )
         logger.info(f"Created AppDaemon object {hex(id(ad))} with custom config")
-
-        # Enable propagation for all AppDaemon loggers so caplog can capture them
-        for cfg in ad.logging.config.values():
-            match cfg:
-                case {"name": str(name)}:
-                    logger_ = logging.getLogger(name)
-                    logger_.propagate = True
 
         loggers = [] if loggers is None else loggers
         for logger_name in loggers:

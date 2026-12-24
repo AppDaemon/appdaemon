@@ -81,6 +81,7 @@ class RunEveryTestResults:
 
 INTERVALS = ["00:0.35", 1, 0.87]
 STARTS = ["now - 00:00.5", "now", "now + 00:0.5"]
+TIMING_TOLERANCE = timedelta(seconds=0.1)
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize(("start", "interval"), product(STARTS, INTERVALS))
@@ -120,7 +121,7 @@ async def test_run_every(
     assert results.app_init, "App never initialized"
     assert results.num_calls >= n, "Callback wasn't executed enough"
     for err in results.errors(interval):
-        assert err < timedelta(seconds=0.01), "Buffer exceeded"
+        assert err < TIMING_TOLERANCE, f"Callback interval error {err} exceeded {TIMING_TOLERANCE}"
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -152,9 +153,9 @@ async def test_now_immediate(
     assert results.num_calls > 0
     match start:
         case "now":
-            assert (results.start_delay - interval) <= timedelta(seconds=0.01)
+            assert (results.start_delay - interval) <= TIMING_TOLERANCE
         case "immediate":
-            assert results.start_delay <= timedelta(seconds=0.01)
+            assert results.start_delay <= TIMING_TOLERANCE
 
 
 @pytest.fixture

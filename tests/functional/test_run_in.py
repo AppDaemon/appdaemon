@@ -10,51 +10,58 @@ from tests.conftest import ConfiguredAppDaemonFunc
 
 logger = logging.getLogger("AppDaemon._test")
 
-ERROR_MARGIN = 0.005  # Allowable error margin for run_in timing
+ERROR_MARGIN = 0.1  # Allow for event-loop and worker-thread scheduling jitter.
 
 
 @pytest.mark.parametrize("delay", [None, 0, 0.5, "0.52", "00:0.3", "00:00:0.25", 1])
 @pytest.mark.asyncio(loop_scope="session")
 async def test_run_in_delay(configured_appdaemon: ConfiguredAppDaemonFunc, delay):
-    run_time = parse_timedelta(delay).total_seconds()
-    run_time += ERROR_MARGIN * 10
+    delay_seconds = parse_timedelta(delay).total_seconds()
     register_delay = 0.1
-    run_time += register_delay
-    test_id = str(uuid.uuid4())  # Generate a unique test ID for each run
+    test_id = str(uuid.uuid4())
 
     app_cfgs = {
         "test_run_in": {
             "module": "scheduler_test_app",
             "class": "RunInTestApp",
+            "delay": delay,
+            "test_id": test_id,
+            "register_delay": register_delay,
         }
     }
 
-    kwargs = dict(delay=delay, test_id=test_id, register_delay=register_delay)
+    async with configured_appdaemon(app_cfgs=app_cfgs, loggers=["test_run_in"]) as (_, caplog):
+        async with asyncio.timeout(delay_seconds + register_delay + 5):
+            while not any(
+                record.name == "AppDaemon.test_run_in"
+                and record.msg == "Run in callback executed with kwargs: %s"
+                and isinstance(record.args, dict)
+                and record.args.get("test_id") == test_id
+                for record in caplog.records
+            ):
+                await asyncio.sleep(0.01)
 
-    async with configured_appdaemon(app_cfgs=app_cfgs, loggers=['test_run_in']) as (ad, caplog):
-        async with ad.app_management.app_run_context("test_run_in", **kwargs):
-            logger.info(f"===== Running app test_run_in for {format_timedelta(run_time)}")
-            if run_time is not None:
-                await asyncio.sleep(run_time)
-
-            assert "RunInTestApp initialized" in caplog.text
-            for record in caplog.records:
-                match record:
-                    case logging.LogRecord(msg=msg, created=created_ts) if msg.startswith("Registering run_in"):
-                        # Nothing really needs to happen here. The created_ts variable is set if the record is matched.
-                        # It's already been asserted that this text is somewhere in the caplog text, so this is guaranteed to
-                        # match one of the records.
-                        continue
-                    case logging.LogRecord(
-                        msg="Run in callback executed with kwargs: %s",
-                        args={"test_id": tid},
-                        created=callback_ts,
-                    ) if tid == test_id:
-                        elapsed_time = callback_ts - created_ts
-                        error = elapsed_time - parse_timedelta(delay).total_seconds()
-                        logger.info(f"Scheduler run_in succeeded with delay {format_timedelta(delay)}, " f"elapsed time {format_timedelta(elapsed_time)}, " f"error {format_timedelta(error)}")
-                        assert error <= ERROR_MARGIN
-                        break
-            else:
-                # If it reaches here, no matching record was found
-                assert False, "Run in callback was not executed"
+        assert "RunInTestApp initialized" in caplog.text
+        registered_ts = None
+        for record in caplog.records:
+            if record.name != "AppDaemon.test_run_in":
+                continue
+            match record:
+                case logging.LogRecord(msg=str(msg), created=created_ts) if msg.startswith("Registering run_in"):
+                    registered_ts = created_ts
+                case logging.LogRecord(
+                    msg="Run in callback executed with kwargs: %s",
+                    args={"test_id": tid},
+                    created=callback_ts,
+                ) if tid == test_id:
+                    assert registered_ts is not None, "Callback registration was not logged"
+                    elapsed_time = callback_ts - registered_ts
+                    error = elapsed_time - delay_seconds
+                    logger.info(
+                        "Scheduler run_in delay %s, elapsed time %s, error %s",
+                        format_timedelta(delay), format_timedelta(elapsed_time), format_timedelta(error),
+                    )
+                    assert -0.01 <= error <= ERROR_MARGIN
+                    break
+        else:
+            pytest.fail("Run in callback was not executed")

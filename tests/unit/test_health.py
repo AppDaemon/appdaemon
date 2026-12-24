@@ -4,6 +4,7 @@ import asyncio
 import functools
 import hmac
 import json
+from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
 from time import monotonic
@@ -376,6 +377,7 @@ def _utility_for_init_loop(apps_enabled: bool, stopping: bool = False) -> tuple[
     ad.apps_enabled = apps_enabled
     ad.http = None
     ad.plugins.wait_for_plugins = AsyncMock()
+    ad.extensions.activate_all = AsyncMock()
     ad.events.process_event = AsyncMock()
     utility = Utility(ad)
     utility._init_stats = AsyncMock()
@@ -394,11 +396,23 @@ async def test_init_loop_startup_completes_only_after_apps_have_started():
     ad.app_management.start = start_apps
     assert utility.startup_complete is False
     task = asyncio.create_task(utility._init_loop())
-    await started.wait()
-    assert utility.startup_complete is False
-    assert utility.last_progress is not None  # so a hang in the first boot's initialize() can fail /livez
-    release.set()
-    await task
+    task.add_done_callback(lambda _: started.set())
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            if task.done():
+                await task
+                pytest.fail("Startup finished before apps started")
+            assert utility.startup_complete is False
+            assert utility.last_progress is not None  # so a hang in the first boot's initialize() can fail /livez
+            release.set()
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
     assert utility.startup_complete is True
 
 
