@@ -79,6 +79,23 @@ listen_event
 Requires a namespace key. * wildcard supported at the end of the string.
 Requires an event key. * wildcard supported at the end of the string.
 
+Subscription delivery
+---------------------
+
+Each independently registered matching subscription receives its own
+notification, even when other subscriptions on the same connection also
+match. The notification's ``response_id`` is the ``request_id`` of that
+subscription's ``listen_state`` or ``listen_event`` request, or null if no
+``request_id`` was supplied. State
+notifications use ``response_type: "state_changed"``; event notifications use
+``response_type: "event"``. A ``state_changed`` event is delivered to both
+matching state subscriptions and matching event subscriptions.
+
+Namespace, entity and event patterns support a trailing ``*`` as a prefix
+wildcard, including ``*`` on its own. Canceling a subscription prevents
+subsequent deliveries to it; a notification already being sent may still
+arrive. Disconnecting removes that connection's subscriptions.
+
 get_state
 ---------
 

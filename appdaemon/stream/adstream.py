@@ -114,6 +114,8 @@ class RequestHandler:
 
     async def _on_disconnect(self):
         await self.adstream.on_disconnect(self.handle)
+        self.subscriptions["state"].clear()
+        self.subscriptions["event"].clear()
         self.access.info("Client disconnection from %s", self.client_name)
         event_data = {
             "event_type": "stream_disconnected",
@@ -123,9 +125,12 @@ class RequestHandler:
         await self.AD.events.process_event("admin", event_data)
 
     async def _event(self, data):
-        response = {"data": data}
+        # Sends yield to cancellation, disconnect, and registration of reused handles.
+        event_subscriptions = list(self.subscriptions["event"].items())
         if data["event_type"] == "state_changed":
-            for handle, sub in self.subscriptions["state"].items():
+            for handle, sub in list(self.subscriptions["state"].items()):
+                if self.subscriptions["state"].get(handle) is not sub:
+                    continue
                 if sub["namespace"].endswith("*"):
                     if not data["namespace"].startswith(sub["namespace"][:-1]):
                         continue
@@ -140,30 +145,26 @@ class RequestHandler:
                     if not data["data"]["entity_id"] == sub["entity_id"]:
                         continue
 
-                response["response_id"] = sub["response_id"]
-                response["response_type"] = "state_changed"
-                await self._respond(response)
-                break
-        else:
-            for handle, sub in self.subscriptions["event"].items():
-                if sub["namespace"].endswith("*"):
-                    if not data["namespace"].startswith(sub["namespace"][:-1]):
-                        continue
-                else:
-                    if not data["namespace"] == sub["namespace"]:
-                        continue
+                await self._respond({"data": data, "response_id": sub["response_id"], "response_type": "state_changed"})
 
-                if sub["event"].endswith("*"):
-                    if not data["event_type"].startswith(sub["event"][:-1]):
-                        continue
-                else:
-                    if not data["event_type"] == sub["event"]:
-                        continue
+        for handle, sub in event_subscriptions:
+            if self.subscriptions["event"].get(handle) is not sub:
+                continue
+            if sub["namespace"].endswith("*"):
+                if not data["namespace"].startswith(sub["namespace"][:-1]):
+                    continue
+            else:
+                if not data["namespace"] == sub["namespace"]:
+                    continue
 
-                response["response_id"] = sub["response_id"]
-                response["response_type"] = "event"
-                await self._respond(response)
-                break
+            if sub["event"].endswith("*"):
+                if not data["event_type"].startswith(sub["event"][:-1]):
+                    continue
+            else:
+                if not data["event_type"] == sub["event"]:
+                    continue
+
+            await self._respond({"data": data, "response_id": sub["response_id"], "response_type": "event"})
 
     async def _respond(self, data):
         self.logger.debug("--> %s", data)

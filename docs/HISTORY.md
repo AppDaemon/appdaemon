@@ -5,9 +5,11 @@
 **Features**
 
 - Added Extension Framework
+- Added versioning to the admin stream
 
 **Fixes**
 
+- Deliver stream updates independently to every matching state and event subscription.
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
 - Streamlined annoying thread count messages
