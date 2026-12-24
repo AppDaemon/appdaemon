@@ -4,6 +4,8 @@
 
 **Features**
 
+- Added Extension Framework
+
 **Fixes**
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
