@@ -25,3 +25,25 @@ async def test_queue_warning_reads_thread_state():
 
     assert await threading.check_q_size(0, 1) == (1, 2)
     assert threading.logger.warning.call_args.args[1:] == ("thread-0", 1, "app.callback", "2026-01-01T00:00:00+00:00")
+
+
+def test_resolve_thread_counts_can_suppress_summary():
+    ad = MagicMock()
+    ad.config.pin_threads = None
+    ad.config.total_threads = None
+    ad.config.pin_apps = True
+    ad.app_management.pinned_app_count.return_value = 44
+    app_config = ad.app_management.dependency_manager.app_deps.app_config
+    app_config.active_app_count.return_value = 45
+
+    threading = Threading(ad)
+
+    assert threading.resolve_thread_counts(log_counts=False) == (45, 44)
+    threading.logger.info.assert_not_called()
+
+    assert threading.resolve_thread_counts(log_counts=True) == (45, 44)
+    threading.logger.info.assert_called_once_with(
+        "Starting %d total threads, %d threads for pinning",
+        45,
+        44,
+    )
