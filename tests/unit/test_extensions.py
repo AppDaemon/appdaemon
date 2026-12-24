@@ -16,6 +16,8 @@ from appdaemon.extensions import (
 )
 from appdaemon.http import HTTP
 
+pytestmark = [pytest.mark.ci, pytest.mark.unit]
+
 
 @pytest.mark.asyncio
 async def test_extension_lifecycle_logging(monkeypatch, tmp_path, caplog):

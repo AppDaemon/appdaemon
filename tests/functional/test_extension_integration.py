@@ -1,16 +1,20 @@
 import os
 import shutil
+import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+import appdaemon
 import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 UV = shutil.which("uv")
+pytestmark = [pytest.mark.ci, pytest.mark.functional]
 
 
 def _write_config(config_dir: Path, port: int, enabled: bool) -> None:
@@ -48,7 +52,6 @@ def _wait_for_status(url: str, timeout: float = 20) -> int:
     return 0
 
 
-@pytest.mark.functional
 @pytest.mark.skipif(UV is None, reason="uv is required to build and isolate the reference wheel")
 def test_reference_extension_real_appdaemon_enabled_disabled_and_removed(tmp_path):
     dist_dir = tmp_path / "dist"
@@ -60,7 +63,36 @@ def test_reference_extension_real_appdaemon_enabled_disabled_and_removed(tmp_pat
         text=True,
     )
     wheel = next(dist_dir.glob("*.whl"))
-    port = 5097
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    def command(with_wheel: bool):
+        args = [UV, "run", "--project", str(ROOT), "--python", sys.executable, "--no-sync"]
+        if with_wheel:
+            args.extend(["--with", str(wheel)])
+        return args
+
+    probe = subprocess.run(
+        [
+            *command(True),
+            "python",
+            "-c",
+            (
+                "import appdaemon, appdaemon_extension_example, sys; "
+                "print(appdaemon.__file__); print(appdaemon_extension_example.__file__); "
+                "print('.'.join(map(str, sys.version_info[:2])))"
+            ),
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    appdaemon_path, extension_path, python_version = probe.stdout.strip().splitlines()
+    assert Path(appdaemon_path).resolve() == Path(appdaemon.__file__).resolve()
+    assert not Path(extension_path).resolve().is_relative_to(ROOT / "examples" / "extension")
+    assert python_version == f"{sys.version_info.major}.{sys.version_info.minor}"
 
     def start_appdaemon(enabled: bool, with_wheel: bool):
         if with_wheel:
@@ -69,13 +101,9 @@ def test_reference_extension_real_appdaemon_enabled_disabled_and_removed(tmp_pat
             config_name = "removed-config"
         config_dir = tmp_path / config_name
         _write_config(config_dir, port, enabled)
-        command = [UV, "run"]
-        if with_wheel:
-            command.extend(["--with", str(wheel)])
-        command.extend(["appdaemon", "-c", str(config_dir)])
         process = subprocess.Popen(
-            command,
-            cwd=ROOT,
+            [*command(with_wheel), "appdaemon", "-c", str(config_dir)],
+            cwd=tmp_path,
             env=os.environ.copy(),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -95,45 +123,34 @@ def test_reference_extension_real_appdaemon_enabled_disabled_and_removed(tmp_pat
 
     process = start_appdaemon(False, True)
     try:
-        assert _wait_for_status(f"http://127.0.0.1:{port}/example/", timeout=5) in (404, 0)
-        if _wait_for_status(f"http://127.0.0.1:{port}/example/", timeout=5) != 0:
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/example/", timeout=5)
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 404
+        assert _wait_for_status(f"http://127.0.0.1:{port}/example/") == 404
+        assert _wait_for_status(f"http://127.0.0.1:{port}/example/api/status") == 404
     finally:
         process.terminate()
         process.wait(timeout=10)
 
     process = start_appdaemon(True, False)
     try:
-        for _ in range(80):
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/example/", timeout=1)
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404:
-                    break
-            except urllib.error.URLError:
-                pass
-            time.sleep(0.25)
-        else:
-            pytest.fail("AppDaemon did not become ready after package removal")
+        assert _wait_for_status(f"http://127.0.0.1:{port}/example/") == 404
+        assert _wait_for_status(f"http://127.0.0.1:{port}/example/api/status") == 404
     finally:
         process.terminate()
         process.wait(timeout=10)
 
 
-@pytest.mark.functional
 @pytest.mark.skipif(UV is None, reason="uv is required for PEP 660 editable installation")
 def test_reference_extension_editable_discovery(tmp_path):
     venv = tmp_path / "editable-env"
-    subprocess.run([UV, "venv", str(venv)], check=True, capture_output=True, text=True)
+    subprocess.run([UV, "venv", "--python", sys.executable, str(venv)], check=True, capture_output=True, text=True)
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    env = os.environ.copy()
+    env.pop("UV_NO_EDITABLE", None)
     subprocess.run(
         [UV, "pip", "install", "--python", str(python), "-e", str(ROOT / "examples" / "extension")],
         check=True,
         capture_output=True,
         text=True,
+        env=env,
     )
     script = """
 import importlib.metadata as md
