@@ -13,6 +13,9 @@ from appdaemon.stream.sockjs_handler import SockJSHandler
 from appdaemon.stream.ws_handler import WSHandler
 
 
+STREAM_PROTOCOL_VERSION = 1
+
+
 class ADStream:
     name: str = "_adstream"
 
@@ -252,7 +255,7 @@ class RequestHandler:
         self.stream.set_client_name(self.client_name)
 
         self.access.info("New client %s connected", data["client_name"])
-        response_data = {"version": utils.__version__}
+        response_data = {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION}
 
         event_data = {
             "event_type": "stream_connected",

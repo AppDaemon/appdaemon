@@ -1,13 +1,13 @@
 Stream Docs (High Level):
 =========================
 
-The provides a framework for JSON based requests and responses in stream.
+The stream provides a framework for JSON based requests and responses.
 
-Requests are JSON arrays that contain a "request_type" key.
+Requests are JSON objects that contain a "request_type" key.
 Optionally "request_id" can be sent in order to track the response.
 The "data" key is used for data to be sent to the request.
 
-Responses come with a "response_type" key equal to the request_type. If "request_id" was sent, "response_id" will be provided. "response_success" will be true or false. If false, "response_error" will be provided as well as "request" which contains the original request. If the response is successful, data MAY be provided if the request returned data. If a request_id is sent, a response message will always be generated, even if there is no data.
+Request responses come with a "response_type" key equal to the request_type. If "request_id" was sent, "response_id" will be provided. "response_success" will be true or false. If false, "response_error" will be provided. Request responses include "request", which contains the original request. Successful responses include "data", which is an empty object when the request returned no data. If a non-null request_id is sent, a response message will always be generated, even if there is no data. Subscription updates use a different message structure.
 
 The following requests types are established:
 
@@ -18,6 +18,54 @@ Requires a client_name key
 Accepts a password key with a plain text password
 Accepts a cookie key with a browser authorization cookie
 Will allow no password if none is set in AD config.
+
+Clients are not required to supply a protocol version. On success,
+``data.version`` is the AppDaemon application version, while
+``data.stream_version`` is the independent integer stream protocol version.
+For example:
+
+.. code-block:: json
+
+    {
+      "request_type": "hello",
+      "request_id": "hello-1",
+      "data": {"client_name": "example"}
+    }
+
+.. code-block:: json
+
+    {
+      "response_type": "hello",
+      "response_id": "hello-1",
+      "response_success": true,
+      "data": {"version": "4.6.1", "stream_version": 1},
+      "request": {
+        "request_type": "hello",
+        "request_id": "hello-1",
+        "data": {"client_name": "example"}
+      }
+    }
+
+The application version shown is an example. Since the response echoes the
+request, a password or cookie supplied in ``hello`` is also echoed; avoid
+exposing these messages in logs.
+
+Stream protocol versioning
+--------------------------
+
+The existing wire protocol is designated version 1. Protocol versions are
+monotonically increasing integers, independent of AppDaemon release versions
+and stream client library versions. Clients may assume version 1 for older
+AppDaemon releases that do not report ``stream_version``.
+
+Backward-compatible enhancements, bug fixes, performance improvements, and
+new optional fields or request types do not require a version increment.
+Incompatible changes to the established wire protocol require an increment.
+Before introducing a future incompatible version, an explicit negotiation or
+equivalent compatibility mechanism must be designed to protect legacy
+clients, particularly those that do not inspect protocol versions. Optional
+feature or capability discovery may be introduced separately in the future;
+neither negotiation nor discovery is currently implemented.
 
 listen_state
 ------------
