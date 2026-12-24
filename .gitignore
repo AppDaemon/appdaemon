@@ -51,6 +51,7 @@ coverage.xml
 *,cover
 .hypothesis/
 tests/conf/namespaces
+.storage/
 
 # Translations
 *.mo

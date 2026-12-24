@@ -1,18 +1,17 @@
 # Change Log
 
-## 4.6.1
+## 5.0.0 (unreleased)
 
 **Features**
 
 - Added Extension Framework
 - Added versioning to the admin stream
+- Added database-backed core storage with SQLite, Alembic migrations and configuration-directory portability
 
 **Fixes**
 
 - Deliver stream updates independently to every matching subscription, while keeping state changes separate from general events.
-- Fix spurious eager imports of unrelated and lazily imported modules during app discovery
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
-- Streamlined annoying thread count messages
 
 **Breaking Changes**
 

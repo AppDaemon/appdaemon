@@ -6,6 +6,7 @@ from typing_extensions import deprecated
 
 from appdaemon import utils
 from appdaemon.extensions import ExtensionConfig
+from appdaemon.models.config.misc import StorageConfig
 
 from .appdaemon import AppDaemonConfig
 from .dashboard import DashboardConfig
@@ -16,6 +17,7 @@ from .misc import AppDaemonCLIKwargs
 
 class MainConfig(BaseModel):
     appdaemon: AppDaemonConfig
+    storage: StorageConfig | None = None
     extensions: dict[str, ExtensionConfig] = Field(default_factory=dict)
     hadashboard: DashboardConfig | None = None
     admin: dict[str, Any] | None = None

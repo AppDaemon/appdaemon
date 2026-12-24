@@ -30,6 +30,8 @@ The top level configuration is divided in various sub-sections:
   Configure logging-related options.
 :ref:`secrets` (optional)
   Define a custom secret file to store sensitive information separately from the main configuration file.
+:ref:`storage` (optional)
+  Configure AppDaemon's database-backed core storage.
 
 Minimal example
 ===============
@@ -84,6 +86,40 @@ To configure more than one plugin, simply add a new section to the ``plugins`` s
 Before you do this, make sure to review the section on namespaces to fully understand what this entails, and if you are using more than one plugin, make sure you use the namespace directive to create a unique namespace for each plugin.
 (One of the plugins may be safely allowed to use the default value, however, any more than that will require the namespace directive. There is also no harm in giving them all namespaces, since the default namespace is literally ``default``
 and has no particular significance, it's just a different name, but if you use namespaces other than default you will need to change your Apps to understand which namespaces are in use.).
+
+.. _storage:
+
+storage
+========
+
+AppDaemon 5 includes database-backed core storage for future authentication, managed configuration,
+audit and extension-managed persistence features. Existing YAML and TOML configuration remains in use.
+No storage configuration is required. By default, AppDaemon creates ``<config_dir>/.storage/appdaemon.db``
+and uses SQLAlchemy with the ``aiosqlite`` SQLite driver.
+
+An optional top-level ``storage`` section can override the database URL:
+
+.. code:: yaml
+
+    storage:
+      url: sqlite+aiosqlite:///appdaemon.db
+
+Relative SQLite paths are resolved under ``<config_dir>/.storage``. Absolute paths are supported.
+AppDaemon currently supports SQLite only; PostgreSQL and other engines are not enabled.
+Database URLs may use AppDaemon's secret-handling conventions, but credentials must not be written to
+logs or source-controlled configuration.
+
+AppDaemon automatically applies Alembic migrations during startup. Before migrating an existing SQLite
+database, it creates a consistent backup under ``<config_dir>/.storage/backups`` using SQLite's backup
+API. Backups and the database may contain sensitive managed data and should have restricted permissions.
+
+To move or restore an AppDaemon instance, shut it down completely and copy the entire configuration
+directory, including hidden ``.storage`` files. The instance can then be started from the copied location
+without a database export/import operation. Copying the configuration directory from a running instance
+is not transactionally consistent; stop AppDaemon first. Explicit external databases, external files and
+absolute deployment paths require separate migration arrangements.
+
+``.storage`` is normally unsuitable for source control and is included in complete configuration backups.
 
 .. _appdaemon:
 

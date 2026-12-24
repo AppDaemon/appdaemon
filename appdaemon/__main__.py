@@ -445,7 +445,9 @@ class ADMain:
                 self.model.appdaemon,
                 self._cleanup_stack,
                 extension_config=self.model.extensions,
+                storage_config=self.model.storage,
             )
+            self.loop.run_until_complete(self.AD.initialize())
             self.AD.app_management.dependency_manager = self.dep_manager
             exception_handler = functools.partial(ade.exception_handler, self.AD)
             self.loop.set_exception_handler(exception_handler)

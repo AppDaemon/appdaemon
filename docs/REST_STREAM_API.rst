@@ -38,7 +38,7 @@ For example:
       "response_type": "hello",
       "response_id": "hello-1",
       "response_success": true,
-      "data": {"version": "4.6.1", "stream_version": 1},
+      "data": {"version": "5.0.0", "stream_version": 1},
       "request": {
         "request_type": "hello",
         "request_id": "hello-1",

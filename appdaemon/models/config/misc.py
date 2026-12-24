@@ -3,13 +3,17 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 from appdaemon.utils.state import ADWritebackType
 
 from .common import ParsedTimedelta
 
 LEVELS = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+class StorageConfig(BaseModel):
+    url: SecretStr | None = None
 
 
 class AppDaemonCLIKwargs(BaseModel):

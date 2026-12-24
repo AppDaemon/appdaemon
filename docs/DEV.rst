@@ -320,6 +320,24 @@ The CI pipeline automates building and publishing the Python package, Docker ima
 - Uses caching to speed up builds.
 - Tags Docker images according to release versions, pre-releases, branches, or PRs.
 
+Database migrations
+-------------------
+
+AppDaemon storage migrations use Alembic. The migration package is in ``appdaemon/migrations``.
+AppDaemon applies migrations automatically during startup and creates a SQLite backup before
+migrating an existing database.
+
+To generate a candidate migration after changing shared declarative models:
+
+.. code:: bash
+
+    uv run alembic -c appdaemon/migrations/alembic.ini revision --autogenerate -m "describe change"
+
+Review every generated migration, especially SQLite batch operations and data transformations.
+Add manual revisions under ``appdaemon/migrations/versions`` when required. Test migrations by
+initializing an old database, running the candidate upgrade, verifying existing data, and then
+reopening the database. Do not use ``create_all()`` for production schema management.
+
 Docker Build and Push
 ^^^^^^^^^^^^^^^^^^^^^
 The Docker image is built for each platform (linux/amd64, linux/arm64/v8, linux/arm/v7, linux/arm/v6) and published to Docker Hub on ``dev`` branch pushes and git tags.
