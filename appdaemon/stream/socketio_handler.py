@@ -1,6 +1,5 @@
 import socketio
 import json
-import traceback
 
 import appdaemon.utils as utils
 
@@ -36,31 +35,28 @@ class NameSpace(socketio.AsyncNamespace):
         self.ADStream = ADStream
 
     async def on_down(self, sid, data):
-        self.logger.debug("IOSocket Down sid={} data={}".format(sid, data))
+        self.logger.debug("SocketIO message received")
         try:
             msg = json.loads(data)
             handler = self.ADStream.get_handler(sid)
             await handler._on_message(msg)
-        except TypeError as e:
+        except TypeError:
             self.logger.debug("-" * 60)
             self.logger.warning("Unexpected error in JSON conversion when reading from stream")
-            self.logger.debug("Data is: %s", data)
-            self.logger.debug("Error is: %s", e)
             self.logger.debug("-" * 60)
-        except Exception:
+        except Exception as error:
             self.logger.debug("-" * 60)
-            self.logger.debug("Client disconnected unexpectedly")
+            self.logger.debug("Client disconnected unexpectedly: %s", type(error).__name__)
             self.access.info("Client disconnected unexpectedly")
             self.logger.debug("-" * 60)
-            self.logger.debug(traceback.format_exc())
             self.logger.debug("-" * 60)
 
     async def on_connect(self, sid, environ):
-        self.logger.debug("IOSocket Connect sid={} env={}".format(sid, environ))
+        self.logger.debug("SocketIO connection opened")
         await self.ADStream.on_connect({"sid": sid, "environ": environ})
 
     async def on_disconnect(self, sid):
-        self.logger.debug("IOSocket disconnect sid={}".format(sid))
+        self.logger.debug("SocketIO connection closed")
         handler = self.ADStream.get_handler(sid)
         await handler._on_disconnect()
 
@@ -82,21 +78,18 @@ class SocketIOStream:
         pass
 
     async def sendclient(self, data):
-        self.logger.debug("IOSocket Send sid={} data={}".format(self.client_id, data))
+        self.logger.debug("Sending SocketIO message")
         data["client_id"] = self.client_id
         try:
             msg = utils.convert_json(data)
             await self.ns.emit("up", msg, room=self.client_id)
-        except TypeError as e:
+        except TypeError:
             self.logger.debug("-" * 60)
-            self.logger.warning("Unexpected error in JSON conversion when writing to stream from %s", self.client_name)
-            self.logger.debug("Data is: %s", data)
-            self.logger.debug("Error is: %s", e)
+            self.logger.warning("Unexpected error in JSON conversion when writing to stream")
             self.logger.debug("-" * 60)
-        except Exception:
+        except Exception as error:
             self.logger.debug("-" * 60)
-            self.logger.debug("Client disconnected unexpectedly from %s", self.client_name)
-            self.access.info("Client disconnected unexpectedly from %s", self.client_name)
+            self.logger.debug("Client disconnected unexpectedly: %s", type(error).__name__)
+            self.access.info("Client disconnected unexpectedly")
             self.logger.debug("-" * 60)
-            self.logger.debug(traceback.format_exc())
             self.logger.debug("-" * 60)

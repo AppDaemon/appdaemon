@@ -7,6 +7,8 @@
 - Added Extension Framework
 - Added versioning to the admin stream
 - Added database-backed core storage with SQLite, Alembic migrations and configuration-directory portability
+- Added the `adctl` command-line client for Stream API status, version, state, and local connection profile management
+- Added a reusable asynchronous Python Stream client at `appdaemon.stream_client`
 
 **Fixes**
 

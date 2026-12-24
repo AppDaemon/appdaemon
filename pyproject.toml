@@ -31,6 +31,9 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0,<3",
     "aiosqlite>=0.20,<1",
     "alembic>=1.14,<2",
+    "typer>=0.15,<1",
+    "rich>=13.8",
+    "platformdirs>=4,<5",
 ]
 
 classifiers= [
@@ -83,6 +86,7 @@ doc = [
 # Define the main CLI script
 [project.scripts]
 appdaemon = "appdaemon.__main__:main"
+adctl = "appdaemon.adctl.__main__:main"
 
 [build-system]
 requires = ["uv_build>=0.9.26,<0.15.0"]

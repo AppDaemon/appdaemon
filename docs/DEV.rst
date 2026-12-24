@@ -227,6 +227,20 @@ Testing
 ^^^^^^^
 See the :doc:`TESTING` page for more details.
 
+Management CLI changes
+^^^^^^^^^^^^^^^^^^^^^^
+New externally manageable AppDaemon capabilities should include corresponding
+``adctl`` commands, contextual help, documentation, authorization handling
+where applicable, and automated tests as part of their definition of done.
+If a management capability deliberately has no CLI equivalent, document why.
+
+When adding or changing an ``adctl`` management feature, include focused tests
+for successful behavior and relevant failure cases, update the user
+documentation and changelog, and verify human-readable and JSON output where
+the command supports both. Keep process exit codes and standard output/error
+behavior covered for user-visible errors. Do not describe server-side or
+offline functionality as available unless it is implemented and tested.
+
 VSCode Tasks
 ------------
 VSCode has a feature called tasks, which allow it to `integrate with external tools <https://code.visualstudio.com/docs/debugtest/tasks>`_. Essentially it allows developers to run pre-defined commands and scripts using the integrated terminal. AppDaemon has several `custom tasks <https://code.visualstudio.com/docs/debugtest/tasks#_custom-tasks>`_ defined to help streamline development.

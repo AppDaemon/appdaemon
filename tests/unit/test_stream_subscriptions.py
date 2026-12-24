@@ -6,6 +6,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from appdaemon.stream.adstream import ADStream
+from appdaemon.stream_client import StreamClient
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
 
@@ -85,6 +86,30 @@ async def test_subscription_without_request_id_keeps_null_correlation():
         event = {"namespace": "default", "event_type": "example", "data": {}}
         await dispatch(stream, event)
         assert_notifications(await notifications(socket), event, {(None, "event")})
+
+
+async def test_reusable_client_correlates_immediate_notifications_and_handles():
+    async with stream_server() as (http, stream), StreamClient(str(http.make_url("/"))) as client:
+        handler = next(iter(stream.handlers.values()))
+        original = handler._response_success
+        event = {"namespace": "default", "event_type": "example", "data": {}}
+
+        async def respond_then_notify(message, data=None):
+            await original(message, data)
+            if message["request_type"] == "listen_event":
+                await handler._event(event)
+
+        handler._response_success = respond_then_notify
+        responses = await asyncio.gather(
+            client.request_with_id("listen_event", {"namespace": "default", "event": "example", "handle": "one"}),
+            client.request_with_id("listen_event", {"namespace": "default", "event": "example", "handle": "two"}),
+        )
+        assert {response.data for response in responses} == {"one", "two"}
+        assert len({response.request_id for response in responses}) == 2
+        events = [await client.next_event() for _ in range(3)]
+        assert {event["response_id"] for event in events} == {response.request_id for response in responses}
+        for response in responses:
+            assert await client.request("cancel_listen_event", {"handle": response.data}) is True
 
 
 async def test_overlapping_state_subscriptions_and_cancellation():

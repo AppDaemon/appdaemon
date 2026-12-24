@@ -1,6 +1,5 @@
 import asyncio
 import threading
-import traceback
 import uuid
 
 import bcrypt
@@ -73,11 +72,9 @@ class ADStream:
                             # await self.handlers[handler]._event(data)
                             asyncio.ensure_future(self.handlers[handler]._event(data))
 
-        except Exception:
+        except Exception as error:
             self.logger.error("-" * 60)
-            self.logger.error("Unexpected error during 'process_event()'")
-            self.logger.error("-" * 60)
-            self.logger.error(traceback.format_exc())
+            self.logger.error("Unexpected error during 'process_event()': %s", type(error).__name__)
             self.logger.error("-" * 60)
 
 
@@ -116,7 +113,7 @@ class RequestHandler:
         await self.adstream.on_disconnect(self.handle)
         self.subscriptions["state"].clear()
         self.subscriptions["event"].clear()
-        self.access.info("Client disconnection from %s", self.client_name)
+        self.access.info("Stream client disconnected")
         event_data = {
             "event_type": "stream_disconnected",
             "data": {"client_name": self.client_name},
@@ -167,7 +164,7 @@ class RequestHandler:
             await self._respond({"data": data, "response_id": sub["response_id"], "response_type": "event"})
 
     async def _respond(self, data):
-        self.logger.debug("--> %s", data)
+        self.logger.debug("Sending Stream response")
         await self.stream.sendclient(data)
 
     async def _response_success(self, msg, data=None):
@@ -195,7 +192,7 @@ class RequestHandler:
         await self._respond(response)
 
     async def _request(self, msg):
-        self.logger.debug("<-- %s", msg)
+        self.logger.debug("Received Stream request")
 
         if "request_type" not in msg:
             return await self._response_error(msg, "invalid request")
@@ -255,7 +252,7 @@ class RequestHandler:
 
         self.stream.set_client_name(self.client_name)
 
-        self.access.info("New client %s connected", data["client_name"])
+        self.access.info("New Stream client connected")
         response_data = {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION}
 
         event_data = {

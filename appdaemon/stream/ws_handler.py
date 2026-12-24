@@ -1,6 +1,5 @@
 import asyncio
 import json
-import traceback
 
 import aiohttp
 from aiohttp import web
@@ -58,18 +57,12 @@ class WSStream:
                         await self.on_message(msg)
                     except ValueError:
                         self.logger.warning("Unexpected error in JSON conversion when receiving from stream")
-                        self.logger.debug("-" * 60)
-                        self.logger.debug("BAD JSON Data: {}", msg.data)
-                        self.logger.debug("-" * 60)
-                        self.logger.debug(traceback.format_exc())
-                        self.logger.debug("-" * 60)
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    self.access.info("WebSocket connection closed with exception {}", self.ws.exception())
-        except Exception:
+                    self.access.info("WebSocket connection closed with an error")
+        except Exception as error:
             self.logger.debug("-" * 60)
-            self.logger.debug("Unexpected client disconnection from client %s", self.client_name)
+            self.logger.debug("Unexpected client disconnection: %s", type(error).__name__)
             self.logger.debug("-" * 60)
-            self.logger.debug(traceback.format_exc())
             self.logger.debug("-" * 60)
         finally:
             await self.on_disconnect()
@@ -83,17 +76,14 @@ class WSStream:
             async with self.lock:
                 await self.ws.send_json(data, dumps=utils.convert_json)
 
-        except TypeError as e:
+        except TypeError:
             self.logger.debug("-" * 60)
-            self.logger.warning("Unexpected error in JSON conversion when writing to stream from %s", self.client_name)
-            self.logger.debug("Data is: %s", data)
-            self.logger.debug("Error is: %s", e)
+            self.logger.warning("Unexpected error in JSON conversion when writing to stream")
             self.logger.debug("-" * 60)
 
-        except Exception:
+        except Exception as error:
             self.logger.debug("-" * 60)
-            self.logger.debug("Client disconnected unexpectedly from %s", self.client_name)
-            self.access.info("Client disconnected unexpectedly from %s", self.client_name)
+            self.logger.debug("Client disconnected unexpectedly: %s", type(error).__name__)
+            self.access.info("Client disconnected unexpectedly")
             self.logger.debug("-" * 60)
-            self.logger.debug(traceback.format_exc())
             self.logger.debug("-" * 60)

@@ -11,6 +11,61 @@ Request responses come with a "response_type" key equal to the request_type. If 
 
 The following requests types are established:
 
+Python Stream client
+--------------------
+
+The asynchronous ``appdaemon.stream_client.StreamClient`` can be used without
+the ``adctl`` CLI. It supports concurrent requests and correlates responses
+by request ID:
+
+.. code-block:: python
+
+    import asyncio
+    from appdaemon.stream_client import StreamClient, StreamClientError
+
+    async def main():
+        try:
+            async with StreamClient(
+                "http://localhost:5050", client_name="my-application"
+            ) as client:
+                state = await client.request("get_state", {"namespace": "default"})
+                print(state)
+        except StreamClientError as error:
+            print(f"Stream request failed: {error}")
+
+    asyncio.run(main())
+
+``password``, ``cookie``, and a positive timeout in seconds may be passed to
+the constructor. Password takes precedence when both credentials are given.
+``client_name`` defaults to ``appdaemon-stream-client``. The client exposes
+``server_version`` and ``stream_version`` after connecting. Server URLs may
+include a reverse-proxy path, but not user information, query strings,
+fragments, or semicolon path parameters, including percent-encoded forms. URL
+validation cannot identify arbitrary secrets in otherwise valid path segments.
+
+Unsolicited ``event`` and ``state_changed`` messages can be consumed with
+``await client.next_event()``. Their queue holds up to 128 messages; when full,
+the oldest is dropped and ``client.dropped_events`` is incremented. During and
+after shutdown, queued notifications can be drained, after which
+``next_event()`` raises the connection's closing error. Pending event waiters
+are notified of closure.
+
+``await client.request_with_id(...)`` returns a ``StreamResponse`` containing
+``request_id`` and ``data``. For ``listen_event`` and ``listen_state``,
+``data`` is the subscription handle used for cancellation; notifications use
+the originating ``request_id`` as their ``response_id``. Ordinary
+``request()`` continues to return only response data. Request timeouts cover
+waiting to send, sending, and receiving the response.
+
+Socket shutdown is bounded; if a WebSocket close handshake stalls, the client
+closes the underlying session. A transport operation that ignores cancellation
+may finish in the background; the client retains unclosed resources so
+``close()`` can be retried. The client's ``StreamClientError`` subclasses are
+``InvalidArgumentError``,
+``ConnectionError``, ``AuthenticationError``, ``ProtocolError``, and
+``TimeoutError``. Import them from ``appdaemon.stream_client``. They have no
+CLI process-exit semantics.
+
 hello
 -----
 

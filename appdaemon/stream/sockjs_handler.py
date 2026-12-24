@@ -1,5 +1,4 @@
 import json
-import traceback
 
 import sockjs
 
@@ -19,29 +18,26 @@ class SockJSHandler:
 
     async def sockjshandler(self, msg, session):
         if msg.type == sockjs.MSG_OPEN:
-            self.logger.debug("SockJS connect session={} data={}".format(session, msg))
+            self.logger.debug("SockJS connection opened")
             await self.ADStream.on_connect(session)
         elif msg.type == sockjs.MSG_MESSAGE:
-            self.logger.debug("SockJS message session={} data={}".format(session, msg))
+            self.logger.debug("SockJS message received")
             try:
                 msg = json.loads(msg.data)
                 handler = self.ADStream.get_handler(session.id)
                 await handler._on_message(msg)
-            except TypeError as e:
+            except TypeError:
                 self.logger.debug("-" * 60)
                 self.logger.warning("Unexpected error in JSON conversion when writing from stream")
-                self.logger.debug("Data is: %s", msg.data)
-                self.logger.debug("Error is: %s", e)
                 self.logger.debug("-" * 60)
-            except Exception:
+            except Exception as error:
                 self.logger.debug("-" * 60)
-                self.logger.debug("Client disconnected unexpectedly")
+                self.logger.debug("Client disconnected unexpectedly: %s", type(error).__name__)
                 self.access.info("Client disconnected unexpectedly")
                 self.logger.debug("-" * 60)
-                self.logger.debug(traceback.format_exc())
                 self.logger.debug("-" * 60)
         elif msg.type == sockjs.MSG_CLOSED:
-            self.logger.debug("SockJS disconnect session={} data={}".format(session, msg))
+            self.logger.debug("SockJS connection closed")
             handler = self.ADStream.get_handler(session.id)
             await handler._on_disconnect()
 
@@ -74,17 +70,14 @@ class SockJSStream:
         try:
             msg = utils.convert_json(data)
             await utils.run_in_executor(self, self.session.send, msg)
-        except TypeError as e:
+        except TypeError:
             self.logger.debug("-" * 60)
-            self.logger.warning("Unexpected error in JSON conversion when writing to stream from %s", self.client_name)
-            self.logger.debug("Data is: %s", data)
-            self.logger.debug("Error is: %s", e)
+            self.logger.warning("Unexpected error in JSON conversion when writing to stream")
             self.logger.debug("-" * 60)
 
-        except Exception:
+        except Exception as error:
             self.logger.debug("-" * 60)
-            self.logger.debug("Client disconnected unexpectedly from %s", self.client_name)
-            self.access.info("Client disconnected unexpectedly from %s", self.client_name)
+            self.logger.debug("Client disconnected unexpectedly: %s", type(error).__name__)
+            self.access.info("Client disconnected unexpectedly")
             self.logger.debug("-" * 60)
-            self.logger.debug(traceback.format_exc())
             self.logger.debug("-" * 60)
