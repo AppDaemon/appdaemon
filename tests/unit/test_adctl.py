@@ -5,6 +5,7 @@ from pathlib import Path
 from appdaemon.adctl import cli
 from appdaemon.adctl.__main__ import normalize_trailing_help
 from appdaemon.adctl.cli import app
+from appdaemon.adctl.exceptions import InvalidArgumentError
 from appdaemon.adctl.presentation import print_json, safe_text
 from appdaemon.adctl.profiles import ProfileStore
 from rich.console import Console
@@ -34,6 +35,46 @@ def test_profile_cli_is_local(tmp_path: Path):
     listed = runner.invoke(app, ["--client-config-dir", str(tmp_path), "--json", "profile", "list"])
     assert listed.exit_code == 0
     assert '"default": "home"' in listed.stdout
+
+
+def test_auth_status_accepts_json_after_subcommand(tmp_path: Path):
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["auth", "status", "--offline", "--config-dir", str(tmp_path), "--json"],
+    )
+    assert result.exit_code == 0, result.exception
+    assert '"provisioned": false' in result.stdout
+
+
+def test_auth_password_policy_accepts_json_after_subcommand(tmp_path: Path):
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["auth", "password-policy", "--offline", "--config-dir", str(tmp_path), "--json"],
+    )
+    assert result.exit_code == 0, result.exception
+    assert '"enabled": true' in result.stdout
+
+
+def test_global_options_are_normalized_after_state_subcommands():
+    assert cli.normalize_global_options(
+        ["state", "get", "sensor.temperature", "--json", "--url", "http://localhost:5050"]
+    ) == [
+        "--json",
+        "--url",
+        "http://localhost:5050",
+        "state",
+        "get",
+        "sensor.temperature",
+    ]
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        ["state", "list", "--json", "--offline"],
+    )
+    assert isinstance(result.exception, InvalidArgumentError)
 
 
 def test_profile_show_human_readable_output(tmp_path: Path):
@@ -94,26 +135,26 @@ def test_state_commands_default_to_default_namespace(monkeypatch, tmp_path):
     listed = runner.invoke(
         app,
         [
+            "state",
+            "list",
             "--client-config-dir",
             str(tmp_path),
             "--url",
             "http://localhost:5050",
             "--json",
-            "state",
-            "list",
         ],
     )
     fetched = runner.invoke(
         app,
         [
+            "state",
+            "get",
+            "sensor.temperature",
             "--client-config-dir",
             str(tmp_path),
             "--url",
             "http://localhost:5050",
             "--json",
-            "state",
-            "get",
-            "sensor.temperature",
         ],
     )
 

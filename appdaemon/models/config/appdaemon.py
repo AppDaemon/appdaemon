@@ -40,6 +40,53 @@ class ModuleLoggingLevels(RootModel):
     root: dict[str, str] = {"_events": "WARNING"}
 
 
+class PasswordPolicyConfig(BaseModel):
+    enabled: bool = True
+    min_length: int = 15
+    max_length: int = 128
+    reject_common_passwords: bool = True
+
+    @field_validator("min_length", "max_length", mode="before")
+    @classmethod
+    def validate_policy_integer(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("Password policy lengths must be integers")
+        return value
+
+    @model_validator(mode="after")
+    def validate_policy(self) -> "PasswordPolicyConfig":
+        if self.min_length < 1:
+            raise ValueError("auth.password_policy.min_length must be at least 1")
+        if self.max_length < 1:
+            raise ValueError("auth.password_policy.max_length must be at least 1")
+        if self.min_length > self.max_length:
+            raise ValueError("auth.password_policy.min_length cannot exceed max_length")
+        return self
+
+
+class AuthConfig(BaseModel):
+    mode: Literal["legacy", "legacy_shared", "managed", "managed_legacy"] = "legacy"
+    allow_legacy_password: bool = False
+    password_policy: PasswordPolicyConfig = Field(default_factory=PasswordPolicyConfig)
+    session_idle_timeout: int = 1800
+    session_max_lifetime: int = 86400
+
+    @field_validator("session_idle_timeout", "session_max_lifetime", mode="before")
+    @classmethod
+    def validate_timeout_integer(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("Authentication timeout settings must be integers")
+        return value
+
+    @model_validator(mode="after")
+    def validate_timeouts(self) -> "AuthConfig":
+        for name in ("session_idle_timeout", "session_max_lifetime"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or value < 0:
+                raise ValueError(f"auth.{name} must be a non-negative integer")
+        return self
+
+
 class AppDaemonConfig(BaseModel, extra="allow"):
     latitude: float
     longitude: float

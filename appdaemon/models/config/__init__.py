@@ -12,7 +12,7 @@ Modules:
 """
 
 from .app import AllAppConfig, AppConfig, GlobalModule
-from .appdaemon import AppDaemonConfig
+from .appdaemon import AppDaemonConfig, AuthConfig
 from .yaml import MainConfig
 
-__all__ = ["AllAppConfig", "AppConfig", "AppDaemonConfig", "GlobalModule", "MainConfig"]
+__all__ = ["AllAppConfig", "AppConfig", "AppDaemonConfig", "AuthConfig", "GlobalModule", "MainConfig"]

@@ -143,12 +143,65 @@ async def test_unknown_revision_is_rejected(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_existing_baseline_upgrades_preserving_storage_data(tmp_path: Path):
+    migrations = tmp_path / "baseline-migrations"
+    versions = migrations / "versions"
+    versions.mkdir(parents=True)
+    (migrations / "env.py").write_text(
+        """
+from alembic import context
+from appdaemon.storage import metadata
+def run_migrations(connection):
+    context.configure(connection=connection, target_metadata=metadata, render_as_batch=True)
+    with context.begin_transaction():
+        context.run_migrations()
+run_migrations(context.config.attributes["connection"])
+""",
+        encoding="utf-8",
+    )
+    (versions / "0001_baseline.py").write_text(
+        """
+revision = "0001_baseline"
+down_revision = None
+branch_labels = None
+depends_on = None
+def upgrade():
+    import sqlalchemy as sa
+    from alembic import op
+    op.create_table("review_item", sa.Column("id", sa.Integer(), primary_key=True),
+                    sa.Column("name", sa.String(), nullable=False))
+def downgrade():
+    pass
+""",
+        encoding="utf-8",
+    )
+    old = Storage(tmp_path, migration_directory=migrations)
+    await old.initialize()
+    with sqlite3.connect(old.database_path) as connection:
+        connection.execute("INSERT INTO review_item (name) VALUES ('preserved')")
+    await old.dispose()
+
+    upgraded = Storage(tmp_path)
+    await upgraded.initialize()
+    with sqlite3.connect(upgraded.database_path) as connection:
+        names = connection.execute("SELECT name FROM review_item").fetchall()
+        revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        auth_tables = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'auth_%' ORDER BY name"
+        ).fetchall()
+    assert names == [("preserved",)]
+    assert revision == "0002_authentication"
+    assert len(auth_tables) == 8
+    await upgraded.dispose()
+
+
+@pytest.mark.asyncio
 async def test_initial_revision_is_recorded(tmp_path: Path):
     storage = Storage(tmp_path)
     await storage.initialize()
     with sqlite3.connect(storage.database_path) as connection:
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert revision == "0001_baseline"
+    assert revision == "0002_authentication"
     await storage.dispose()
 
 
@@ -400,7 +453,7 @@ def test_separate_processes_initialize_fresh_database_without_conflicts(tmp_path
     assert all(returncode == 0 for returncode, _, _ in results), results
     with sqlite3.connect(tmp_path / ".storage" / "appdaemon.db") as connection:
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert revision == "0001_baseline"
+    assert revision == "0002_authentication"
 
 
 def test_separate_processes_upgrade_existing_database_once(tmp_path: Path):
@@ -510,4 +563,4 @@ def test_absolute_database_path_is_locked_across_config_directories(tmp_path: Pa
     assert all(returncode == 0 for returncode, _, _ in results), results
     with sqlite3.connect(database) as connection:
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert revision == "0001_baseline"
+    assert revision == "0002_authentication"

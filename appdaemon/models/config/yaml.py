@@ -8,7 +8,7 @@ from appdaemon import utils
 from appdaemon.extensions import ExtensionConfig
 from appdaemon.models.config.misc import StorageConfig
 
-from .appdaemon import AppDaemonConfig
+from .appdaemon import AppDaemonConfig, AuthConfig
 from .dashboard import DashboardConfig
 from .http import HTTPConfig
 from .log import AppDaemonFullLogConfig
@@ -17,6 +17,7 @@ from .misc import AppDaemonCLIKwargs
 
 class MainConfig(BaseModel):
     appdaemon: AppDaemonConfig
+    auth: AuthConfig = Field(default_factory=AuthConfig)
     storage: StorageConfig | None = None
     extensions: dict[str, ExtensionConfig] = Field(default_factory=dict)
     hadashboard: DashboardConfig | None = None

@@ -20,6 +20,7 @@ from .sequences import Sequences
 from .services import Services
 from .state import State
 from .storage import Storage
+from .auth import AuthManager
 from .thread_async import ThreadAsync
 from .threads import Threading
 from .utility_loop import Utility
@@ -118,6 +119,7 @@ class AppDaemon:
         exit_stack: ExitStack | None = None,
         extension_config: dict[str, Any] | None = None,
         storage_config: "StorageConfig | None" = None,
+        auth_config: "Any | None" = None,
     ) -> None:
         self.logging = logging
         self.loop = loop
@@ -130,6 +132,11 @@ class AppDaemon:
         self.stop_event = asyncio.Event()
         storage_url = getattr(storage_config, "url", None) if storage_config is not None else None
         self.storage = Storage(self.config_dir, storage_url, logger=self.logging.get_child("storage"))
+        self.auth = AuthManager(
+            self,
+            config=auth_config,
+            logger=self.logging.get_child("auth"),
+        )
 
         self.global_vars: Any = {}
         self.main_thread_id = threading.current_thread().ident
@@ -388,7 +395,13 @@ class AppDaemon:
 
     async def initialize(self) -> None:
         """Initialize persistence before normal subsystems begin execution."""
-        await self.storage.initialize()
+        try:
+            await self.storage.initialize()
+            await self.auth.initialize()
+        except Exception:
+            await self.auth.dispose()
+            await self.storage.dispose()
+            raise
 
     async def stop(self) -> None:
         """Stop AppDaemon by calling the stop method of the subsystems.

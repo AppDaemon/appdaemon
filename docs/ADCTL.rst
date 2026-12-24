@@ -22,6 +22,25 @@ specified with ``--namespace`` or as a namespace/entity pair:
    adctl state get --namespace default sensor.temperature
    adctl state get default/sensor.temperature
 
+Offline authentication commands
+--------------------------------
+
+Phase 1 authentication management is available only while the AppDaemon
+instance is stopped:
+
+.. code-block:: console
+
+   adctl --offline --config-dir /path/to/conf auth status
+   adctl --offline --config-dir /path/to/conf auth password-policy
+   adctl --offline --config-dir /path/to/conf auth bootstrap
+   adctl --offline --config-dir /path/to/conf auth reset-password admin
+
+Bootstrap prompts securely for a password and confirmation. Use ``--force`` on
+bootstrap or password recovery to bypass strength requirements only; an
+password is still required to be non-empty and within the technical input-size
+limit. The commands report that managed external authentication is not active
+yet: HTTP and stream authentication are unchanged in Phase 1.
+
 Connection settings
 -------------------
 
@@ -72,7 +91,9 @@ segments; do not put credentials in the URL.
 Global options
 --------------
 
-Options are global and normally go before the command:
+Options are global and may be placed anywhere in the command line, including
+after subcommands. For example, ``adctl state list --json`` and
+``adctl --json state list`` are equivalent:
 
 * ``--url URL``: connect to this AppDaemon server.
 * ``--profile NAME``: select a saved connection profile.

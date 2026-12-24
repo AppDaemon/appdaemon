@@ -519,6 +519,13 @@ class Logging(metaclass=Singleton):
         """
         return self.config["diag_log"]["logger"]
 
+    def get_audit(self) -> Logger:
+        """Return the dedicated audit logger, or the main logger for default routing."""
+        audit = self.config.get("audit_log")
+        if audit is not None:
+            return audit["logger"]
+        return self.get_logger()
+
     def get_filename(self, log: str):
         return self.config[log]["filename"]
 

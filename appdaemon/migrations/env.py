@@ -2,6 +2,7 @@ from alembic import context
 from sqlalchemy import create_engine
 
 from appdaemon.storage import metadata
+import appdaemon.auth as _auth_models  # noqa: F401 - register declarative models
 
 
 config = context.config

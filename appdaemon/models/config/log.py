@@ -10,6 +10,7 @@ SYSTEM_LOG_NAME_MAP = {
     "error_log": 'Error',
     "access_log": 'Access',
     "diag_log": 'Diag',
+    "audit_log": "audit_log",
 }
 
 

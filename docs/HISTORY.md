@@ -4,6 +4,10 @@
 
 **Features**
 
+- Added the AppDaemon 5 authentication and authorization Phase 1 foundation:
+  database models and migrations, capabilities and the Administrators group,
+  Argon2id passwords, access tokens, interactive sessions, audit events, and
+  offline `adctl auth` provisioning and recovery commands.
 - Added Extension Framework
 - Added versioning to the admin stream
 - Added database-backed core storage with SQLite, Alembic migrations and configuration-directory portability

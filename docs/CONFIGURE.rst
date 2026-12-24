@@ -121,6 +121,40 @@ absolute deployment paths require separate migration arrangements.
 
 ``.storage`` is normally unsuitable for source control and is included in complete configuration backups.
 
+Authentication foundation
+=========================
+
+AppDaemon 5 Phase 1 provides database-backed users, capabilities, capability
+groups, access tokens, interactive sessions, password hashing and audit events.
+This infrastructure is not yet enforced by HTTP or stream authentication.
+Existing anonymous and shared-password behavior remains unchanged.
+
+The default authentication configuration is:
+
+.. code:: yaml
+
+    auth:
+      mode: legacy
+      allow_legacy_password: false
+      password_policy:
+        enabled: true
+        min_length: 15
+        max_length: 128
+        reject_common_passwords: true
+      session_idle_timeout: 1800
+      session_max_lifetime: 86400
+
+Set ``session_idle_timeout`` or ``session_max_lifetime`` to ``0`` to disable
+that timeout. Negative values are invalid. A password is never stored in
+plaintext; managed passwords use independently salted Argon2id hashes.
+Password policy is independent of credential safety, and an authorized
+administrator may use ``--force`` for an individual password operation.
+
+An explicitly configured managed mode is rejected by Phase 1 startup. Managed
+authentication will be activated in a later phase. Use ``adctl --offline``
+commands to inspect status and provision or recover the initial administrator
+while AppDaemon is stopped.
+
 .. _appdaemon:
 
 appdaemon

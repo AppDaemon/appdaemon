@@ -446,6 +446,7 @@ class ADMain:
                 self._cleanup_stack,
                 extension_config=self.model.extensions,
                 storage_config=self.model.storage,
+                auth_config=self.model.auth,
             )
             self.loop.run_until_complete(self.AD.initialize())
             self.AD.app_management.dependency_manager = self.dep_manager
