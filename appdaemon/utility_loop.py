@@ -165,17 +165,20 @@ class Utility:
         # Setup
         await self._init_stats()
 
-        # Start the web server
-        if self.AD.http is not None and not self.AD.http.has_been_started:
-            http_start_event = self.AD.exit_stack.enter_context(self.AD.http)
-            await http_start_event.wait()
-
         # Wait for all plugins to initialize
         await self.AD.plugins.wait_for_plugins()
 
         if self.AD.stopping:
             self.logger.debug("AppDaemon already stopping before starting utility loop")
             return
+
+        # Activate extensions and commit their routes before AppRunner.setup() freezes the aiohttp router.
+        await self.AD.extensions.activate_all()
+
+        # Start the web server after extension routes have been registered.
+        if self.AD.http is not None and not self.AD.http.has_been_started:
+            http_start_event = self.AD.exit_stack.enter_context(self.AD.http)
+            await http_start_event.wait()
 
         await self._register_services()
 

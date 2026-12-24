@@ -22,6 +22,7 @@ from .state import State
 from .thread_async import ThreadAsync
 from .threads import Threading
 from .utility_loop import Utility
+from .extensions import ExtensionManager
 
 if TYPE_CHECKING:
     from .http import HTTP
@@ -95,6 +96,7 @@ class AppDaemon:
     threading: Threading
     thread_async: ThreadAsync
     utility: Utility
+    extensions: ExtensionManager
 
     admin_loop: "AdminLoop | None" = None
     http: "HTTP | None" = None
@@ -111,6 +113,7 @@ class AppDaemon:
         loop: AbstractEventLoop,
         ad_config_model: AppDaemonConfig,
         exit_stack: ExitStack | None = None,
+        extension_config: dict[str, Any] | None = None,
     ) -> None:
         self.logging = logging
         self.loop = loop
@@ -163,6 +166,7 @@ class AppDaemon:
         self.executor = ThreadPoolExecutor(max_workers=self.threadpool_workers)
         self.utility = Utility(self)
         self.plugins = PluginManagement(self, self.config.plugins)
+        self.extensions = ExtensionManager(self, extension_config)
 
     #
     # Property definitions
@@ -393,6 +397,12 @@ class AppDaemon:
 
         self._shutdown_logger.info("Stopping AppDaemon")
         self.stopping = True
+
+        if hasattr(self, "extensions"):
+            try:
+                await asyncio.wait_for(self.extensions.stop(), timeout=10)
+            except asyncio.TimeoutError:
+                self._shutdown_logger.warning("Timed out stopping extensions, continuing shutdown")
 
         # Subsystems are able to create tasks during their stop methods
         if self.apps_enabled:

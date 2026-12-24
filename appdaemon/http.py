@@ -520,6 +520,13 @@ class HTTP:
         return web.json_response({"state": {"status": "active"}}, dumps=convert_json)
 
     @securedata
+    async def get_extensions(self, request):
+        manager = getattr(self.AD, "extensions", None)
+        if manager is None:
+            return web.json_response({"extensions": []}, dumps=convert_json)
+        return web.json_response({"extensions": manager.public_registry()}, dumps=convert_json)
+
+    @securedata
     async def get_entity(self, request):
         namespace = None
         entity_id = None
@@ -773,6 +780,7 @@ class HTTP:
         self.app.router.add_get("/api/appdaemon/state/", self.get_namespaces)
         self.app.router.add_get("/api/appdaemon/state", self.get_state)
         self.app.router.add_get("/api/appdaemon/logs", self.get_logs)
+        self.app.router.add_get("/api/appdaemon/extensions", self.get_extensions)
         self.app.router.add_post("/api/appdaemon/{endpoint}", self.call_app_endpoint)
         self.app.router.add_get("/api/appdaemon/{endpoint}", self.call_app_endpoint)
         self.app.router.add_get("/api/appdaemon", self.get_ad)
@@ -998,7 +1006,7 @@ class HTTP:
 
             if request.method == "POST":
                 try:
-                    args = await request.json() if request.can_read_body else null
+                    args = await request.json() if request.can_read_body else None
                 except json.decoder.JSONDecodeError:
                     return self.get_response(request, 400, "JSON Decode Error")
             else:

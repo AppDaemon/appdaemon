@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "appdaemon-extension-example"
+version = "0.1.0"
+description = "Reference AppDaemon extension package"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.9"]
+
+[project.entry-points."appdaemon.extensions"]
+example = "appdaemon_extension_example:extension"
+
+[tool.setuptools.package-data]
+"appdaemon_extension_example" = ["manifest.toml", "dist/*", "dist/assets/*"]

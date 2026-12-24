@@ -26,6 +26,10 @@ var/
 .installed.cfg
 *.egg
 
+# Generated distribution directories, with source exceptions for the reference extension
+!examples/extension/src/appdaemon_extension_example/dist/
+!examples/extension/src/appdaemon_extension_example/dist/**
+
 # PyInstaller
 #  Usually these files are written by a python script from a template
 #  before PyInstaller builds the exe, so as to inject date/other infos into it.

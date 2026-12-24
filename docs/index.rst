@@ -74,6 +74,7 @@ Contents:
    DASHBOARD_CREATION
    WIDGETDEV
    DEV
+   EXTENSIONS
    internals/index
    TESTING
    REST_STREAM_API

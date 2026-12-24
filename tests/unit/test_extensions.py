@@ -1,0 +1,910 @@
+import json
+import logging
+from importlib.metadata import EntryPoint, PackagePath
+from pathlib import Path
+from typing import ClassVar
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from appdaemon.extensions import (
+    ExtensionConfig,
+    ExtensionContext,
+    ExtensionManager,
+    ExtensionRecord,
+    PendingHTTPRoute,
+)
+from appdaemon.http import HTTP
+
+
+@pytest.mark.asyncio
+async def test_extension_lifecycle_logging(monkeypatch, tmp_path, caplog):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    ad.http.app = web.Application()
+    manager = make_manager(ad, [])
+    manager.extension_config = {
+        "enabled": ExtensionConfig(enabled=True, password="config-secret"),
+        "broken": ExtensionConfig(enabled=True),
+    }
+
+    class Extension:
+        async def initialize(self, context):
+            async def status(request):
+                return web.Response()
+
+            context.register_http_endpoint("GET", "/enabled/status", status, auth="none")
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    class TestEntry:
+        def __init__(self, name, manifest, extension=None):
+            self.name = name
+            self.module = name
+            self.value = f"{name}:extension"
+            self.dist = FakeDistribution(tmp_path / name)
+            self.extension = extension
+            package = self.dist.root / name
+            package.mkdir(parents=True)
+            (package / "manifest.toml").write_text(manifest, encoding="utf-8")
+            if name == "enabled":
+                (package / "dist").mkdir()
+                (package / "dist" / "index.html").write_text("ok", encoding="utf-8")
+
+        def load(self):
+            assert self.extension is not None, "Inactive extension was loaded"
+            return self.extension
+
+    entries = [
+        TestEntry(
+            "enabled",
+            '[extension]\nid="enabled"\nmanifest_version=1\n'
+            '[web]\npath="/enabled"\ndirectory="dist"\n',
+            Extension(),
+        ),
+        TestEntry("disabled", '[extension]\nid="disabled"\nmanifest_version=1\n'),
+        TestEntry(
+            "incompatible",
+            '[extension]\nid="incompatible"\nmanifest_version=1\ncompatible_appdaemon=">=999"\n',
+        ),
+        TestEntry("broken", '[extension]\nid="broken"\nmanifest_version=99\n'),
+    ]
+    monkeypatch.setattr("appdaemon.extensions.importlib.metadata.entry_points", lambda **kwargs: entries)
+    caplog.set_level(logging.DEBUG, logger=manager.logger.name)
+
+    manager._discover()
+    await manager.activate_all()
+    await manager.stop()
+
+    messages = [(record.levelno, record.getMessage()) for record in caplog.records]
+    assert (logging.INFO, "Discovered AppDaemon extension enabled 0.1.0") in messages
+    assert (logging.INFO, "Discovered AppDaemon extension disabled 0.1.0") in messages
+    assert (logging.INFO, "AppDaemon extension disabled is disabled") in messages
+    assert (logging.INFO, "Initializing AppDaemon extension enabled") in messages
+    assert (logging.INFO, "Activated AppDaemon extension enabled 0.1.0 at /enabled") in messages
+    assert (logging.INFO, "Stopping AppDaemon extension enabled") in messages
+    assert (logging.INFO, "AppDaemon extensions: 4 discovered, 1 active, 1 disabled, 2 failed") in messages
+    assert any(level == logging.WARNING and "incompatible" in message for level, message in messages)
+    assert any(level == logging.ERROR and "broken" in message for level, message in messages)
+    assert any(level == logging.DEBUG and "manifest" in message.lower() for level, message in messages)
+    assert any(level == logging.DEBUG and "route" in message.lower() for level, message in messages)
+    assert "config-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_extension_failure_logs_do_not_expose_config(monkeypatch, tmp_path, caplog):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    manager = make_manager(ad, [])
+
+    class Extension:
+        async def initialize(self, context):
+            def cleanup():
+                raise RuntimeError("callback-secret")
+
+            context.add_cleanup(cleanup)
+            raise RuntimeError(context.config["password"])
+
+        async def stop(self):
+            raise RuntimeError("cleanup-secret")
+
+    class Entry:
+        @staticmethod
+        def load():
+            return Extension()
+
+    record = ExtensionRecord(id="test", name="Test", version="1", status="discovered", entry_point=Entry())
+    manager.records = {"test": record}
+    manager.extension_config = {"test": ExtensionConfig(enabled=True, password="config-secret")}
+    caplog.set_level(logging.DEBUG)
+
+    await manager.activate_all()
+
+    assert record.status == "failed"
+    assert any(item.levelno == logging.ERROR and "test" in item.getMessage() for item in caplog.records)
+    assert "during initialization (RuntimeError)" in caplog.text
+    assert "config-secret" not in caplog.text
+    assert "cleanup-secret" not in caplog.text
+    assert "callback-secret" not in caplog.text
+    assert "1 discovered, 0 active, 0 disabled, 1 failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_extension_empty_startup_summary(monkeypatch, tmp_path, caplog):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    monkeypatch.setattr("appdaemon.extensions.importlib.metadata.entry_points", lambda **kwargs: [])
+    caplog.set_level(logging.INFO, logger=manager.logger.name)
+
+    manager._discover()
+    await manager.activate_all()
+
+    assert "0 discovered, 0 active, 0 disabled, 0 failed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_missing_configured_extension_warning(monkeypatch, tmp_path, caplog, enabled):
+    ad = fake_ad(tmp_path)
+    monkeypatch.setattr("appdaemon.extensions.importlib.metadata.entry_points", lambda **kwargs: [])
+    caplog.set_level(logging.WARNING, logger="_extensions")
+
+    manager = ExtensionManager(ad, {"missing_extension": {"enabled": enabled, "password": "secret-value"}})
+    await manager.activate_all()
+
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    if enabled:
+        assert len(warnings) == 1
+        assert "missing_extension" in warnings[0]
+        assert "discover" in warnings[0].lower()
+    else:
+        assert warnings == []
+    assert "secret-value" not in caplog.text
+    assert manager.records == {}
+
+
+def test_discovered_incompatible_extension_is_not_reported_missing(monkeypatch, tmp_path, caplog):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    manager.extension_config = {
+        "installed": ExtensionConfig(enabled=True),
+        "missing_a": ExtensionConfig(enabled=True),
+        "missing_b": ExtensionConfig(enabled=True),
+        "missing_disabled": ExtensionConfig(enabled=False),
+    }
+
+    class TestEntry:
+        name = "installed"
+        value = "installed:extension"
+        dist = FakeDistribution(tmp_path)
+
+    monkeypatch.setattr("appdaemon.extensions.importlib.metadata.entry_points", lambda **kwargs: [TestEntry()])
+    monkeypatch.setattr(
+        manager,
+        "_discover_entry_point",
+        lambda ep: ExtensionRecord(id="installed", name="Installed", version="1", status="incompatible"),
+    )
+    caplog.set_level(logging.WARNING, logger=manager.logger.name)
+
+    manager._discover()
+
+    assert "installed" in manager.records
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert "missing_a" in warnings[0]
+    assert "missing_b" in warnings[1]
+    assert all("installed" not in message and "missing_disabled" not in message for message in warnings)
+
+
+@pytest.mark.asyncio
+async def test_extension_summary_uses_appdaemon_main_log(monkeypatch, tmp_path, make_logging, capsys):
+    ad = fake_ad(tmp_path)
+    ad.module_debug = type("ModuleDebug", (), {"root": {}})()
+    ad.loglevel = "INFO"
+    ad.sched = None
+    ad.logging = make_logging({"main_log": {"filename": "STDOUT"}})
+    ad.logging.AD = ad
+    monkeypatch.setattr("appdaemon.extensions.importlib.metadata.entry_points", lambda **kwargs: [])
+
+    manager = ExtensionManager(ad)
+    await manager.activate_all()
+
+    assert "AppDaemon extensions: 0 discovered, 0 active, 0 disabled, 0 failed" in capsys.readouterr().out
+
+
+class FakeMetadata(dict):
+    def get(self, key, default=None):
+        return super().get(key, default)
+
+
+class FakeDistribution:
+    def __init__(self, root: Path, files: list[str] | None = None, direct_url: dict | None = None):
+        self.root = root
+        self.files = [PackagePath(path) for path in (files or [])]
+        self.metadata = FakeMetadata(
+            {
+                "Name": "appdaemon-extension-test",
+                "Summary": "Test extension",
+            }
+        )
+        self.version = "0.1.0"
+        self._direct_url = direct_url
+
+    def locate_file(self, path):
+        return self.root / str(path)
+
+    def read_text(self, filename):
+        if filename == "direct_url.json" and self._direct_url is not None:
+            return json.dumps(self._direct_url)
+        return None
+
+
+def fake_ad(tmp_path):
+    class FakeLogging:
+        def get_child(self, name):
+            return logging.getLogger(name)
+
+    class FakeHTTP:
+        async def is_authorized(self, request):
+            return True
+
+    class FakeAD:
+        loop = None
+        config_dir = tmp_path
+        http = FakeHTTP()
+        logging = FakeLogging()
+
+    return FakeAD()
+
+
+def make_manager(ad, entry_points):
+    manager = ExtensionManager.__new__(ExtensionManager)
+    manager.ad = ad
+    import logging
+
+    manager.logger = logging.getLogger("extensions-test")
+    manager.records = {}
+    manager.active_instances = {}
+    manager.active_contexts = {}
+    manager.extension_config = {}
+    manager.pending_static_handlers = {}
+    manager.committed_routes = {}
+    return manager
+
+
+def test_editable_direct_url_manifest_fallback_without_import(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    source_root = tmp_path / "source"
+    package_dir = source_root / "src" / "appdaemon_extension_test"
+    package_dir.mkdir(parents=True)
+    (package_dir / "manifest.toml").write_text(
+        '[extension]\nid="test"\nmanifest_version=1\n',
+        encoding="utf-8",
+    )
+    dist = FakeDistribution(
+        source_root,
+        files=[],
+        direct_url={"url": source_root.as_uri(), "dir_info": {"editable": True}},
+    )
+    ep = EntryPoint("test", "appdaemon_extension_test:extension", "appdaemon.extensions")._for(dist)
+
+    located = manager._locate_manifest(ep)
+
+    assert located == (package_dir / "manifest.toml").resolve()
+
+
+def test_manifest_validation_rejects_directory_traversal(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    package_root = tmp_path / "test-package"
+    asset_root = package_root / "dist"
+    asset_root.mkdir(parents=True)
+    (asset_root / "index.html").write_text("ok", encoding="utf-8")
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="0.1.0",
+        status="discovered",
+        package_root=package_root,
+    )
+    from appdaemon.extensions import ExtensionManifest, WebManifest
+
+    record.manifest = ExtensionManifest(
+        id="test",
+        manifest_version=1,
+        web=WebManifest(path="/test", directory="../outside"),
+    )
+
+    with pytest.raises(ValueError, match="escapes"):
+        manager._validate_manifest(record)
+
+
+def test_extension_context_requires_explicit_endpoint_auth(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").new_event_loop()
+    record = ExtensionRecord(id="test", name="Test", version="0.1.0", status="active")
+    context = ExtensionContext(
+        ad,
+        record,
+        ExtensionConfig(enabled=True),
+        ad.http,
+        tmp_path / "extensions" / "test",
+    )
+
+    with pytest.raises(ValueError, match="require auth"):
+        context.register_http_endpoint("GET", "/test", lambda request: None)
+
+    ad.loop.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["/test", "/nested/web"])
+async def test_extension_static_and_authenticated_endpoint_commit(tmp_path, namespace):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    ad.http.app = web.Application()
+
+    package_root = tmp_path / "package"
+    assets = package_root / "dist"
+    assets.mkdir(parents=True)
+    (assets / "index.html").write_text("<h1>Example</h1>", encoding="utf-8")
+    (assets / "assets").mkdir()
+    (assets / "assets" / "style.css").write_text("h1 { color: red; }", encoding="utf-8")
+    (assets / "assets" / "script.js").write_text("console.log('example');", encoding="utf-8")
+
+    from appdaemon.extensions import ExtensionManifest, WebManifest
+
+    class TestEntryPoint:
+        value = "test:extension"
+
+        @staticmethod
+        def load():
+            class Extension:
+                async def initialize(self, context):
+                    async def status(request):
+                        return web.json_response({"status": "active"})
+
+                    context.register_http_endpoint(
+                        "GET",
+                        f"{namespace}/api/status",
+                        status,
+                        auth="appdaemon",
+                        name="test_status",
+                    )
+
+                async def start(self):
+                    return None
+
+                async def stop(self):
+                    return None
+
+            return Extension()
+
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="0.1.0",
+        status="discovered",
+        web_entrypoint=namespace,
+        manifest=ExtensionManifest(
+            id="test",
+            manifest_version=1,
+            web=WebManifest(path=namespace, directory="dist", entrypoint="index.html", spa=False, auth="appdaemon"),
+        ),
+        entry_point=TestEntryPoint(),
+        package_root=package_root,
+    )
+
+    manager = make_manager(ad, [])
+    manager.extension_config = {"test": ExtensionConfig(enabled=True)}
+    manager.records = {"test": record}
+    await manager._activate(record)
+
+    assert record.status == "active"
+    client = TestClient(TestServer(ad.http.app))
+    await client.start_server()
+    try:
+        response = await client.get(f"{namespace}?item=one&item=two&name=hello%20world", allow_redirects=False)
+        assert response.status == 302
+        assert response.headers["Location"] == f"{namespace}/?item=one&item=two&name=hello%20world"
+
+        response = await client.get(namespace)
+        assert response.status == 200
+        assert response.url.path == f"{namespace}/"
+        assert "Example" in await response.text()
+
+        response = await client.get(f"{namespace}/", allow_redirects=False)
+        assert response.status == 200
+        assert "Example" in await response.text()
+
+        response = await client.get(f"{namespace}/assets/style.css", allow_redirects=False)
+        assert response.status == 200
+        assert "color" in await response.text()
+
+        response = await client.get(f"{namespace}/assets/script.js", allow_redirects=False)
+        assert response.status == 200
+        assert "example" in await response.text()
+
+        response = await client.get(f"{namespace}/api/status", allow_redirects=False)
+        assert response.status == 200
+        assert await response.json() == {"status": "active"}
+
+        async def unauthorized(request):
+            return False
+
+        ad.http.is_authorized = unauthorized
+        assert (await client.get(namespace, allow_redirects=False)).status == 401
+        record.status = "failed"
+        assert (await client.get(namespace, allow_redirects=False)).status == 404
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_extension_identifiers_are_rejected(monkeypatch, tmp_path, caplog):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+
+    class FakeDist:
+        metadata: ClassVar[dict[str, str]] = {"Name": "duplicate-package"}
+
+    class FakeEntry:
+        def __init__(self, value):
+            self.value = value
+            self.name = "duplicate"
+            self.dist = FakeDist()
+
+    eps = [FakeEntry("package_a:extension"), FakeEntry("package_b:extension")]
+    monkeypatch.setattr(
+        "appdaemon.extensions.importlib.metadata.entry_points",
+        lambda **kwargs: eps,
+    )
+
+    calls = iter(
+        [
+            ExtensionRecord(id="duplicate", name="A", version="1", status="discovered", distribution="A"),
+            ExtensionRecord(id="duplicate", name="B", version="1", status="discovered", distribution="B"),
+        ]
+    )
+    monkeypatch.setattr(manager, "_discover_entry_point", lambda ep: next(calls))
+
+    caplog.set_level(logging.INFO, logger=manager.logger.name)
+    manager._discover()
+    await manager.activate_all()
+
+    assert set(manager.records) == {"duplicate"}
+    assert manager.records["duplicate"].status == "failed"
+    assert "Duplicate" in manager.records["duplicate"].error
+    assert "2 discovered, 0 active, 0 disabled, 2 failed" in caplog.text
+
+
+def test_duplicate_manifest_schema_version_is_rejected(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    package_root = tmp_path / "package"
+    package_root.mkdir()
+    manifest = package_root / "manifest.toml"
+    manifest.write_text('[extension]\nid="test"\nmanifest_version=2\n', encoding="utf-8")
+
+    dist = FakeDistribution(package_root, ["package/manifest.toml"])
+    ep = EntryPoint("test", "test:extension", "appdaemon.extensions")._for(dist)
+
+    # Patch manifest lookup to the real temporary file while avoiding package import.
+    monkeypatch = __import__("pytest").MonkeyPatch()
+    monkeypatch.setattr(manager, "_locate_manifest", lambda _: manifest)
+    try:
+        with pytest.raises(ValueError, match="Unsupported manifest"):
+            manager._discover_entry_point(ep)
+    finally:
+        monkeypatch.undo()
+
+
+def test_appdaemon_version_incompatibility(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="1",
+        status="discovered",
+        package_root=tmp_path,
+        manifest=__import__("appdaemon.extensions", fromlist=["ExtensionManifest"]).ExtensionManifest(
+            id="test",
+            manifest_version=1,
+            compatible_appdaemon=">=99",
+        ),
+    )
+
+    with pytest.raises(ValueError, match="requires AppDaemon"):
+        manager._validate_manifest(record)
+
+
+def test_missing_asset_directory_is_rejected(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="1",
+        status="discovered",
+        package_root=tmp_path,
+        manifest=__import__("appdaemon.extensions", fromlist=["ExtensionManifest"]).ExtensionManifest(
+            id="test",
+            manifest_version=1,
+            web=__import__("appdaemon.extensions", fromlist=["WebManifest"]).WebManifest(
+                path="/test",
+                directory="missing",
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Missing extension web asset"):
+        manager._validate_manifest(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["initialize", "start"])
+async def test_lifecycle_failure_runs_stop_cleanup_and_cancels_tasks(tmp_path, phase):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+
+    events = []
+
+    class Entry:
+        value = "test:extension"
+
+        def load(self):
+            class Extension:
+                async def initialize(self, context):
+                    events.append("initialize")
+                    context.add_cleanup(lambda: events.append("cleanup"))
+                    context.create_task(__import__("asyncio").sleep(60), name="extension-owned")
+                    if phase == "initialize":
+                        raise RuntimeError("initialize failed")
+
+                async def start(self):
+                    events.append("start")
+                    if phase == "start":
+                        raise RuntimeError("start failed")
+
+                async def stop(self):
+                    events.append("stop")
+
+            return Extension()
+
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="1",
+        status="discovered",
+        entry_point=Entry(),
+    )
+    manager = make_manager(ad, [])
+    manager.extension_config = {"test": ExtensionConfig(enabled=True)}
+    await manager._activate(record)
+
+    assert record.status == "failed"
+    assert "stop" in events
+    assert "cleanup" in events
+    assert not manager.active_instances
+    assert not manager.active_contexts
+
+
+@pytest.mark.asyncio
+async def test_reverse_order_lifecycle_shutdown(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    manager = make_manager(ad, [])
+    events = []
+
+    class Extension:
+        def __init__(self, name):
+            self.name = name
+
+        async def stop(self):
+            events.append(self.name)
+
+    manager.active_instances = {"first": Extension("first"), "second": Extension("second")}
+    manager.active_contexts = {
+        "first": ExtensionContext(ad, ExtensionRecord(id="first", name="First", version="1", status="active"), ExtensionConfig(), ad.http, tmp_path),
+        "second": ExtensionContext(ad, ExtensionRecord(id="second", name="Second", version="1", status="active"), ExtensionConfig(), ad.http, tmp_path),
+    }
+    manager.records = {
+        "first": ExtensionRecord(id="first", name="First", version="1", status="active"),
+        "second": ExtensionRecord(id="second", name="Second", version="1", status="active"),
+    }
+
+    await manager.stop()
+
+    assert events == ["second", "first"]
+
+
+def test_missing_http_configuration_rejects_web_extension(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.http = None
+    manager = make_manager(ad, [])
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="1",
+        status="discovered",
+        package_root=tmp_path,
+    )
+
+    with pytest.raises(RuntimeError, match="require AppDaemon HTTP"):
+        manager._commit_static_and_http_routes(
+            record,
+            [PendingHTTPRoute("GET", "/test", lambda request: None, "none")],
+            [],
+        )
+
+
+def test_overlapping_extension_namespaces_are_rejected(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    manager.records = {
+        "other": ExtensionRecord(
+            id="other",
+            name="Other",
+            version="1",
+            status="active",
+            manifest=__import__("appdaemon.extensions", fromlist=["ExtensionManifest"]).ExtensionManifest(
+                id="other",
+                manifest_version=1,
+                web=__import__("appdaemon.extensions", fromlist=["WebManifest"]).WebManifest(
+                    path="/test",
+                    directory="dist",
+                ),
+            ),
+        )
+    }
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="1",
+        status="discovered",
+        manifest=__import__("appdaemon.extensions", fromlist=["ExtensionManifest"]).ExtensionManifest(
+            id="test",
+            manifest_version=1,
+            web=__import__("appdaemon.extensions", fromlist=["WebManifest"]).WebManifest(
+                path="/test/nested",
+                directory="dist",
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="overlaps"):
+        manager._validate_namespace_ownership(
+            record,
+            [PendingHTTPRoute("GET", "/test/nested", lambda request: None, "none")],
+            [],
+        )
+
+
+def test_persistent_data_directory_is_not_created(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").new_event_loop()
+    record = ExtensionRecord(id="test", name="Test", version="1", status="active")
+    context = ExtensionContext(ad, record, ExtensionConfig(enabled=True), ad.http, tmp_path / "extensions" / "test")
+
+    assert context.data_dir == tmp_path / "extensions" / "test"
+    assert not context.data_dir.exists()
+    ad.loop.close()
+
+
+@pytest.mark.asyncio
+async def test_registry_api_requires_appdaemon_authentication(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    manager = make_manager(ad, [])
+    manager.records = {
+        "test": ExtensionRecord(id="test", name="Test", version="1", status="active")
+    }
+    ad.extensions = manager
+
+    class RegistryHTTP:
+        AD = ad
+
+        async def is_authorized(self, request):
+            return request.authorized
+
+        def get_response(self, request, code, error):
+            return web.Response(status=code, text=error)
+
+    fake_http = RegistryHTTP()
+    authorized_request = type("Request", (), {"authorized": True})()
+    unauthorized_request = type("Request", (), {"authorized": False})()
+
+    authorized = await HTTP.get_extensions(fake_http, authorized_request)
+    unauthorized = await HTTP.get_extensions(fake_http, unauthorized_request)
+
+    assert authorized.status == 200
+    assert b'"id": "test"' in authorized.body
+    assert unauthorized.status == 401
+
+
+@pytest.mark.asyncio
+async def test_authenticated_and_unauthenticated_executable_endpoints(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    ad.http.app = web.Application()
+    ad.http.authorized = False
+
+    async def is_authorized(request):
+        return ad.http.authorized
+
+    ad.http.is_authorized = is_authorized
+    record = ExtensionRecord(
+        id="test",
+        name="Test",
+        version="1",
+        status="discovered",
+    )
+    manager = make_manager(ad, [])
+
+    async def authed(request):
+        return web.json_response({"kind": "authenticated"})
+
+    async def open_endpoint(request):
+        return web.json_response({"kind": "public"})
+
+    static_routes = []
+    executable_routes = [
+        PendingHTTPRoute("GET", "/extensions/test/secure", authed, "appdaemon", "secure"),
+        PendingHTTPRoute("GET", "/extensions/test/open", open_endpoint, "none", "open"),
+    ]
+    manager._commit_static_and_http_routes(record, static_routes, executable_routes)
+    record.status = "active"
+
+    client = TestClient(TestServer(ad.http.app))
+    await client.start_server()
+    try:
+        assert (await client.get("/extensions/test/secure")).status == 401
+        assert (await client.get("/extensions/test/open")).status == 200
+
+        ad.http.authorized = True
+        assert (await client.get("/extensions/test/secure")).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_extension_routes_return_not_found(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    ad.http.app = web.Application()
+    record = ExtensionRecord(id="test", name="Test", version="1", status="discovered")
+    manager = make_manager(ad, [])
+
+    async def handler(request):
+        return web.json_response({"inactive": True})
+
+    manager._commit_static_and_http_routes(
+        record,
+        [],
+        [PendingHTTPRoute("GET", "/extensions/test/status", handler, "none", "status")],
+    )
+    record.status = "failed"
+
+    client = TestClient(TestServer(ad.http.app))
+    await client.start_server()
+    try:
+        assert (await client.get("/extensions/test/status")).status == 404
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_timeout_marks_extension_failed(tmp_path, caplog):
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+
+    class Entry:
+        value = "slow:extension"
+
+        def load(self):
+            class Extension:
+                async def initialize(self, context):
+                    await __import__("asyncio").sleep(1)
+
+            return Extension()
+
+    record = ExtensionRecord(
+        id="slow",
+        name="Slow",
+        version="1",
+        status="discovered",
+        entry_point=Entry(),
+    )
+    manager = make_manager(ad, [])
+    manager.ACTIVATION_TIMEOUT = 0.01
+    caplog.set_level(logging.WARNING, logger=manager.logger.name)
+    await manager._activate(record)
+
+    assert record.status == "failed"
+    assert "timed out" in record.error.lower() or "cancelled" in record.error.lower()
+    assert "Timed out activating AppDaemon extension slow" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_extension_activation_waits_for_plugins_then_starts_http(tmp_path):
+    from appdaemon.utility_loop import Utility
+
+    ad = fake_ad(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    ad.stopping = False
+    order = []
+
+    ad.plugins = type(
+        "Plugins",
+        (),
+        {
+            "wait_for_plugins": staticmethod(
+                lambda: wait_for_plugins(order)
+            )
+        },
+    )()
+
+    async def wait_for_plugins(order):
+        await __import__("asyncio").sleep(0)
+        order.append("plugins")
+
+    ad.extensions = type(
+        "Extensions",
+        (),
+        {
+            "activate_all": staticmethod(
+                lambda: activate_all(order)
+            )
+        },
+    )()
+
+    async def activate_all(order):
+        order.append("extensions")
+
+    ad.http = type(
+        "HTTP",
+        (),
+        {
+            "has_been_started": False,
+        },
+    )()
+    ad.http.exit_context = None
+    event = __import__("asyncio").Event()
+    event.set()
+    ad.http.enter_context = None
+
+    ad.exit_stack = type(
+        "ExitStack",
+        (),
+        {
+            "enter_context": lambda self, http: event,
+        },
+    )()
+
+    utility = Utility.__new__(Utility)
+    utility.AD = ad
+    utility.logger = logging.getLogger("utility-test")
+    utility._init_stats = lambda: init_stats(order)
+    utility._register_services = lambda: register_services(order)
+    utility.record_progress = lambda: order.append("progress")
+    utility._init_stats = staticmethod(lambda: init_stats(order))
+    utility._register_services = staticmethod(lambda: register_services(order))
+
+    async def init_stats(order):
+        order.append("stats")
+
+    async def register_services(order):
+        order.append("services")
+
+    ad.apps_enabled = False
+    ad.sched = type("Scheduler", (), {"start": lambda self: order.append("scheduler")})()
+
+    await utility._init_loop()
+
+    assert order[:3] == ["stats", "plugins", "extensions"]

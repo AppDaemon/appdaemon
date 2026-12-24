@@ -439,7 +439,13 @@ class ADMain:
         """Context manager for the main run logic with exception handling."""
         try:
             # Initialize AppDaemon
-            self.AD = AppDaemon(self.logging, loop, self.model.appdaemon, self._cleanup_stack)
+            self.AD = AppDaemon(
+                self.logging,
+                loop,
+                self.model.appdaemon,
+                self._cleanup_stack,
+                extension_config=self.model.extensions,
+            )
             self.AD.app_management.dependency_manager = self.dep_manager
             exception_handler = functools.partial(ade.exception_handler, self.AD)
             self.loop.set_exception_handler(exception_handler)

@@ -1,0 +1,171 @@
+AppDaemon Extensions
+====================
+
+Extensions are independently distributed Python packages that add functionality to
+AppDaemon. They are distinct from apps and plugins:
+
+* Apps implement automation behavior.
+* Plugins connect AppDaemon to external systems.
+* Extensions add package-owned web assets or executable process functionality.
+
+Discovery and activation
+------------------------
+
+Install an extension with standard Python tooling such as ``pip`` or ``uv``. Extension
+packages declare an entry point:
+
+.. code-block:: toml
+
+   [project.entry-points."appdaemon.extensions"]
+   example = "appdaemon_extension_example:extension"
+
+AppDaemon discovers this entry point without loading its Python value. It resolves a
+package-relative ``manifest.toml`` using the installed distribution's file records.
+This also supports PEP 660 editable installs, where AppDaemon uses non-importing
+``direct_url.json`` metadata to locate source files.
+
+Installed extensions remain inactive until explicitly enabled:
+
+.. code-block:: yaml
+
+   extensions:
+     example:
+       enabled: true
+       example_setting: "value"
+
+Unknown extension-specific values are passed to the extension context unchanged.
+No persistent directory is created for disabled or stateless extensions.
+
+The AppDaemon main log reports discovery, disabled extensions, initialization,
+activation, shutdown and a startup summary at ``INFO`` level. The summary counts
+incompatible extensions and discovery failures as failed. Set the ``_extensions``
+module debug level to ``DEBUG`` for additional discovery, manifest and route
+registration details. Extension configuration values and exception messages are
+not included in framework log messages. An enabled extension that cannot be
+discovered produces a warning but does not prevent AppDaemon from starting.
+
+Manifest
+--------
+
+The manifest is package-owned and must not be modified in AppDaemon's configuration
+directory:
+
+.. code-block:: toml
+
+   [extension]
+   id = "example"
+   name = "Example Extension"
+   description = "Reference AppDaemon extension"
+   manifest_version = 1
+   compatible_appdaemon = ">=4.6.0"
+
+   [web]
+   path = "/example"
+   directory = "dist"
+   entrypoint = "index.html"
+   spa = false
+   auth = "public"
+
+Package name and version come from standard Python distribution metadata. The
+manifest declares its extension identifier, schema version, optional AppDaemon
+compatibility constraint, and web configuration.
+
+Lifecycle
+---------
+
+Executable extensions may export an object implementing:
+
+.. code-block:: python
+
+   class Extension:
+       async def initialize(self, context):
+           pass
+
+       async def start(self):
+           pass
+
+       async def stop(self):
+           pass
+
+The public ``context`` provides:
+
+* ``logger`` for extension-specific logging.
+* ``extension_id`` and ``extension_version``.
+* ``config`` containing enabled extension-specific settings.
+* ``loop`` for asyncio access.
+* ``data_dir`` for extension-owned persistent data.
+* ``create_task()`` for scheduling extension tasks.
+* ``add_cleanup()`` for synchronous or asynchronous lifecycle cleanup callbacks.
+* ``register_http_endpoint(method, path, handler, auth=..., name=...)`` for HTTP routes.
+
+Executable endpoints require an explicit ``auth="appdaemon"`` or ``auth="none"``.
+The AppDaemon authentication policy uses existing cookie, header and API-password
+conventions. The ``none`` policy is suitable for protocol endpoints or kiosk-style
+applications that manage access separately.
+
+Lifecycle activation occurs before aiohttp freezes its route table. All pending routes
+are validated and then committed only after initialization and startup succeed. Failed
+activation does not expose a partial route set and does not prevent unrelated AppDaemon
+startup.
+
+Executable routes must remain inside the extension-owned web namespace. If the
+manifest has no web section, executable routes must use
+``/extensions/<extension-id>/``. Dynamic aiohttp path parameters are not accepted
+for executable extension endpoints. A web namespace cannot overlap reserved
+AppDaemon routes or another extension's web namespace.
+
+Lifecycle activation and shutdown have bounded waits. A failed initialization or
+startup call is stopped and cleaned up, registered tasks are cancelled, and
+registered cleanup callbacks run in reverse registration order. Shutdown callbacks
+for active extensions run concurrently so a slow extension does not block other
+extensions from receiving shutdown notifications.
+
+Web hosting
+-----------
+
+The existing AppDaemon aiohttp server serves package-owned assets. Asset paths are
+resolved inside the installed package and cannot escape the manifest's declared
+directory. Static manifest routes default to public access; set ``auth="appdaemon"``
+when browser assets should use AppDaemon authentication.
+Requests for the bare web namespace redirect to its trailing-slash URL so relative
+asset links resolve correctly; query parameters are preserved.
+
+Set ``spa=true`` to return the configured entry point for missing in-prefix routes.
+Set ``spa=false`` to return 404 for missing assets.
+
+Discovery API
+-------------
+
+When the existing AppDaemon API is enabled, ``GET /api/appdaemon/extensions`` returns
+public metadata for discovered extensions. The response is authenticated according to
+existing AppDaemon API conventions. It includes identifier, display name, version,
+status and web entry point, but never user configuration or internal paths.
+
+Development
+------------
+
+Build and install the reference package:
+
+.. code-block:: bash
+
+   cd examples/extension
+   python -m build
+   python -m pip install dist/appdaemon_extension_example-0.1.0-py3-none-any.whl
+
+For source development:
+
+.. code-block:: bash
+
+   python -m pip install -e examples/extension
+
+The source package is not bundled in the AppDaemon wheel and is not an AppDaemon
+dependency. Upgrade with the normal Python package tooling. Uninstall with
+``python -m pip uninstall appdaemon-extension-example`` and restart AppDaemon.
+
+Security and trust
+------------------
+
+Executable extensions run trusted Python code inside the AppDaemon process. The
+extension framework is not a process or Python sandbox. Third-party web applications
+also execute under AppDaemon's origin. Only install and enable packages that are
+appropriate to trust with access to the AppDaemon process and browser session.

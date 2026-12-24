@@ -1,0 +1,791 @@
+"""Public extension discovery, activation, lifecycle and web hosting support."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.metadata
+import inspect
+import json
+import re
+import tomllib
+from dataclasses import dataclass, field
+from importlib.metadata import EntryPoint
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
+from urllib.parse import unquote, urlparse
+
+from aiohttp import web
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
+from pydantic import BaseModel, ConfigDict
+
+from appdaemon.version import __version__
+
+if TYPE_CHECKING:
+    from appdaemon.appdaemon import AppDaemon
+
+
+class ExtensionConfig(BaseModel):
+    """User-owned configuration for one installed extension."""
+
+    enabled: bool = False
+    model_config = ConfigDict(extra="allow")
+
+
+ExtensionStatus = Literal["discovered", "disabled", "incompatible", "active", "failed"]
+
+
+@dataclass
+class WebManifest:
+    path: str
+    directory: str
+    entrypoint: str = "index.html"
+    spa: bool = False
+    auth: Literal["public", "appdaemon"] = "public"
+
+
+@dataclass
+class ExtensionManifest:
+    id: str
+    manifest_version: int
+    name: str | None = None
+    description: str | None = None
+    compatible_appdaemon: str | None = None
+    web: WebManifest | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ExtensionRecord:
+    id: str
+    name: str
+    version: str
+    status: ExtensionStatus
+    web_entrypoint: str | None = None
+    distribution: str = ""
+    manifest: ExtensionManifest | None = None
+    entry_point: EntryPoint | None = None
+    manifest_path: Path | None = None
+    package_root: Path | None = None
+    error: str | None = None
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "version": self.version,
+            "status": self.status,
+            "web_entrypoint": self.web_entrypoint,
+        }
+
+
+@dataclass
+class PendingHTTPRoute:
+    method: str
+    path: str
+    handler: Callable[..., Awaitable[web.StreamResponse]]
+    auth: Literal["appdaemon", "none"]
+    name: str | None = None
+
+
+class ExtensionContext:
+    """Deliberately limited public API passed to executable extensions."""
+
+    def __init__(
+        self,
+        ad: "AppDaemon",
+        record: ExtensionRecord,
+        config: ExtensionConfig,
+        http: Any,
+        data_dir: Path,
+    ) -> None:
+        self._ad = ad
+        self._record = record
+        self._http = http
+        self._pending_routes: list[PendingHTTPRoute] = []
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._cleanups: list[Callable[[], Any]] = []
+        self.logger = ad.logging.get_child(f"_extension_{record.id}")
+        self.extension_id = record.id
+        self.extension_version = record.version
+        self.config = config.model_dump(mode="python", exclude={"enabled"})
+        self.loop = ad.loop
+        self.data_dir = data_dir
+
+    def register_http_endpoint(
+        self,
+        method: str,
+        path: str,
+        handler: Callable[..., Awaitable[web.StreamResponse]],
+        *,
+        auth: Literal["appdaemon", "none"] | None = None,
+        name: str | None = None,
+    ) -> None:
+        """Queue an executable endpoint for all-or-nothing route commit."""
+        if auth not in ("appdaemon", "none"):
+            raise ValueError("Executable extension endpoints require auth='appdaemon' or auth='none'")
+        method = method.upper()
+        if not re.fullmatch(r"[A-Z]+", method):
+            raise ValueError(f"Invalid HTTP method: {method}")
+        if not path.startswith("/") or "*" in path:
+            raise ValueError("Extension HTTP paths must start with '/' and cannot contain '*'")
+        self._pending_routes.append(PendingHTTPRoute(method, path, handler, auth, name))
+
+    def create_task(self, coroutine: Awaitable[Any], *, name: str | None = None) -> asyncio.Task[Any]:
+        """Schedule an extension-owned asyncio task."""
+        task = self.loop.create_task(coroutine, name=name or f"extension_{self._record.id}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def add_cleanup(self, cleanup: Callable[[], Any]) -> None:
+        """Register synchronous or asynchronous cleanup for lifecycle failure and shutdown."""
+        self._cleanups.append(cleanup)
+
+    def now(self) -> Any:
+        """A public, narrow clock facility."""
+        return asyncio.get_running_loop().time()
+
+    def _take_pending_routes(self) -> list[PendingHTTPRoute]:
+        routes = list(self._pending_routes)
+        self._pending_routes.clear()
+        return routes
+
+    async def close(self) -> None:
+        """Cancel tasks and invoke registered cleanup callbacks in reverse order."""
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        if self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+        for cleanup in reversed(self._cleanups):
+            try:
+                result = cleanup()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                self.logger.error("Extension cleanup callback failed (%s)", type(exc).__name__)
+
+
+class ExtensionManager:
+    """Discovery and lifecycle coordinator for independently distributed extensions."""
+
+    ACTIVATION_TIMEOUT = 10
+    SHUTDOWN_TIMEOUT = 3
+    CLEANUP_TIMEOUT = 3
+
+    def __init__(self, ad: "AppDaemon", extension_config: dict[str, Any] | None = None) -> None:
+        self.ad = ad
+        self.logger = ad.logging.get_child("_extensions")
+        self.records: dict[str, ExtensionRecord] = {}
+        self.active_instances: dict[str, Any] = {}
+        self.active_contexts: dict[str, ExtensionContext] = {}
+        self.extension_config = self._normalize_config(extension_config or {})
+        self.pending_static_handlers: dict[str, PendingHTTPRoute] = {}
+        self.committed_routes: dict[tuple[str, str], str] = {}
+        self._discover()
+
+    def _normalize_config(self, raw: dict[str, Any]) -> dict[str, ExtensionConfig]:
+        result: dict[str, ExtensionConfig] = {}
+        for extension_id, value in raw.items():
+            if isinstance(value, ExtensionConfig):
+                result[extension_id] = value
+            elif isinstance(value, dict):
+                result[extension_id] = ExtensionConfig.model_validate(value)
+            else:
+                raise ValueError(f"Invalid configuration for extension {extension_id}")
+        return result
+
+    def _discover(self) -> None:
+        self._discovery_failures = 0
+        self._discovery_duplicates = 0
+        self.logger.debug("Discovering installed AppDaemon extension entry points")
+        eps = sorted(
+            importlib.metadata.entry_points(group="appdaemon.extensions"),
+            key=lambda ep: (
+                (ep.dist.metadata.get("Name") or ep.name).lower(),
+                ep.name.lower(),
+                ep.value,
+            ),
+        )
+        for ep in eps:
+            try:
+                self.logger.debug("Checking AppDaemon extension entry point %s", ep.name)
+                record = self._discover_entry_point(ep)
+                self.logger.info("Discovered AppDaemon extension %s %s", record.id, record.version)
+                existing = self.records.get(record.id)
+                if existing is not None:
+                    self._discovery_duplicates += 1
+                    if existing.entry_point is not None:
+                        first = existing.entry_point.value
+                    else:
+                        first = existing.distribution
+                    existing.status = "failed"
+                    existing.error = f"Duplicate extension identifier; package entry points {first} and {ep.value}"
+                    existing.entry_point = None
+                    self.logger.error("Rejected duplicate extension identifier '%s' from %s and %s", record.id, first, ep.value)
+                    continue
+                self.records[record.id] = record
+                if record.status == "disabled":
+                    self.logger.info("AppDaemon extension %s is disabled", record.id)
+            except Exception as exc:
+                # Discovery must never execute extension code or make startup fail.
+                self._discovery_failures += 1
+                self.logger.error(
+                    "Failed to discover AppDaemon extension entry point %s (%s); check its manifest and package resources",
+                    ep.name,
+                    type(exc).__name__,
+                )
+
+        for extension_id, config in sorted(self.extension_config.items()):
+            if config.enabled and extension_id not in self.records:
+                self.logger.warning(
+                    "Enabled AppDaemon extension %s could not be discovered; check its installation and manifest",
+                    extension_id,
+                )
+
+    def _discover_entry_point(self, ep: EntryPoint) -> ExtensionRecord:
+        manifest_path = self._locate_manifest(ep)
+        if manifest_path is None:
+            raise ValueError("Bundled manifest.toml could not be located without importing the extension package")
+        raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+
+        extension = raw.get("extension")
+        if not isinstance(extension, dict):
+            raise ValueError("Manifest is missing [extension]")
+        extension_id = extension.get("id")
+        manifest_version = extension.get("manifest_version")
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            raise ValueError("Manifest extension.id must be a non-empty string")
+        if manifest_version != 1:
+            raise ValueError(f"Unsupported manifest schema version: {manifest_version}")
+
+        web_manifest = None
+        web_raw = raw.get("web")
+        if web_raw is not None:
+            if not isinstance(web_raw, dict):
+                raise ValueError("Manifest [web] must be a table")
+            path = web_raw.get("path")
+            directory = web_raw.get("directory")
+            if not isinstance(path, str) or not path.startswith("/") or path == "/":
+                raise ValueError("Manifest web.path must be an absolute URL path below '/'")
+            if not isinstance(directory, str) or not directory:
+                raise ValueError("Manifest web.directory must be a non-empty package-relative directory")
+            entrypoint = web_raw.get("entrypoint", "index.html")
+            spa = web_raw.get("spa", False)
+            auth = web_raw.get("auth", "public")
+            if not isinstance(entrypoint, str):
+                raise ValueError("Manifest web.entrypoint must be a string")
+            if not isinstance(spa, bool):
+                raise ValueError("Manifest web.spa must be a boolean")
+            if auth not in ("public", "appdaemon"):
+                raise ValueError("Manifest web.auth must be 'public' or 'appdaemon'")
+            web_manifest = WebManifest(path.rstrip("/"), directory, entrypoint, spa, auth)
+
+        dist = ep.dist
+        distribution_name = dist.metadata.get("Name") or ep.name
+        package_version = dist.version or "unknown"
+        manifest = ExtensionManifest(
+            id=extension_id,
+            manifest_version=manifest_version,
+            name=extension.get("name") or distribution_name,
+            description=extension.get("description") or dist.metadata.get("Summary"),
+            compatible_appdaemon=extension.get("compatible_appdaemon"),
+            web=web_manifest,
+            metadata=raw.get("metadata", {}) if isinstance(raw.get("metadata", {}), dict) else {},
+        )
+
+        record = ExtensionRecord(
+            id=extension_id,
+            name=manifest.name or distribution_name,
+            version=package_version,
+            status="discovered",
+            web_entrypoint=web_manifest.path if web_manifest else None,
+            distribution=distribution_name,
+            manifest=manifest,
+            entry_point=ep,
+            manifest_path=manifest_path,
+            package_root=manifest_path.parent,
+        )
+
+        configured = self.extension_config.get(extension_id)
+        if configured is None or not configured.enabled:
+            record.status = "disabled"
+
+        self.logger.debug("Validating manifest for AppDaemon extension %s", extension_id)
+        try:
+            self._validate_manifest(record)
+        except Exception as exc:
+            record.status = "incompatible"
+            record.error = str(exc)
+            self.logger.warning(
+                "AppDaemon extension %s is incompatible or has an invalid manifest (%s)",
+                extension_id,
+                type(exc).__name__,
+            )
+        else:
+            self.logger.debug("Validated manifest for AppDaemon extension %s", extension_id)
+        return record
+
+    def _locate_manifest(self, ep: EntryPoint) -> Path | None:
+        module_name = ep.module if getattr(ep, "module", None) else ep.value.split(":", 1)[0]
+        module_path = PurePosixPath(*module_name.split("."))
+        candidate_suffix = f"{module_path.as_posix()}/manifest.toml"
+
+        dist = ep.dist
+        files = dist.files or []
+        for distribution_file in files:
+            relative = distribution_file.as_posix().lstrip("./")
+            if relative == candidate_suffix or relative.endswith("/" + candidate_suffix):
+                candidate = Path(dist.locate_file(distribution_file))
+                if candidate.is_file():
+                    return candidate.resolve()
+
+        for candidate in (
+            Path(dist.locate_file(module_path / "manifest.toml")),
+            Path(dist.locate_file(PurePosixPath("src") / module_path / "manifest.toml")),
+        ):
+            if candidate.is_file():
+                return candidate.resolve()
+
+        direct_url_text = dist.read_text("direct_url.json")
+        if direct_url_text:
+            try:
+                direct_url = json.loads(direct_url_text)
+                url = direct_url.get("url")
+                parsed = urlparse(url) if isinstance(url, str) else None
+                if parsed and parsed.scheme == "file":
+                    source_root = Path(unquote(parsed.path)).resolve()
+                    for candidate in (
+                        source_root / module_path / "manifest.toml",
+                        source_root / "src" / module_path / "manifest.toml",
+                    ):
+                        if candidate.is_file():
+                            return candidate.resolve()
+            except (json.JSONDecodeError, OSError, ValueError):
+                pass
+        return None
+
+    def _validate_manifest(self, record: ExtensionRecord) -> None:
+        manifest = record.manifest
+        assert manifest is not None
+        if manifest.compatible_appdaemon:
+            if not self._appdaemon_version_compatible(manifest.compatible_appdaemon):
+                raise ValueError(
+                    f"Extension requires AppDaemon {manifest.compatible_appdaemon}; "
+                    f"installed version is {__version__}"
+                )
+
+        if manifest.web:
+            if not re.fullmatch(r"/[A-Za-z0-9_.~/-]*", manifest.web.path):
+                raise ValueError("Manifest web.path contains unsupported characters")
+            if not record.package_root:
+                raise ValueError("Extension package root could not be resolved")
+            asset_root = (record.package_root / manifest.web.directory).resolve()
+            try:
+                asset_root.relative_to(record.package_root.resolve())
+            except ValueError as exc:
+                raise ValueError("Manifest web.directory escapes the extension package") from exc
+            if not asset_root.is_dir():
+                raise ValueError(f"Missing extension web asset directory: {manifest.web.directory}")
+            entrypoint = (asset_root / manifest.web.entrypoint).resolve()
+            try:
+                entrypoint.relative_to(asset_root)
+            except ValueError as exc:
+                raise ValueError("Manifest web.entrypoint escapes the web asset directory") from exc
+            if not entrypoint.is_file():
+                raise ValueError(f"Missing extension web entry point: {manifest.web.entrypoint}")
+
+    @staticmethod
+    def _appdaemon_version_compatible(constraint: str) -> bool:
+        try:
+            specifier = SpecifierSet(constraint)
+        except InvalidSpecifier as exc:
+            raise ValueError(f"Invalid compatible_appdaemon specifier: {constraint}") from exc
+        try:
+            version = Version(__version__)
+        except InvalidVersion as exc:
+            raise ValueError(f"Invalid installed AppDaemon version: {__version__}") from exc
+        return version in specifier
+
+    def public_registry(self) -> list[dict[str, Any]]:
+        return [record.public() for record in sorted(self.records.values(), key=lambda item: item.id)]
+
+    async def activate_all(self) -> None:
+        for extension_id in sorted(self.records):
+            record = self.records[extension_id]
+            if record.status not in ("discovered",):
+                continue
+            await self._activate(record)
+        discovery_failures = getattr(self, "_discovery_failures", 0) + getattr(self, "_discovery_duplicates", 0)
+        self.logger.info(
+            "AppDaemon extensions: %d discovered, %d active, %d disabled, %d failed",
+            len(self.records) + discovery_failures,
+            sum(record.status == "active" for record in self.records.values()),
+            sum(record.status == "disabled" for record in self.records.values()),
+            discovery_failures + sum(record.status in ("failed", "incompatible") for record in self.records.values()),
+        )
+
+    async def _activate(self, record: ExtensionRecord) -> None:
+        assert record.entry_point is not None
+        context: ExtensionContext | None = None
+        extension: Any = None
+        phase = "loading"
+        try:
+            self.logger.info("Initializing AppDaemon extension %s", record.id)
+            extension = await asyncio.wait_for(
+                asyncio.to_thread(record.entry_point.load),
+                timeout=self.ACTIVATION_TIMEOUT,
+            )
+            if isinstance(extension, type):
+                extension = extension()
+
+            config = self.extension_config.get(record.id, ExtensionConfig(enabled=True))
+            data_dir = self.ad.config_dir / "extensions" / record.id
+            context = ExtensionContext(
+                self.ad,
+                record,
+                config,
+                getattr(self.ad, "http", None),
+                data_dir,
+            )
+
+            phase = "initialization"
+            if hasattr(extension, "initialize"):
+                await asyncio.wait_for(extension.initialize(context), timeout=self.ACTIVATION_TIMEOUT)
+            phase = "startup"
+            if hasattr(extension, "start"):
+                await asyncio.wait_for(extension.start(), timeout=self.ACTIVATION_TIMEOUT)
+
+            phase = "route registration"
+            pending_routes = context._take_pending_routes()
+            static_routes = self._validate_static_route(record)
+            self._validate_complete_pending_set(record, static_routes, pending_routes)
+            self._commit_static_and_http_routes(record, static_routes, pending_routes)
+
+            self.active_instances[record.id] = extension
+            self.active_contexts[record.id] = context
+            record.status = "active"
+            if static_routes or pending_routes:
+                self.logger.info(
+                    "Activated AppDaemon extension %s %s at %s",
+                    record.id,
+                    record.version,
+                    record.manifest.web.path if record.manifest and record.manifest.web else f"/extensions/{record.id}",
+                )
+            else:
+                self.logger.info("Activated AppDaemon extension %s %s", record.id, record.version)
+        except asyncio.CancelledError:
+            await self._cleanup_failed_activation(record, extension, context)
+            raise
+        except Exception as exc:
+            record.status = "failed"
+            if isinstance(exc, asyncio.TimeoutError):
+                record.error = f"Activation timed out after {self.ACTIVATION_TIMEOUT} seconds"
+                self.logger.warning(
+                    "Timed out activating AppDaemon extension %s during %s after %s seconds",
+                    record.id,
+                    phase,
+                    self.ACTIVATION_TIMEOUT,
+                )
+            else:
+                record.error = str(exc)
+                self.logger.error(
+                    "Failed to activate AppDaemon extension %s during %s (%s)",
+                    record.id,
+                    phase,
+                    type(exc).__name__,
+                )
+            await self._cleanup_failed_activation(record, extension, context)
+
+    async def _cleanup_failed_activation(
+        self,
+        record: ExtensionRecord,
+        extension: Any,
+        context: ExtensionContext | None,
+    ) -> None:
+        if context is not None:
+            context._take_pending_routes()
+        if extension is not None and hasattr(extension, "stop"):
+            try:
+                await asyncio.wait_for(extension.stop(), timeout=self.SHUTDOWN_TIMEOUT)
+            except asyncio.TimeoutError:
+                self.logger.warning("Timed out stopping failed AppDaemon extension %s", record.id)
+            except Exception as exc:
+                self.logger.error("Failed to clean up AppDaemon extension %s (%s)", record.id, type(exc).__name__)
+        if context is not None:
+            await context.close()
+        self.active_instances.pop(record.id, None)
+        self.active_contexts.pop(record.id, None)
+
+    def _validate_static_route(
+        self, record: ExtensionRecord
+    ) -> list[PendingHTTPRoute]:
+        manifest = record.manifest
+        if manifest is None or manifest.web is None or record.package_root is None:
+            return []
+        web_manifest = manifest.web
+        asset_root = (record.package_root / web_manifest.directory).resolve()
+        base = web_manifest.path.rstrip("/")
+
+        async def asset_handler(request: web.Request) -> web.StreamResponse:
+            tail = request.match_info.get("tail", "").lstrip("/")
+            if not tail:
+                relative = web_manifest.entrypoint
+            else:
+                relative = tail
+            target = (asset_root / relative).resolve()
+            try:
+                target.relative_to(asset_root)
+            except ValueError:
+                return web.Response(status=403)
+            if not target.is_file():
+                if web_manifest.spa:
+                    target = (asset_root / web_manifest.entrypoint).resolve()
+                    if target.is_file():
+                        return web.FileResponse(target)
+                return web.Response(status=404)
+            return web.FileResponse(target)
+
+        async def public_or_authenticated(request: web.Request) -> web.StreamResponse:
+            if record.status != "active":
+                return web.Response(status=404)
+            http = getattr(self.ad, "http", None)
+            if web_manifest.auth == "appdaemon" and http is not None:
+                if not await http.is_authorized(request):
+                    return web.Response(status=401)
+            if request.path == base:
+                raise web.HTTPFound(location=request.rel_url.with_path(f"{base}/", keep_query=True))
+            return await asset_handler(request)
+
+        return [
+            PendingHTTPRoute("GET", base, public_or_authenticated, "none", f"extension_{record.id}_static"),
+            PendingHTTPRoute("GET", f"{base}/{{tail:.*}}", public_or_authenticated, "none", f"extension_{record.id}_static_tail"),
+        ]
+
+    @staticmethod
+    def _path_segments(path: str) -> tuple[str, ...]:
+        return tuple(segment for segment in path.strip("/").split("/") if segment)
+
+    @classmethod
+    def _namespaces_overlap(cls, first: str, second: str) -> bool:
+        first_parts = cls._path_segments(first)
+        second_parts = cls._path_segments(second)
+        if not first_parts or not second_parts:
+            return False
+        width = min(len(first_parts), len(second_parts))
+        return first_parts[:width] == second_parts[:width]
+
+    def _validate_namespace_ownership(
+        self,
+        record: ExtensionRecord,
+        static_routes: list[PendingHTTPRoute],
+        executable_routes: list[PendingHTTPRoute],
+    ) -> None:
+        manifest = record.manifest
+        web_namespace = manifest.web.path if manifest is not None and manifest.web is not None else None
+        owned_namespace = web_namespace or f"/extensions/{record.id}"
+
+        reserved = {
+            "api",
+            "app",
+            "livez",
+            "readyz",
+            "favicon.ico",
+            "javascript",
+            "fonts",
+            "webfonts",
+            "images",
+            "css",
+            "aui",
+            "local",
+            "list",
+            "admin",
+        }
+        owner_root = self._path_segments(owned_namespace)
+        if owner_root and owner_root[0] in reserved:
+            raise ValueError(
+                f"Extension {record.id} owns reserved AppDaemon namespace {owned_namespace}"
+            )
+
+        for route in executable_routes:
+            if "{" in route.path or "}" in route.path:
+                raise ValueError(
+                    f"Extension {record.id} executable route {route.path} cannot use dynamic path parameters"
+                )
+            if not (
+                route.path == owned_namespace
+                or route.path.startswith(owned_namespace.rstrip("/") + "/")
+            ):
+                raise ValueError(
+                    f"Extension {record.id} executable route {route.path} is outside owned namespace {owned_namespace}"
+                )
+
+        for static_route in static_routes:
+            static_namespace = static_route.path
+            if "{" in static_namespace or "}" in static_namespace:
+                if ":.*" not in static_namespace:
+                    raise ValueError(f"Extension {record.id} has an invalid static namespace")
+                static_namespace = static_namespace.replace("/{tail:.*}", "")
+            for other_id, other_record in self.records.items():
+                if other_id == record.id:
+                    continue
+                other_manifest = other_record.manifest
+                if other_manifest is None or other_manifest.web is None:
+                    continue
+                if self._namespaces_overlap(static_namespace, other_manifest.web.path):
+                    raise ValueError(
+                        f"Extension {record.id} web namespace {static_namespace} overlaps extension "
+                        f"{other_id} namespace {other_manifest.web.path}"
+                    )
+
+        if not owned_namespace.startswith("/extensions/"):
+            http = getattr(self.ad, "http", None)
+            if http is not None:
+                for route in http.app.router.routes():
+                    canonical = route.resource.canonical if route.resource is not None else ""
+                    if canonical and self._namespaces_overlap(owned_namespace, canonical):
+                        if not canonical.startswith("/"):
+                            continue
+                        raise ValueError(
+                            f"Extension {record.id} namespace {owned_namespace} overlaps core route {canonical}"
+                        )
+
+    def _validate_complete_pending_set(
+        self,
+        record: ExtensionRecord,
+        static_routes: list[PendingHTTPRoute],
+        executable_routes: list[PendingHTTPRoute],
+    ) -> None:
+        all_routes = static_routes + executable_routes
+        self._validate_namespace_ownership(record, static_routes, executable_routes)
+        seen: set[tuple[str, str]] = set()
+        for route in all_routes:
+            key = (route.method, route.path)
+            if key in seen:
+                raise ValueError(f"Extension {record.id} registers duplicate route {route.method} {route.path}")
+            seen.add(key)
+            if not isinstance(route.auth, str) or route.auth not in ("appdaemon", "none"):
+                raise ValueError(
+                    f"Extension {record.id} endpoint {route.method} {route.path} has no explicit authentication policy"
+                )
+
+        for method, path in seen:
+            owner = getattr(self, "committed_routes", {}).get((method, path))
+            if owner is not None and owner != record.id:
+                raise ValueError(
+                    f"Extension {record.id} route {method} {path} is already owned by extension {owner}"
+                )
+
+        names: set[str] = set()
+        temp_app = web.Application()
+        for route in all_routes:
+            if route.name:
+                if route.name in names:
+                    raise ValueError(f"Extension {record.id} registers duplicate route name {route.name}")
+                names.add(route.name)
+            try:
+                temp_app.router.add_route(route.method, route.path, route.handler, name=route.name)
+            except Exception as exc:
+                raise ValueError(
+                    f"Extension {record.id} has invalid route {route.method} {route.path}: {exc}"
+                ) from exc
+
+        http = getattr(self.ad, "http", None)
+        if http is not None:
+            existing: set[tuple[str, str]] = set()
+            for route in http.app.router.routes():
+                canonical = route.resource.canonical if route.resource is not None else ""
+                method = getattr(route, "method", None)
+                if method is not None and method != "*":
+                    existing.add((method, canonical))
+            conflicts = seen & existing
+            if conflicts:
+                method, path = sorted(conflicts)[0]
+                raise ValueError(f"Extension {record.id} conflicts with existing route {method} {path}")
+
+    def _commit_static_and_http_routes(
+        self,
+        record: ExtensionRecord,
+        static_routes: list[PendingHTTPRoute],
+        executable_routes: list[PendingHTTPRoute],
+    ) -> None:
+        http = getattr(self.ad, "http", None)
+        if http is None:
+            if static_routes or executable_routes:
+                raise RuntimeError("Extension HTTP routes require AppDaemon HTTP to be enabled")
+
+        try:
+            for index, route in enumerate(static_routes + executable_routes):
+                handler = route.handler
+                original_handler = handler
+
+                async def active_only(
+                    request: web.Request,
+                    _handler: Callable[..., Awaitable[web.StreamResponse]] = original_handler,
+                ) -> web.StreamResponse:
+                    if record.status != "active":
+                        return web.Response(status=404)
+                    return await _handler(request)
+
+                handler = active_only
+                if route.auth == "appdaemon" and executable_routes:
+                    gated_handler = handler
+
+                    async def authenticated(
+                        request: web.Request,
+                        _handler: Callable[..., Awaitable[web.StreamResponse]] = gated_handler,
+                    ) -> web.StreamResponse:
+                        if not await http.is_authorized(request):
+                            return web.Response(status=401)
+                        return await _handler(request)
+
+                    handler = authenticated
+                method_add = getattr(http.app.router, f"add_{route.method.lower()}", None)
+                if method_add is None:
+                    raise ValueError(f"Unsupported HTTP method {route.method}")
+                method_add(route.path, handler, name=route.name)
+                getattr(self, "committed_routes", {})[(route.method, route.path)] = record.id
+                is_static = index < len(static_routes)
+                self.logger.debug(
+                    "Registered %s %s route for AppDaemon extension %s",
+                    route.method,
+                    "static" if is_static else "executable",
+                    record.id,
+                )
+        except Exception:
+            for key, owner in list(getattr(self, "committed_routes", {}).items()):
+                if owner == record.id:
+                    del self.committed_routes[key]
+            record.status = "failed"
+            raise
+
+    async def stop(self) -> None:
+        extension_ids = list(reversed(list(self.active_instances)))
+
+        async def stop_one(extension_id: str) -> None:
+            instance = self.active_instances.get(extension_id)
+            context = self.active_contexts.get(extension_id)
+            self.logger.info("Stopping AppDaemon extension %s", extension_id)
+            if instance is not None and hasattr(instance, "stop"):
+                try:
+                    await asyncio.wait_for(instance.stop(), timeout=self.SHUTDOWN_TIMEOUT)
+                except asyncio.TimeoutError:
+                    self.logger.warning("Timed out stopping AppDaemon extension %s", extension_id)
+                except Exception as exc:
+                    self.logger.error("Failed to stop AppDaemon extension %s (%s)", extension_id, type(exc).__name__)
+            if context is not None:
+                try:
+                    await asyncio.wait_for(context.close(), timeout=self.CLEANUP_TIMEOUT)
+                except asyncio.TimeoutError:
+                    self.logger.warning("Timed out cleaning up AppDaemon extension %s", extension_id)
+                    raise
+            self.active_instances.pop(extension_id, None)
+            self.active_contexts.pop(extension_id, None)
+            record = self.records.get(extension_id)
+            if record is not None:
+                record.status = "disabled"
+
+        if extension_ids:
+            await asyncio.gather(*(stop_one(extension_id) for extension_id in extension_ids), return_exceptions=True)

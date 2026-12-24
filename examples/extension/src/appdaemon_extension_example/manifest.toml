@@ -1,0 +1,16 @@
+[extension]
+id = "example"
+name = "Example Extension"
+description = "Reference AppDaemon extension"
+manifest_version = 1
+compatible_appdaemon = ">=4.6.0"
+
+[web]
+path = "/example"
+directory = "dist"
+entrypoint = "index.html"
+spa = false
+auth = "public"
+
+[metadata]
+documentation = "https://appdaemon.readthedocs.io/"
