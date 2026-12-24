@@ -153,7 +153,7 @@ class Threading:
         await self.add_entity("sensor.threads_max_busy_time", "never")
         await self.add_entity("sensor.threads_last_action_time", "never")
 
-    def resolve_thread_counts(self) -> tuple[int, int]:
+    def resolve_thread_counts(self, log_counts: bool = True) -> tuple[int, int]:
         """Resolve thread configuration into a concrete count of the total number of threads to create and the number of
         them to reserve for pinning."""
         pin_threads = self.AD.config.pin_threads
@@ -164,24 +164,28 @@ class Threading:
             case 0, _: # Special case of 0 threads
                 # Force pin_threads to 0
                 pin_threads = 0
-                self.logger.info("Starting apps with no worker threads.")
+                if log_counts:
+                    self.logger.info("Starting apps with no worker threads.")
             case int(), int(): # Both are set in the configuration file
                 assert total_threads > 0, "specified total_threads has to be above 0"
                 assert pin_threads > 0, "specified pin_threads has to be above 0"
                 assert pin_threads < total_threads, \
                     "pin_threads has to be less than total_threads if both are specified"
-                self.logger.info(
-                    "Starting apps with %d worker threads, with threads 0-%d reserved for pinned apps",
-                    total_threads,
-                    pin_threads - 1,
-                )
+                if log_counts:
+                    self.logger.info(
+                        "Starting apps with %d worker threads, with threads 0-%d reserved for pinned apps",
+                        total_threads,
+                        pin_threads - 1,
+                    )
             case int(), None: # Only total_threads was specified
                 assert total_threads > 0, "specified total_threads has to be above 0"
-                self.logger.info("Starting %d worker threads for apps", total_threads)
+                if log_counts:
+                    self.logger.info("Starting %d worker threads for apps", total_threads)
                 if self.AD.config.pin_apps:
                     # If the global setting for apps is to pin them, use all the threads for pinning
                     pin_threads = total_threads
-                    self.logger.info("All %d threads can be used for pinning.")
+                    if log_counts:
+                        self.logger.info("All %d threads can be used for pinning.", total_threads)
             case None, None: # AppDaemon will automatically determine thread counts
                 if self.AD.config.pin_apps:
                     # If the global setting is to pin apps, then the thread counts are determined by the number of apps
@@ -189,8 +193,9 @@ class Threading:
                     pin_threads = self.AD.app_management.pinned_app_count()
                     total_threads = max(configured_apps.active_app_count(), pin_threads)
                     if total_threads == pin_threads:
-                        self.logger.info("Starting each app with a dedicated thread (%d total)", total_threads)
-                    else:
+                        if log_counts:
+                            self.logger.info("Starting each app with a dedicated thread (%d total)", total_threads)
+                    elif log_counts:
                         self.logger.info(
                             "Starting %d total threads, %d threads for pinning",
                             total_threads,
@@ -199,7 +204,8 @@ class Threading:
                 else:
                     # Otherwise the thread counts default to 10
                     total_threads = pin_threads = 10
-                    self.logger.info("Startinging with a default of 10 worker threads.")
+                    if log_counts:
+                        self.logger.info("Startinging with a default of 10 worker threads.")
 
         # Runtime checks to ensure that nothing weird happened
         match total_threads, pin_threads:
@@ -225,7 +231,7 @@ class Threading:
         Also by default, all of the threads created will be for pinned apps, but this can be overridden to be just a
         subset of the `total_threads` with the `pin_threads` setting.
         """
-        total_threads, pin_threads = self.resolve_thread_counts()
+        total_threads, pin_threads = self.resolve_thread_counts(log_counts=False)
         for _ in range(total_threads - self.thread_count):
             await self.add_thread(silent=True)
 
@@ -529,7 +535,7 @@ class Threading:
 
         self.threads[thread.name]["thread"] = thread
 
-    async def assign_app_threads(self):
+    async def assign_app_threads(self, log_thread_counts: bool = False):
         """Assigns thread numbers to apps that are supposed to be pinned.
 
         Apps are assigned to threads based on how many other apps have been assigned to each thread. This depends on the
@@ -537,7 +543,7 @@ class Threading:
 
         Updates the state of entities in the `thread` domain in the `admin` namespace. For example `thread.thread-0`.
         """
-        _, pin_threads = self.resolve_thread_counts()
+        _, pin_threads = self.resolve_thread_counts(log_counts=log_thread_counts)
 
         if not pin_threads > 0:
             return

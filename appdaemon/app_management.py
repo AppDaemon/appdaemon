@@ -1648,7 +1648,7 @@ class AppManagement:
                     self.logger.warning(f"App '{app_name}' not found in app config")
 
         # Need to have already created the ManagedObjects for the threads to get assigned
-        await self.AD.threading.assign_app_threads()
+        await self.AD.threading.assign_app_threads(log_thread_counts=True)
 
         # Account for failures and apps that depend on them
         failed = update_actions.apps.failed

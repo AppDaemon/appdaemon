@@ -8,6 +8,7 @@
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
+- Streamlined annoying thread count messages
 
 **Breaking Changes**
 
