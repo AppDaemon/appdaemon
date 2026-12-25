@@ -108,7 +108,8 @@ For example:
       "response_type": "hello",
       "response_id": "hello-1",
       "response_success": true,
-      "data": {"version": "5.0.0", "stream_version": 1},
+      "data": {"version": "5.0.0", "stream_version": 1,
+               "features": ["ui_contributions"]},
       "request": {
         "request_type": "hello",
         "request_id": "hello-1"
@@ -118,6 +119,43 @@ For example:
 The application version shown is an example. Successful and failed ``hello``
 responses include only the request type and optional request ID in ``request``.
 Clients must not rely on the server echoing the handshake data.
+The optional ``data.features`` array advertises additive operations. Older
+servers omit it. ``ui_contributions`` advertises ``get_ui_contributions``;
+the stream protocol version remains 1.
+
+get_ui_contributions
+--------------------
+
+Requires an authenticated stream principal, but not administrator access.
+Unauthenticated legacy connections cannot use this operation. The response
+includes static navigation from active extensions only. Each entry is filtered
+against the principal's current effective capabilities: all requirements must
+match, and a scoped token never inherits its owner's other capabilities.
+Entries without requirements are visible to any authenticated principal.
+The response contains no extension configuration, distribution information or
+internal paths. Results are ordered by group, order, then global id.
+
+.. code-block:: json
+
+    {"request_type": "get_ui_contributions", "request_id": "nav-1", "data": {}}
+
+.. code-block:: json
+
+    {"response_type": "get_ui_contributions", "response_id": "nav-1",
+     "response_success": true,
+     "data": {"navigation": [
+       {"id": "example:example", "label": "Example", "icon": "box",
+        "path": "/example/", "group": "Extensions", "order": 20}
+     ]},
+     "request": {"request_type": "get_ui_contributions",
+                 "request_id": "nav-1", "data": {}}}
+
+``icon`` may be absent. Visibility is not authorization: extensions must
+protect their destinations and operations independently. Request discovery
+again after reconnecting or a permission change; managed streams may close
+when credentials or effective capabilities change. Clients should feature-detect
+and tolerate older servers without this operation. See :doc:`EXTENSIONS` for
+manifest validation and the static-only scope.
 
 Managed authentication
 ----------------------

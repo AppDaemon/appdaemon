@@ -358,6 +358,30 @@ def test_navigation_validation_and_active_filtering(tmp_path):
     assert manager.ui_navigation(frozenset({"state.read", "logs.read"})) == []
 
 
+def test_manifest_discovery_parses_navigation_and_rejects_duplicates(tmp_path):
+    from types import SimpleNamespace
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=lambda: [{"id": "state.read"}])
+    manager = make_manager(ad, [])
+    package = tmp_path / "example_package"
+    (package / "dist").mkdir(parents=True)
+    (package / "dist" / "index.html").write_text("ok", encoding="utf-8")
+    manifest_path = package / "manifest.toml"
+    base = '[extension]\nid="example"\nmanifest_version=1\n[web]\npath="/example"\ndirectory="dist"\n'
+    contribution = '[[ui.navigation]]\nid="main"\nlabel="Main"\ngroup="Tools"\npath="/"\ncapabilities=["state.read"]\n'
+    dist = FakeDistribution(tmp_path)
+    entry = EntryPoint("example", "example_package:extension", "appdaemon.extensions")._for(dist)
+    manifest_path.write_text(base, encoding="utf-8")
+    assert manager._discover_entry_point(entry).manifest.navigation == ()
+    manifest_path.write_text(base + contribution, encoding="utf-8")
+    record = manager._discover_entry_point(entry)
+    assert record.manifest.navigation[0].capabilities == frozenset({"state.read"})
+    manifest_path.write_text(base + contribution + contribution, encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        manager._discover_entry_point(entry)
+
+
 @pytest.mark.parametrize("changes", [
     {"path": "../elsewhere"}, {"path": "/../elsewhere"}, {"path": "//other.example/"},
     {"path": "https://other.example/"}, {"path": "/%2e%2e/secret"}, {"path": "/a?b=c"},
@@ -424,11 +448,17 @@ async def test_public_static_routes_ignore_invalid_credentials_but_protected_rou
 
     auth = ManagedHTTPAuth(ad.auth)
     ad.http.app = web.Application(middlewares=[auth.middleware])
-    ad.http.is_authorized = lambda request: __import__("asyncio").sleep(0, result=request.get(AUTH_CONTEXT_KEY) is not None)
+    async def is_authorized(request):
+        return request.get(AUTH_CONTEXT_KEY) is not None
+
+    async def core_endpoint(request):
+        return web.Response(text="protected")
+
+    ad.http.is_authorized = is_authorized
     ad.http.app.router.add_get("/api/appdaemon/auth/csrf", auth.csrf)
     ad.http.app.router.add_post("/api/appdaemon/auth/login", auth.login)
     ad.http.app.router.add_get("/api/appdaemon/auth/me", auth.identity)
-    ad.http.app.router.add_get("/core", lambda request: web.Response(text="protected"))
+    ad.http.app.router.add_get("/core", core_endpoint)
     assets = tmp_path / "dist"
     assets.mkdir()
     (assets / "index.html").write_text("public shell", encoding="utf-8")

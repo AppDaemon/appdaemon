@@ -66,9 +66,49 @@ directory:
    spa = false
    auth = "public"
 
+   [[ui.navigation]]
+   id = "example"
+   label = "Example"
+   icon = "box"
+   path = "/"
+   group = "Extensions"
+   order = 20
+   capabilities = ["state.read"]
+
 Package name and version come from standard Python distribution metadata. The
 manifest declares its extension identifier, schema version, optional AppDaemon
 compatibility constraint, and web configuration.
+
+UI contributions
+~~~~~~~~~~~~~~~~
+
+The optional ``[[ui.navigation]]`` array declares static navigation items. A
+contribution requires a web root. Its local ``id`` (unique within the extension)
+and extension id must be lowercase ASCII letters, digits, ``_`` or ``-``, starting
+with a letter or digit, and at most 64 characters. ``label`` and ``group`` are
+nonempty plain text of at most 80 characters, without control characters,
+``<``, ``>`` or ``&``. ``icon``, if present, is a lowercase identifier beginning
+with a letter and containing at most 48 ASCII letters, digits or hyphens; clients
+choose how to render known identifiers. ``order`` is an integer from -100000 to
+100000, defaulting to zero. ``capabilities`` is an optional array of distinct
+capabilities registered with AppDaemon at discovery time; all are required.
+
+``path`` is an extension-relative path, optionally beginning with ``/``; ``/``
+denotes the web root. It accepts only ASCII letters, digits, ``-``, ``_``,
+``.``, ``~`` and path separators. Empty internal, ``.`` and ``..`` segments,
+percent encoding, URLs, query strings and fragments are rejected. AppDaemon
+derives the final destination and the global ``extension-id:local-id``; a
+manifest cannot choose an external origin or another extension's namespace.
+Unknown contribution types and invalid metadata are rejected during discovery.
+Existing manifests without ``[ui]`` are unaffected. Clients must render labels
+as text and should treat unrecognized icon identifiers as a fallback icon.
+
+``get_ui_contributions`` discovers these items over the stream; it does not
+reveal the administrator-only extension registry. See :doc:`REST_STREAM_API`.
+Navigation is advisory, not authorization: each destination and backend
+operation must enforce its own policy. Only static navigation is supported;
+dynamic entries, actions and other UI contribution types are reserved for
+future contracts.
 
 Lifecycle
 ---------
@@ -146,6 +186,9 @@ The existing AppDaemon aiohttp server serves package-owned assets. Asset paths a
 resolved inside the installed package and cannot escape the manifest's declared
 directory. Static manifest routes default to public access; set ``auth="appdaemon"``
 when browser assets should use AppDaemon authentication.
+In managed mode public static assets are served without using any supplied
+credentials, including invalid or stale cookies. This grants no identity and
+does not relax authentication on protected routes or streams.
 Requests for the bare web namespace redirect to its trailing-slash URL so relative
 asset links resolve correctly; query parameters are preserved.
 
