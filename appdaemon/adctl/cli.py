@@ -26,12 +26,13 @@ from appdaemon.stream_client import (
     ProtocolError,
     RemoteOperationError,
     StreamClient,
+    StreamClientError,
     TimeoutError as StreamTimeoutError,
     UnsupportedOperationError,
     validate_server_url,
 )
 from appdaemon.version import __version__
-from appdaemon.auth import AuthConfigurationError, AuthManager
+from appdaemon.auth import AuthConfigurationError, AuthManager, CredentialSafetyError, PasswordPolicyError
 from appdaemon.models.config.appdaemon import AuthConfig
 from appdaemon.models.config import MainConfig
 from appdaemon.models.config.misc import StorageConfig
@@ -60,6 +61,7 @@ GLOBAL_VALUE_OPTIONS = {
     "--no-color",
     "--yes",
     "--interactive",
+    "--version",
     "-v",
     "-q",
     "-y",
@@ -129,6 +131,7 @@ app = FlexibleTyper(
     help="Manage AppDaemon through the Stream API.",
     no_args_is_help=True,
     cls=FlexibleTyperGroup,
+    pretty_exceptions_show_locals=False,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 profile_app = typer.Typer(
@@ -154,6 +157,12 @@ app.add_typer(auth_app)
 register_auth_management(auth_app)
 
 
+def _show_version(value: bool) -> None:
+    if value:
+        typer.echo(__version__)
+        raise typer.Exit()
+
+
 @app.callback()
 def global_options(
     ctx: typer.Context,
@@ -170,6 +179,7 @@ def global_options(
     no_color: bool = typer.Option(False, "--no-color", help="Disable ANSI color output."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Confirm destructive operations."),
     interactive: bool = typer.Option(False, "--interactive", help="Prompt for a managed username and password."),
+    version: bool = typer.Option(False, "--version", callback=_show_version, is_eager=True, help="Show the local version and exit."),
 ) -> None:
     if color not in {"auto", "always", "never"}:
         raise InvalidArgumentError("--color must be one of: auto, always, never")
@@ -210,6 +220,17 @@ def secure_password_prompt(label: str, *, confirmation: bool = False) -> str:
             return typer.prompt(label, hide_input=True, confirmation_prompt=confirmation, err=True)
     except getpass.GetPassWarning as error:
         raise InvalidArgumentError("Unable to hide password input on this terminal") from error
+
+
+def prompt_validated_password(label: str, manager: AuthManager, *, force: bool) -> str:
+    while True:
+        password = secure_password_prompt(label, confirmation=True)
+        try:
+            manager.validate_password(password, force=force, actor_can_override=True)
+        except (CredentialSafetyError, PasswordPolicyError) as error:
+            typer.echo(f"Error: {safe_text(error).plain}", err=True)
+            continue
+        return password
 
 
 def apply_auth_local_options(
@@ -346,6 +367,18 @@ async def interactive_session(server_url: str, timeout: float):
             raise ConnectionError("Unable to connect for managed authentication") from error
 
 
+def redact_stream_error(error: StreamClientError, *secrets: object) -> StreamClientError:
+    message = str(error)
+    for secret in secrets:
+        if isinstance(secret, str) and secret:
+            message = message.replace(secret, "[redacted]")
+    if message == str(error):
+        return error
+    if isinstance(error, RemoteOperationError):
+        return RemoteOperationError(error.code, message)
+    return type(error)(message)
+
+
 @asynccontextmanager
 async def stream_connection(
     server_url: str,
@@ -359,6 +392,11 @@ async def stream_connection(
             try:
                 await client.connect()
                 yield client
+            except StreamClientError as error:
+                redacted = redact_stream_error(error, credential)
+                if redacted is error:
+                    raise
+                raise redacted from None
             finally:
                 await client.close()
         return
@@ -373,11 +411,13 @@ async def stream_connection(
     diagnostic(options, "Connecting to AppDaemon Stream API")
     try:
         await client.connect()
-        diagnostic(
-            options,
-            f"Connected to server {client.server_version} using Stream protocol {client.stream_version}",
-        )
+        diagnostic(options, "Connected to AppDaemon Stream API")
         yield client
+    except StreamClientError as error:
+        redacted = redact_stream_error(error, password, cookie, options.get("token"))
+        if redacted is error:
+            raise
+        raise redacted from None
     finally:
         await client.close()
 
@@ -893,20 +933,17 @@ def auth_bootstrap(
 
     policy = manager.get_password_policy()
     if policy.enabled:
-        console(options["color"], options["no_color"]).print(
+        console(options["color"], options["no_color"], stderr=True).print(
             Text(
                 f"Password requirements: {policy.min_length}-{policy.max_length} characters" + ("; reject common passwords" if policy.reject_common_passwords else ""),
                 style="yellow",
             )
         )
     else:
-        console(options["color"], options["no_color"]).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
+        console(options["color"], options["no_color"], stderr=True).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
 
-    username = typer.prompt("Administrator username")
-    password = typer.prompt("Password", hide_input=True)
-    confirmation = typer.prompt("Confirm password", hide_input=True)
-    if password != confirmation:
-        raise InvalidArgumentError("Passwords do not match")
+    username = typer.prompt("Administrator username", err=True)
+    password = prompt_validated_password("Password", manager, force=force)
 
     async def provision() -> dict:
         with _database_admin_lock(manager.storage), _offline_admin_lock(server_config_dir):
@@ -951,19 +988,16 @@ def auth_reset_password(
 
     policy = manager.get_password_policy()
     if policy.enabled:
-        console(options["color"], options["no_color"]).print(
+        console(options["color"], options["no_color"], stderr=True).print(
             Text(
                 f"Password requirements: {policy.min_length}-{policy.max_length} characters",
                 style="yellow",
             )
         )
     else:
-        console(options["color"], options["no_color"]).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
+        console(options["color"], options["no_color"], stderr=True).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
 
-    password = typer.prompt("New password", hide_input=True)
-    confirmation = typer.prompt("Confirm password", hide_input=True)
-    if password != confirmation:
-        raise InvalidArgumentError("Passwords do not match")
+    password = prompt_validated_password("New password", manager, force=force)
 
     async def recover() -> dict:
         with _database_admin_lock(manager.storage), _offline_admin_lock(server_config_dir):

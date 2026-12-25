@@ -17,11 +17,67 @@ from appdaemon.http import HTTP
 from appdaemon.http_auth import ManagedHTTPAuth
 from appdaemon.services import Services
 from appdaemon.storage import Storage
-from appdaemon.stream.managed import ManagedADStream
+from appdaemon.stream.managed import ManagedADStream, ManagedRequestHandler
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.exc import SQLAlchemyError
 
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    ("peer", "name", "expected_peer", "expected_name"),
+    [
+        ("192.0.2.1", "admin-client", '"192.0.2.1"', '"admin-client"'),
+        (None, None, "unknown", "unknown"),
+        ("::1", "client\nFORGED\x1b", '"::1"', '"client\\nFORGED\\u001b"'),
+        ("192.0.2.2", "ad_at_" + "x" * 43, '"192.0.2.2"', '"[redacted]"'),
+    ],
+)
+async def test_managed_authentication_timeout_log_is_safe(peer, name, expected_peer, expected_name):
+    handler = MagicMock()
+    handler.authed = False
+    handler._peer = peer
+    handler._pending_client_name = name
+    ManagedRequestHandler._authentication_timeout(handler)
+    template, *arguments = handler.logger.info.call_args.args
+    message = template % tuple(arguments)
+    assert f"peer={expected_peer}" in message
+    assert f"client={expected_name}" in message
+    assert "\n" not in message and "\x1b" not in message
+    handler._invalidate.assert_called_once_with("authentication_timeout")
+
+
+@pytest.mark.ci
+async def test_timeout_identifies_client_during_pending_authentication():
+    handler = ManagedRequestHandler.__new__(ManagedRequestHandler)
+    handler.authed = False
+    handler._peer = "192.0.2.1"
+    handler._pending_client_name = None
+    handler._upgrade_request = MagicMock(cookies={})
+    handler.source = "192.0.2.1"
+    handler.logger = MagicMock()
+    handler._invalidate = MagicMock()
+    handler.AD = MagicMock()
+    handler.AD.auth.rate_limiter.admit.return_value = True
+    started = asyncio.Event()
+
+    async def pending_validation(token):
+        started.set()
+        await asyncio.Event().wait()
+
+    handler.AD.auth.validate_access_token = pending_validation
+    token = "ad_at_" + "x" * 43
+    task = asyncio.create_task(handler.hello({"client_name": "client-name", "token": token}, "request"))
+    await started.wait()
+    ManagedRequestHandler._authentication_timeout(handler)
+    template, *arguments = handler.logger.info.call_args.args
+    message = template % tuple(arguments)
+    assert 'client="client-name"' in message
+    assert token not in message
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 @asynccontextmanager

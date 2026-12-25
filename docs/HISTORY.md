@@ -23,6 +23,9 @@
 
 **Fixes**
 
+- Added local `adctl --version`, password prompt retries and clearer offline
+  authentication errors. Managed stream authentication timeouts identify the
+  peer and, when available, the client.
 - Deliver stream updates independently to every matching subscription, while keeping state changes separate from general events.
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
 

@@ -6,8 +6,12 @@ from typing import Optional
 
 import typer
 from rich.table import Table
+from pydantic import ValidationError
 
+from appdaemon.auth import AuthManager
+from appdaemon.models.config.appdaemon import AuthConfig
 from appdaemon.stream_client import AuthenticationError, ConnectionError, PermissionDeniedError, RemoteOperationError, TimeoutError
+from appdaemon.stream_client import ProtocolError
 
 from .exceptions import InvalidArgumentError
 from .presentation import console, print_json, safe_text
@@ -48,7 +52,7 @@ def run(
     resolve_current_session: bool = False,
     **data,
 ):
-    from .cli import run_online, secure_password_prompt, stream_connection
+    from .cli import prompt_validated_password, redact_stream_error, run_online, secure_password_prompt, stream_connection
 
     url, password, cookie, options = run_online(ctx)
     if operation in ("token.create", "self.token.create") and options["quiet"]:
@@ -64,12 +68,23 @@ def run(
             if prompt_new_password:
                 policy_operation = "self.password_policy.get" if operation == "self.password.change" else "password_policy.get"
                 policy = await client.request("auth_manage", {"operation": policy_operation})
-                if policy["enabled"]:
-                    typer.echo(f"Password policy: {policy['min_length']}-{policy['max_length']} characters; reject common passwords: {policy['reject_common_passwords']}", err=True)
+                if not isinstance(policy, dict) or not {"enabled", "min_length", "max_length", "reject_common_passwords"} <= policy.keys():
+                    raise ProtocolError("Server returned an invalid password policy")
+                try:
+                    config = AuthConfig.model_validate({"password_policy": policy})
+                except ValidationError as error:
+                    raise ProtocolError("Server returned an invalid password policy") from error
+                policy_config = config.password_policy
+                if policy_config.enabled:
+                    typer.echo(
+                        f"Password policy: {policy_config.min_length}-{policy_config.max_length} characters; reject common passwords: {policy_config.reject_common_passwords}",
+                        err=True,
+                    )
                 else:
                     typer.echo("Password strength policy is disabled; a non-empty password is still required.", err=True)
                 field = "password" if operation == "user.create" else "new_password"
-                data[field] = secure_password_prompt("New password", confirmation=True)
+                validator = AuthManager(None, config=config, runtime_lifecycle=False)
+                data[field] = prompt_validated_password("New password", validator, force=data.get("force") is True)
             try:
                 result = await client.request("auth_manage", {"operation": operation, **data})
             except (ConnectionError, TimeoutError) as error:
@@ -83,6 +98,9 @@ def run(
                     typer.echo("Token creation may have completed. Inspect tokens, revoke any unknown token and create a replacement; do not retry automatically.", err=True)
                 elif operation in ("self.password.change", "password.reset", "self.session.revoke", "self.session.revoke_all", "session.revoke", "session.revoke_all"):
                     typer.echo("The operation may or may not have completed. Reauthenticate and verify; do not retry automatically.", err=True)
+                redacted = redact_stream_error(error, data.get("password"), data.get("current_password"), data.get("new_password"))
+                if redacted is not error:
+                    raise redacted from None
                 raise
             render(result)
 

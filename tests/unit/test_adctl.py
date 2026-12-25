@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from appdaemon.adctl import __main__ as adctl_main
 from appdaemon.adctl import auth_management, cli
 from appdaemon.adctl.__main__ import normalize_trailing_help
 from appdaemon.adctl.cli import app
@@ -18,9 +19,165 @@ from appdaemon.adctl.exceptions import InvalidArgumentError, OperationConflictEr
 from appdaemon.adctl.presentation import print_json, safe_text
 from appdaemon.adctl.profiles import ProfileStore
 from appdaemon.auth import AuthManager
-from appdaemon.storage import DatabaseOwnershipError, Storage
+from appdaemon.storage import DatabaseOwnershipError, Storage, StorageError
 from rich.console import Console
 from typer.testing import CliRunner
+
+
+@pytest.mark.ci
+def test_global_version_is_local():
+    result = subprocess.run(
+        [sys.executable, "-m", "appdaemon.adctl", "--url", "http://127.0.0.1:1", "--version"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == cli.__version__
+
+
+@pytest.mark.ci
+def test_bootstrap_retries_invalid_and_mismatched_passwords_with_json(tmp_path: Path):
+    (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\n", encoding="utf-8")
+    valid = "a valid long password"
+    result = subprocess.run(
+        [sys.executable, "-m", "appdaemon.adctl", "--json", "--offline", "--config-dir", str(tmp_path), "auth", "bootstrap"],
+        input=f"admin\nshort\nshort\n{valid}\nwrong-confirmation\n{valid}\n{valid}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["username"] == "admin"
+    assert "at least 15 characters" in result.stderr
+    assert "do not match" in result.stderr
+    assert valid not in result.stdout + result.stderr
+    assert "wrong-confirmation" not in result.stdout + result.stderr
+
+
+@pytest.mark.ci
+def test_bootstrap_password_prompt_cancellation(tmp_path: Path):
+    (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "appdaemon.adctl", "--offline", "--config-dir", str(tmp_path), "auth", "bootstrap"],
+        input="admin\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "Aborted" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not (tmp_path / ".storage" / "appdaemon.db").exists()
+
+
+@pytest.mark.ci
+def test_offline_force_override_still_allows_short_passwords(tmp_path: Path):
+    (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\n", encoding="utf-8")
+    args = [sys.executable, "-m", "appdaemon.adctl", "--offline", "--config-dir", str(tmp_path), "auth"]
+    bootstrap = subprocess.run(args + ["bootstrap", "--force"], input="admin\nshort\nshort\n", text=True, capture_output=True, check=False)
+    assert bootstrap.returncode == 0, bootstrap.stderr
+    reset = subprocess.run(args + ["reset-password", "admin", "--force"], input="other\nother\n", text=True, capture_output=True, check=False)
+    assert reset.returncode == 0, reset.stderr
+
+
+@pytest.mark.ci
+def test_offline_expected_error_has_no_traceback(tmp_path: Path):
+    (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\n", encoding="utf-8")
+    args = [sys.executable, "-m", "appdaemon.adctl", "--offline", "--config-dir", str(tmp_path), "auth", "bootstrap"]
+    secret = "a valid long password"
+    first = subprocess.run(args, input=f"admin\n{secret}\n{secret}\n", text=True, capture_output=True, check=False)
+    assert first.returncode == 0, first.stderr
+    second = subprocess.run(args, input=f"other\n{secret}\n{secret}\n", text=True, capture_output=True, check=False)
+    assert second.returncode == 7
+    assert "already been provisioned" in second.stderr
+    assert "Traceback" not in second.stderr
+    assert secret not in second.stdout + second.stderr
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize("error_type", [StorageError, RuntimeError])
+def test_error_reporting_does_not_expose_exception_secrets(monkeypatch, capsys, error_type):
+    secret = "sensitive-password-and-token"
+
+    def fail(**kwargs):
+        raise error_type(secret)
+
+    monkeypatch.setattr(adctl_main, "app", fail)
+    assert adctl_main.main([]) == 1
+    output = capsys.readouterr().err
+    assert secret not in output
+    if error_type is RuntimeError:
+        assert error_type.__name__ in output
+    else:
+        assert "storage" in output
+
+
+@pytest.mark.ci
+def test_online_password_retry_and_error_redaction(monkeypatch, capsys):
+    attempts = iter(["short", "a valid long password"])
+    calls = []
+
+    class Client:
+        async def request(self, request_type, data):
+            calls.append(data["operation"])
+            if data["operation"] == "password_policy.get":
+                return {"enabled": True, "min_length": 15, "max_length": 128, "reject_common_passwords": True}
+            raise cli.RemoteOperationError("invalid_argument", f"rejected {data['password']}")
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "run_online", lambda ctx: ("http://localhost:5050", None, None, {"quiet": False}))
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    monkeypatch.setattr(cli, "secure_password_prompt", lambda *args, **kwargs: next(attempts))
+    with pytest.raises(cli.RemoteOperationError) as error:
+        auth_management.run(None, "user.create", username="alice", force=False, prompt_new_password=True)
+    assert error.value.code == "invalid_argument"
+    assert "a valid long password" not in str(error.value)
+    assert "[redacted]" in str(error.value)
+    assert "at least 15 characters" in capsys.readouterr().err
+    assert calls == ["password_policy.get", "user.create"]
+
+
+@pytest.mark.ci
+def test_stream_error_redacts_connection_credentials(monkeypatch):
+    class Client:
+        async def connect(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "StreamClient", lambda *args, **kwargs: Client())
+
+    async def exercise():
+        options = {"interactive": False, "timeout": 1, "token": "sensitive-token", "verbose": False}
+        with pytest.raises(cli.RemoteOperationError) as error:
+            async with cli.stream_connection("http://localhost:5050", None, None, options):
+                raise cli.RemoteOperationError("invalid_argument", "failed with sensitive-token")
+        assert error.value.code == "invalid_argument"
+        assert "sensitive-token" not in str(error.value)
+        assert "[redacted]" in str(error.value)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.ci
+def test_online_invalid_policy_is_rejected_before_password_prompt(monkeypatch):
+    class Client:
+        async def request(self, request_type, data):
+            return {"enabled": True}
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "run_online", lambda ctx: ("http://localhost:5050", None, None, {"quiet": False}))
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    with pytest.raises(cli.ProtocolError, match="invalid password policy"):
+        auth_management.run(None, "user.create", username="alice", prompt_new_password=True)
 
 
 @pytest.mark.ci

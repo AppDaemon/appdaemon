@@ -9,10 +9,14 @@ Quick start
 
 .. code-block:: console
 
+   adctl --version
    adctl --url http://localhost:5050 version
    adctl status
    adctl state list
    adctl state get sensor.temperature
+
+``--version`` prints the local installed version without connecting. The
+``version`` command can also report the server and Stream protocol versions.
 
 State commands use the ``default`` namespace unless another namespace is
 specified with ``--namespace`` or as a namespace/entity pair:
@@ -124,7 +128,11 @@ Bootstrap prompts securely for a password and confirmation. Bootstrap creates
 the user and administrator membership in one transaction. Use ``--force`` on
 bootstrap or password recovery to bypass strength requirements only; a
 password is still required to be non-empty and within the technical input-size
-limit. Bootstrap does not change the selected authentication mode.
+limit. Invalid passwords and mismatched confirmations can be retried, or
+cancelled with Ctrl-C or end-of-file. Password prompts and policy messages go
+to standard error so successful ``--json`` output remains machine-readable.
+The server always enforces the password policy for online operations.
+Bootstrap does not change the selected authentication mode.
 
 ``auth status`` reads the configured database without modifying it and can be
 used while AppDaemon is running; its results are diagnostic, not a transaction

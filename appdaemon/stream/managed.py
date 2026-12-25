@@ -4,6 +4,7 @@ import asyncio
 import heapq
 import itertools
 import json
+import re
 from contextvars import ContextVar
 from typing import Callable
 
@@ -218,7 +219,10 @@ class ManagedADStream(ADStream):
 class ManagedRequestHandler(RequestHandler):
     def __init__(self, ad, adstream, handle, request):
         super().__init__(ad, adstream, handle, request)
-        self.source = request_security(request).client
+        security = request_security(request)
+        self.source = security.client
+        self._peer = security.peer
+        self._pending_client_name = None
         self.auth_context = None
         self.authed = False
         self._upgrade_request = request
@@ -241,7 +245,14 @@ class ManagedRequestHandler(RequestHandler):
     def _authentication_timeout(self):
         self._handshake_timer = None
         if not self.authed:
-            self.logger.info("Managed stream authentication timed out")
+            name = self._pending_client_name
+            if name is not None:
+                name = re.sub(r"ad_at_[A-Za-z0-9_-]{43}|(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])", "[redacted]", name)
+            self.logger.info(
+                "Managed stream authentication timed out (peer=%s, client=%s)",
+                json.dumps(self._peer, ensure_ascii=True) if self._peer is not None else "unknown",
+                json.dumps(name, ensure_ascii=True) if name is not None else "unknown",
+            )
             self._invalidate("authentication_timeout")
 
     async def _request(self, msg):
@@ -380,6 +391,7 @@ class ManagedRequestHandler(RequestHandler):
         client_name = data.get("client_name")
         if not isinstance(client_name, str) or not client_name or len(client_name) > 256:
             raise RequestHandlerException("client_name required")
+        self._pending_client_name = client_name
         if not self.AD.auth.rate_limiter.admit(self.source or "<unknown>"):
             await self.AD.auth.audit_stream_authentication(None, method="stream", source=self.source, failure_category="rate_limited")
             raise RequestHandlerException("authorization failed")
