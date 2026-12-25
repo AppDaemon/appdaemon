@@ -21,6 +21,7 @@ from appdaemon.auth import (
     ProtectedAdministratorError,
 )
 from appdaemon.models.config.appdaemon import AuthConfig
+from appdaemon.models.config.log import AppDaemonFullLogConfig
 from appdaemon.models.config.yaml import MainConfig
 from appdaemon.storage import Storage
 from sqlalchemy import event as sqlalchemy_event
@@ -605,15 +606,34 @@ async def test_successful_audit_records_only_after_commit(tmp_path: Path):
     await storage.dispose()
 
 
+@pytest.mark.ci
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [None, "Audit Log"])
+async def test_configured_audit_log_writes_to_file(tmp_path: Path, make_logging, name):
+    audit_file = tmp_path / "audit.log"
+    main_file = tmp_path / "main.log"
+    audit_config = {"filename": str(audit_file)}
+    if name is not None:
+        audit_config["name"] = name
+    config = AppDaemonFullLogConfig.model_validate({"main_log": {"filename": str(main_file)}, "audit": audit_config})
+    logs = make_logging(config.model_dump(mode="python", by_alias=True, exclude_unset=True))
+    auth = AuthManager(SimpleNamespace(storage=Storage(tmp_path), logging=logs))
+    auth.configure_legacy("correct-secret", 4)
+
+    assert await auth.authenticate_legacy_browser("wrong-secret", source="client") is None
+    assert "audit_event" in audit_file.read_text()
+    assert "audit_event" not in main_file.read_text()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dedicated", [False, True])
 async def test_legacy_audit_routing_json_and_redaction(tmp_path, make_logging, capsys, dedicated):
     config = {"main_log": {"filename": "STDOUT", "output_format": "json"}}
     if dedicated:
-        config["audit_log"] = {"filename": "STDOUT", "output_format": "json"}
+        config["audit"] = {"filename": "STDOUT", "output_format": "json"}
     logs = make_logging(config)
-    assert logs.get_audit() is (logs.config["audit_log"]["logger"] if dedicated else logs.get_logger())
-    assert ("audit_log" in logs.config) is dedicated
+    assert logs.get_audit() is (logs.config["audit"]["logger"] if dedicated else logs.get_logger())
+    assert ("audit" in logs.config) is dedicated
     auth = AuthManager(SimpleNamespace(storage=Storage(tmp_path), logging=logs))
     auth.configure_legacy("correct-secret", 4)
     assert await auth.authenticate_legacy_browser("wrong-secret", source="client\nforged\x00entry") is None

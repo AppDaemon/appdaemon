@@ -42,7 +42,7 @@ async def server(tmp_path):
     ad.services.services_lock = threading.RLock()
     ad.services.app_registered_services = defaultdict(set)
     ad.state.get_entity.return_value = {"sensor.example": {"state": "on"}}
-    ad.logging.get_admin_logs = AsyncMock(return_value={"audit_log": {"lines": ["audit"]}})
+    ad.logging.get_admin_logs = AsyncMock(return_value={"audit": {"lines": ["audit"]}})
     ad.thread_async.call_async_no_wait.side_effect = lambda fn, *args: asyncio.create_task(fn(*args))
 
     auth_http = ManagedHTTPAuth(ad.auth)
@@ -201,11 +201,11 @@ async def test_nonadministrator_session_and_log_access(tmp_path):
         _, cookie = await ad.auth.login("user", "x" * 15)
         assert (await client.get("/api/appdaemon/state", cookies={"ad_session": cookie})).status == 403
         response = await client.get("/api/appdaemon/logs", cookies={"ad_session": cookie})
-        assert response.status == 200 and (await response.json())["logs"]["audit_log"]["lines"] == ["audit"]
+        assert response.status == 200 and (await response.json())["logs"]["audit"]["lines"] == ["audit"]
         client.session.cookie_jar.update_cookies({"ad_session": cookie}, response_url=client.make_url("/"))
         async with client.ws_connect("/stream", headers={"Origin": str(client.make_url("/")).rstrip("/")}) as socket:
             assert (await request(socket, "hello", {"client_name": "browser"}))["response_success"]
-            assert (await request(socket, "get_logs"))["data"]["audit_log"]["lines"] == ["audit"]
+            assert (await request(socket, "get_logs"))["data"]["audit"]["lines"] == ["audit"]
             assert (await request(socket, "listen_event", {"namespace": "admin", "event": "__AD_LOG_EVENT"}))["response_success"]
             handler = next(iter(http.stream.handlers.values()))
             await handler._event({"namespace": "admin", "event_type": "__AD_LOG_EVENT", "data": {"message": "audit"}})

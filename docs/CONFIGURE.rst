@@ -161,9 +161,19 @@ rejected before verification; sign in again to obtain a compatible cookie.
 
 Browser and stream authentication attempts and failed legacy API credentials
 produce audit events. Audit records use the main log by default; an explicit
-``audit_log`` destination can be configured through the normal logging
-configuration. HTTP access logs omit query strings and request headers to
-avoid recording credentials supplied in URLs or referrers.
+``audit`` destination can be configured under the top-level ``logs``
+section:
+
+.. code:: yaml
+
+    logs:
+      audit:
+        filename: /path/to/logs/audit.log
+
+The parent directory must exist and be writable by AppDaemon. If using the
+previous ``audit_log`` configuration, rename it to ``audit``; ``audit_log``
+no longer selects the audit destination. HTTP access logs omit query strings
+and request headers to avoid recording credentials supplied in URLs or referrers.
 
 The default authentication configuration is:
 
@@ -676,10 +686,10 @@ logs
 ====
 
 This section is entirely optional. It consists of a number of log entries that describe both *system* and *user* logs.
-The logs named ``main_log``, ``error_log``, ``diag_log`` and ``access_log`` have special significance and are used to describe AppDaemons *system* logs.
+The logs named ``main_log``, ``error_log``, ``diag_log``, ``access_log`` and ``audit`` have special significance and are used to describe AppDaemons *system* logs.
 Any other named log under this section will result in the creation of a *user* log, which can be written to by your apps.
 
-The 4 built-in *system* logs are the following:
+The built-in *system* logs are the following:
 
 -  ``main_log`` is the path to where you want ``AppDaemon`` to
    keep its main log.
@@ -690,8 +700,9 @@ The 4 built-in *system* logs are the following:
    file, if not specified, the output will be sent to STDERR.
 -  ``diag_log`` is the name of the log file for diagnostic information. This will contain information form the ``log_thread_actions`` parameter, as well as information dumped from AppDaemon's internal state when the AppDaemon process is sent a ``SIGUSR1`` signal.
 - ``access_log`` is the log that AppDaemon will write access information to for HADashboard and the admin interface.
+- ``audit`` is the log for authentication and authorization audit events. If it is not configured, audit events are written to ``main_log``.
 
-All 4 logs have defaults, so they do not need to be specified, but if any parameters are defined, they will override the defaults.
+These logs do not need to be specified, but if any parameters are defined, they will override the defaults.
 
 A simple logs section might look like this:
 

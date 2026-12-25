@@ -4,19 +4,7 @@
 
 **Features**
 
-- Added interactive administrator and personal management of access tokens,
-  sessions and passwords through the stream API and `adctl`.
-- Added administrator-only stream and interactive `adctl` management of users,
-  capability groups, memberships and the capability catalog.
-- Added single-hop trusted proxy request resolution for managed authentication
-  and offline `adctl auth validate` prerequisite checks.
-- Integrated managed authentication with production startup, HTTP routing and
-  WebSocket ownership. Managed mode requires explicit configuration and an
-  enabled interactive administrator; legacy mode remains the default.
-- Added the AppDaemon 5 authentication and authorization Phase 1 foundation:
-  database models and migrations, capabilities and the Administrators group,
-  Argon2id passwords, access tokens, interactive sessions, audit events, and
-  offline `adctl auth` provisioning and recovery commands.
+- Added Authentication Framework
 - Added Extension Framework
 - Added versioning to the admin stream
 - Added database-backed core storage with SQLite, Alembic migrations and configuration-directory portability
@@ -35,28 +23,6 @@
 
 **Fixes**
 
-- Improved `adctl` and Python Stream diagnostics for older servers and
-  unavailable managed authentication.
-- Bound tracked managed stream connections, unauthenticated handshake time and
-  serialized outbound message size. Isolated AppDaemon instances now have
-  independent app-update locks.
-- Coordinate AppDaemon and offline authentication writes with a database-scoped
-  process lock, and support configured SQLite locations for offline recovery.
-- In managed WebSockets, invalidate affected connections after
-  committed authentication changes, schedule expiry, bound pending deliveries
-  and recover failed runtime publications.
-- Recheck managed deliveries at the send lock and clean up failed or closed
-  WebSocket connections.
-- Make initial administrator bootstrap atomic, and prevent offline authentication
-  changes from targeting the wrong database when custom storage is configured.
-- Avoid echoing stream handshake credentials in success and error responses.
-- Prevent activity notifications from reviving expired interactive sessions.
-- Require verified managed passwords before issuing interactive sessions.
-- Omit query strings and request headers from HTTP access logs to protect credentials.
-- Reject legacy stream cookies with malformed or mismatched bcrypt work factors
-  before verification, matching HTTP cookie handling.
-- Bound legacy stream authentication attempts and reject malformed stream
-  request types without terminating the connection.
 - Deliver stream updates independently to every matching subscription, while keeping state changes separate from general events.
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
 
