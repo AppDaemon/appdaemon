@@ -9,7 +9,7 @@
 # The image is written out literally (not via ARGs) so Dependabot can keep its digest up to date; Dependabot only
 # refreshes the digest of this tag, moving to a new Python or Alpine version is a manual change.
 ARG PYTHON_RELEASE=3.12
-FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:0.10.2@sha256:94a23af2d50e97b87b522d3cea24aaf8a1faedec1344c952767434f69585cbf9 AS uv-arm64
+FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv-arm64
 
 FROM python:3.12-alpine3.23@sha256:9a7b46da82fe49a9118e0aa7e35ac3b831aa53ad4f4ebf3e16654732bc958a62 AS base
 
