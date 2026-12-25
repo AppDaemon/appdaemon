@@ -1,20 +1,35 @@
 import asyncio
+import getpass
 import math
 import os
 import re
 import sqlite3
+import sys
+import warnings
 from contextlib import contextmanager, closing
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional
+from urllib.parse import urlparse
 
+import aiohttp
 import typer
 from typer.core import TyperGroup
 from rich.table import Table
 from rich.text import Text
 from pydantic import ValidationError
 
-from appdaemon.stream_client import ProtocolError, StreamClient
+from appdaemon.stream_client import (
+    AuthenticationError,
+    ConnectionError,
+    PermissionDeniedError,
+    ProtocolError,
+    RemoteOperationError,
+    StreamClient,
+    TimeoutError as StreamTimeoutError,
+    UnsupportedOperationError,
+    validate_server_url,
+)
 from appdaemon.version import __version__
 from appdaemon.auth import AuthConfigurationError, AuthManager
 from appdaemon.models.config.appdaemon import AuthConfig
@@ -29,6 +44,7 @@ from .exceptions import (
 )
 from .presentation import console, print_json, safe_text, write_diagnostic
 from .profiles import ProfileStore
+from .auth_management import register as register_auth_management
 
 GLOBAL_VALUE_OPTIONS = {
     "--profile",
@@ -43,6 +59,7 @@ GLOBAL_VALUE_OPTIONS = {
     "--color",
     "--no-color",
     "--yes",
+    "--interactive",
     "-v",
     "-q",
     "-y",
@@ -61,10 +78,7 @@ GLOBAL_OPTIONS_WITH_VALUES = {
 def normalize_global_options(args: list[str]) -> list[str]:
     """Allow global adctl options before or after any subcommand."""
     normalized = list(args)
-    profile_add = any(
-        normalized[index:index + 2] == ["profile", "add"]
-        for index in range(len(normalized) - 1)
-    )
+    profile_add = any(normalized[index : index + 2] == ["profile", "add"] for index in range(len(normalized) - 1))
     globals_: list[str] = []
     remaining: list[str] = []
     index = 0
@@ -137,6 +151,7 @@ auth_app = typer.Typer(
 app.add_typer(profile_app)
 app.add_typer(state_app)
 app.add_typer(auth_app)
+register_auth_management(auth_app)
 
 
 @app.callback()
@@ -145,12 +160,8 @@ def global_options(
     profile: Optional[str] = typer.Option(None, "--profile", help="Connection profile name."),
     url: Optional[str] = typer.Option(None, "--url", help="AppDaemon server URL."),
     offline: bool = typer.Option(False, "--offline", help="Select local/offline management mode."),
-    config_dir: Optional[str] = typer.Option(
-        None, "--config-dir", help="Local AppDaemon server configuration directory for offline operations."
-    ),
-    client_config_dir: Optional[str] = typer.Option(
-        None, "--client-config-dir", help="Override the local adctl profile configuration directory."
-    ),
+    config_dir: Optional[str] = typer.Option(None, "--config-dir", help="Local AppDaemon server configuration directory for offline operations."),
+    client_config_dir: Optional[str] = typer.Option(None, "--client-config-dir", help="Override the local adctl profile configuration directory."),
     json_output: bool = typer.Option(False, "--json", help="Write machine-readable JSON results."),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Write connection and operation diagnostics to stderr."),
     quiet: bool = typer.Option(False, "--quiet", "-q", help="Suppress nonessential success messages."),
@@ -158,6 +169,7 @@ def global_options(
     color: str = typer.Option("auto", "--color", help="Color mode: auto, always, or never."),
     no_color: bool = typer.Option(False, "--no-color", help="Disable ANSI color output."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Confirm destructive operations."),
+    interactive: bool = typer.Option(False, "--interactive", help="Prompt for a managed username and password."),
 ) -> None:
     if color not in {"auto", "always", "never"}:
         raise InvalidArgumentError("--color must be one of: auto, always, never")
@@ -181,12 +193,23 @@ def global_options(
         color=color,
         no_color=no_color,
         yes=yes,
+        interactive=interactive,
     )
 
 
 def diagnostic(options: dict, message: str) -> None:
     if options["verbose"]:
         write_diagnostic(f"adctl: {message}")
+
+
+def secure_password_prompt(label: str, *, confirmation: bool = False) -> str:
+    try:
+        with warnings.catch_warnings():
+            if sys.stdin.isatty():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+            return typer.prompt(label, hide_input=True, confirmation_prompt=confirmation, err=True)
+    except getpass.GetPassWarning as error:
+        raise InvalidArgumentError("Unable to hide password input on this terminal") from error
 
 
 def apply_auth_local_options(
@@ -221,10 +244,106 @@ def run_online(ctx: typer.Context) -> tuple[str, str | None, str | None, dict]:
     diagnostic(options, "Resolving online connection settings")
     server_url, selected_profile = store.resolve(url=options["url"], profile=options["profile"])
     token = os.getenv("ADCTL_TOKEN")
+    if options["interactive"] and token is not None:
+        raise InvalidArgumentError("--interactive cannot be combined with ADCTL_TOKEN")
     options["token"] = token
-    password = store.password(selected_profile) if token is None else None
-    cookie = os.getenv("ADCTL_COOKIE") if token is None else None
+    password = store.password(selected_profile) if token is None and not options["interactive"] else None
+    cookie = os.getenv("ADCTL_COOKIE") if token is None and not options["interactive"] else None
     return server_url, password, cookie, options
+
+
+async def _missing_managed_login(base: str, timeout: float) -> RemoteOperationError:
+    fallback = "Managed login is unavailable at this URL. The server may be older, use legacy authentication, or have an incorrect proxy path; check its version and configuration."
+    try:
+        async with StreamClient(base, timeout=timeout, client_name="adctl") as client:
+            has_handshake_identity = client.auth_context is not None
+            try:
+                identity = await client.get_auth_context()
+            except UnsupportedOperationError:
+                return RemoteOperationError(
+                    "unsupported_operation",
+                    "Server does not support identity discovery and managed login is unavailable. Upgrade AppDaemon and configure managed authentication; also check the proxy path.",
+                )
+            method = identity.get("auth_method")
+            if not has_handshake_identity and isinstance(method, str) and method.startswith("legacy"):
+                return RemoteOperationError(
+                    "unsupported_operation",
+                    "Server is using legacy authentication mode. Configure managed authentication before using interactive management.",
+                )
+    except AuthenticationError:
+        pass
+    return RemoteOperationError("unavailable", fallback)
+
+
+@asynccontextmanager
+async def interactive_session(server_url: str, timeout: float):
+    validate_server_url(server_url)
+    parsed = urlparse(server_url)
+    scheme = {"ws": "http", "wss": "https", "http": "http", "https": "https"}[parsed.scheme]
+    origin = parsed._replace(scheme=scheme, path="", params="", query="", fragment="").geturl()
+    prefix = parsed.path.rstrip("/")
+    if prefix.endswith("/stream"):
+        prefix = prefix[:-7]
+    base = origin + prefix
+    timeout_config = aiohttp.ClientTimeout(total=timeout)
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True), timeout=timeout_config) as session:
+        try:
+            async with session.get(base + "/api/appdaemon/auth/csrf", allow_redirects=False) as response:
+                if response.status == 404:
+                    raise await _missing_managed_login(base, timeout)
+                if response.status == 401:
+                    raise AuthenticationError("Managed login initialization requires authentication")
+                if response.status == 403:
+                    raise PermissionDeniedError("Managed login initialization was forbidden")
+                if response.status == 429:
+                    raise RemoteOperationError("rate_limited", "Managed login is rate limited; try again later")
+                if response.status != 200:
+                    raise RemoteOperationError("unavailable", f"Managed login initialization failed (HTTP {response.status}); check server and proxy configuration.")
+                try:
+                    csrf_data = await response.json()
+                except (ValueError, aiohttp.ContentTypeError) as error:
+                    raise ProtocolError("Invalid managed login response") from error
+                if not isinstance(csrf_data, dict) or not isinstance(csrf_data.get("csrf_token"), str):
+                    raise ProtocolError("Invalid managed login response")
+                csrf = csrf_data["csrf_token"]
+            username = typer.prompt("Username", err=True)
+            password = secure_password_prompt("Password")
+            headers = {"Origin": origin, "X-CSRF-Token": csrf}
+            async with session.post(base + "/api/appdaemon/auth/login", headers=headers, json={"username": username, "password": password}, allow_redirects=False) as response:
+                if response.status != 200:
+                    if response.status == 429:
+                        raise RemoteOperationError("rate_limited", "Managed login is rate limited; try again later")
+                    if response.status == 403:
+                        raise PermissionDeniedError("Managed login was forbidden; check CSRF and proxy configuration")
+                    if response.status == 400:
+                        raise RemoteOperationError("invalid_argument", "Managed login request was rejected as invalid")
+                    if response.status == 401:
+                        raise AuthenticationError("Managed login failed: invalid credentials")
+                    raise RemoteOperationError("unavailable", f"Managed login failed (HTTP {response.status}); check the server")
+                cookie = response.cookies.get("ad_session")
+                if cookie is None:
+                    raise AuthenticationError("Managed login did not return a session")
+                credential = cookie.value
+            password = ""
+            try:
+                yield credential
+            finally:
+                try:
+                    async with session.post(base + "/api/appdaemon/auth/logout", headers=headers, json={}, allow_redirects=False) as response:
+                        if response.status != 200:
+                            raise AuthenticationError(f"Managed logout failed (HTTP {response.status}); the temporary session may remain active.")
+                except asyncio.TimeoutError as error:
+                    raise StreamTimeoutError(
+                        "Managed logout timed out; command outcome may be uncertain and the temporary session may remain active. Reauthenticate and verify; do not retry automatically."
+                    ) from error
+                except (aiohttp.ClientError, OSError) as error:
+                    raise ConnectionError(
+                        "Managed logout failed; command outcome may be uncertain and the temporary session may remain active. Reauthenticate and verify; do not retry automatically."
+                    ) from error
+        except asyncio.TimeoutError as error:
+            raise StreamTimeoutError("Timed out during managed authentication") from error
+        except (aiohttp.ClientError, OSError) as error:
+            raise ConnectionError("Unable to connect for managed authentication") from error
 
 
 @asynccontextmanager
@@ -234,6 +353,15 @@ async def stream_connection(
     cookie: str | None,
     options: dict,
 ):
+    if options.get("interactive"):
+        async with interactive_session(server_url, options["timeout"]) as credential:
+            client = StreamClient(server_url, session_cookie=credential, timeout=options["timeout"], client_name="adctl")
+            try:
+                await client.connect()
+                yield client
+            finally:
+                await client.close()
+        return
     client = StreamClient(
         server_url,
         password=password,
@@ -554,9 +682,7 @@ def auth_validate(
         raise InvalidArgumentError("HTTP configuration requires a URL")
     if http_config is not None and http_config.transport != "ws":
         raise InvalidArgumentError("Managed authentication requires WebSocket transport")
-    if auth_config.allow_legacy_password and (
-        http_config is None or http_config.password is None or not http_config.password.get_secret_value()
-    ):
+    if auth_config.allow_legacy_password and (http_config is None or http_config.password is None or not http_config.password.get_secret_value()):
         raise InvalidArgumentError("Legacy password compatibility requires an HTTP password")
     manager = AuthManager(
         _offline_storage(directory, storage_config),
@@ -652,9 +778,7 @@ def auth_status(
     config_dir: Optional[str] = typer.Option(None, "--config-dir", help="Local AppDaemon server configuration directory."),
 ) -> None:
     """Show offline authentication database status without migrating or creating a database."""
-    options = apply_auth_local_options(
-        ctx, json_output=json_output, offline=offline, config_dir=config_dir
-    )
+    options = apply_auth_local_options(ctx, json_output=json_output, offline=offline, config_dir=config_dir)
     server_config_dir = _offline_config_dir(options)
     _, storage_config = _load_offline_config(server_config_dir)
     storage = _offline_storage(server_config_dir, storage_config)
@@ -668,12 +792,7 @@ def auth_status(
         except sqlite3.Error as error:
             raise InvalidArgumentError("Authentication database cannot be read") from error
         with closing(connection):
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "auth_users" in tables:
                 user_count = int(connection.execute("SELECT COUNT(*) FROM auth_users").fetchone()[0])
                 provisioned = user_count > 0
@@ -731,9 +850,7 @@ def auth_password_policy(
     config_dir: Optional[str] = typer.Option(None, "--config-dir", help="Local AppDaemon server configuration directory."),
 ) -> None:
     """Display the effective offline password policy."""
-    options = apply_auth_local_options(
-        ctx, json_output=json_output, offline=offline, config_dir=config_dir
-    )
+    options = apply_auth_local_options(ctx, json_output=json_output, offline=offline, config_dir=config_dir)
     server_config_dir = _offline_config_dir(options)
     auth_config, _ = _load_offline_config(server_config_dir)
     policy = AuthManager(
@@ -765,9 +882,7 @@ def auth_bootstrap(
     config_dir: Optional[str] = typer.Option(None, "--config-dir", help="Local AppDaemon server configuration directory."),
 ) -> None:
     """Create the initial administrator account offline."""
-    options = apply_auth_local_options(
-        ctx, json_output=json_output, offline=offline, config_dir=config_dir
-    )
+    options = apply_auth_local_options(ctx, json_output=json_output, offline=offline, config_dir=config_dir)
     server_config_dir = _offline_config_dir(options)
     auth_config, storage_config = _load_offline_config(server_config_dir, require_file=True)
     manager = AuthManager(
@@ -780,15 +895,12 @@ def auth_bootstrap(
     if policy.enabled:
         console(options["color"], options["no_color"]).print(
             Text(
-                f"Password requirements: {policy.min_length}-{policy.max_length} characters"
-                + ("; reject common passwords" if policy.reject_common_passwords else ""),
+                f"Password requirements: {policy.min_length}-{policy.max_length} characters" + ("; reject common passwords" if policy.reject_common_passwords else ""),
                 style="yellow",
             )
         )
     else:
-        console(options["color"], options["no_color"]).print(
-            Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow")
-        )
+        console(options["color"], options["no_color"]).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
 
     username = typer.prompt("Administrator username")
     password = typer.prompt("Password", hide_input=True)
@@ -828,9 +940,7 @@ def auth_reset_password(
     config_dir: Optional[str] = typer.Option(None, "--config-dir", help="Local AppDaemon server configuration directory."),
 ) -> None:
     """Reset an administrator password offline and revoke interactive sessions."""
-    options = apply_auth_local_options(
-        ctx, json_output=json_output, offline=offline, config_dir=config_dir
-    )
+    options = apply_auth_local_options(ctx, json_output=json_output, offline=offline, config_dir=config_dir)
     server_config_dir = _offline_config_dir(options)
     auth_config, storage_config = _load_offline_config(server_config_dir, require_file=True)
     manager = AuthManager(
@@ -848,9 +958,7 @@ def auth_reset_password(
             )
         )
     else:
-        console(options["color"], options["no_color"]).print(
-            Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow")
-        )
+        console(options["color"], options["no_color"]).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
 
     password = typer.prompt("New password", hide_input=True)
     confirmation = typer.prompt("Confirm password", hide_input=True)
@@ -880,7 +988,4 @@ def auth_reset_password(
     if options["json"]:
         print_json(data)
     elif not options["quiet"]:
-        console(options["color"], options["no_color"]).print(
-            Text("Password reset and interactive sessions revoked: ", style="green")
-            + safe_text(data["username"], style="cyan")
-        )
+        console(options["color"], options["no_color"]).print(Text("Password reset and interactive sessions revoked: ", style="green") + safe_text(data["username"], style="cyan"))

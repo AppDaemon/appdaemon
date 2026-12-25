@@ -1,14 +1,17 @@
 import asyncio
+import getpass
 import io
 import json
 import shutil
 import sqlite3
 import subprocess
 import sys
+import warnings
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from appdaemon.adctl import cli
+from appdaemon.adctl import auth_management, cli
 from appdaemon.adctl.__main__ import normalize_trailing_help
 from appdaemon.adctl.cli import app
 from appdaemon.adctl.exceptions import InvalidArgumentError, OperationConflictError
@@ -18,6 +21,112 @@ from appdaemon.auth import AuthManager
 from appdaemon.storage import DatabaseOwnershipError, Storage
 from rich.console import Console
 from typer.testing import CliRunner
+
+
+@pytest.mark.ci
+def test_secure_password_prompt_rejects_echoing_terminal(monkeypatch):
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    def insecure_prompt(*args, **kwargs):
+        warnings.warn("Cannot hide password", getpass.GetPassWarning)
+
+    monkeypatch.setattr(cli.typer, "prompt", insecure_prompt)
+    with pytest.raises(InvalidArgumentError, match="Unable to hide"):
+        cli.secure_password_prompt("Password")
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [(OSError("network down"), cli.ConnectionError), (TimeoutError(), cli.StreamTimeoutError)],
+)
+def test_interactive_logout_failure_reports_possible_abandoned_session(monkeypatch, failure, error_type):
+    class Response:
+        status = 200
+
+        def __init__(self):
+            self.cookies = {"ad_session": type("Cookie", (), {"value": "test-session"})()}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return {"csrf_token": "csrf"}
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            return Response()
+
+        def post(self, url, **kwargs):
+            if url.endswith("/logout"):
+                raise failure
+            return Response()
+
+    monkeypatch.setattr(cli.aiohttp, "ClientSession", lambda **kwargs: Session())
+    monkeypatch.setattr(cli.typer, "prompt", lambda *args, **kwargs: "user")
+    monkeypatch.setattr(cli, "secure_password_prompt", lambda *args, **kwargs: "password")
+
+    async def exercise():
+        with pytest.raises(error_type, match="temporary session may remain active"):
+            async with cli.interactive_session("http://localhost:5050", 10):
+                pass
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    ("operation", "message"),
+    [("self.token.create", "token creation may have completed"), ("self.session.revoke", "may or may not have completed")],
+)
+def test_ambiguous_management_failure_is_not_retried(monkeypatch, operation, message):
+    calls = []
+
+    class Client:
+        async def request(self, request_type, data):
+            calls.append((request_type, data["operation"]))
+            raise cli.ConnectionError("disconnected")
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "run_online", lambda ctx: ("http://localhost:5050", None, None, {"quiet": False}))
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    with pytest.raises(cli.ConnectionError, match=message):
+        auth_management.run(None, operation)
+    assert calls == [("auth_manage", operation)]
+
+
+@pytest.mark.ci
+def test_token_creation_server_error_warns_of_possible_commit_without_retry(monkeypatch, capsys):
+    calls = []
+
+    class Client:
+        async def request(self, request_type, data):
+            calls.append(data["operation"])
+            raise cli.RemoteOperationError("unavailable", "storage unavailable")
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "run_online", lambda ctx: ("http://localhost:5050", None, None, {"quiet": False}))
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    with pytest.raises(cli.RemoteOperationError) as error:
+        auth_management.run(None, "self.token.create")
+    assert error.value.code == "unavailable"
+    assert calls == ["self.token.create"]
+    assert "may have completed" in capsys.readouterr().err
 
 
 def test_profile_store_round_trip(tmp_path: Path):
@@ -61,17 +170,11 @@ def test_auth_status_accepts_json_after_subcommand(tmp_path: Path):
     [
         (
             "appdaemon.yaml",
-            (
-                "appdaemon:\n  latitude: 0\n  longitude: 0\n  elevation: 0\n  time_zone: UTC\n"
-                "http:\n  url: http://localhost:5050\n  password: !secret web_password\n  trusted_proxies: [127.0.0.1]\n"
-            ),
+            ("appdaemon:\n  latitude: 0\n  longitude: 0\n  elevation: 0\n  time_zone: UTC\nhttp:\n  url: http://localhost:5050\n  password: !secret web_password\n  trusted_proxies: [127.0.0.1]\n"),
         ),
         (
             "appdaemon.toml",
-            (
-                '[appdaemon]\nlatitude = 0\nlongitude = 0\nelevation = 0\ntime_zone = "UTC"\n'
-                '[http]\nurl = "http://localhost:5050"\npassword = "!secret web_password"\ntrusted_proxies = ["127.0.0.1"]\n'
-            ),
+            ('[appdaemon]\nlatitude = 0\nlongitude = 0\nelevation = 0\ntime_zone = "UTC"\n[http]\nurl = "http://localhost:5050"\npassword = "!secret web_password"\ntrusted_proxies = ["127.0.0.1"]\n'),
         ),
     ],
 )
@@ -121,10 +224,7 @@ def test_auth_validate_rejects_bad_proxy_and_database_ownership(tmp_path: Path):
 def test_auth_validate_custom_database_and_copied_stale_lock(tmp_path: Path, storage, database):
     source = tmp_path / "source"
     source.mkdir()
-    content = (
-        "appdaemon:\n  latitude: 0\n  longitude: 0\n  elevation: 0\n  time_zone: UTC\n"
-        + storage
-    )
+    content = "appdaemon:\n  latitude: 0\n  longitude: 0\n  elevation: 0\n  time_zone: UTC\n" + storage
     (source / "appdaemon.yaml").write_text(content, encoding="utf-8")
     runner = CliRunner()
     args = ["--offline", "--config-dir", str(source)]
@@ -140,8 +240,7 @@ def test_auth_validate_custom_database_and_copied_stale_lock(tmp_path: Path, sto
 
 @pytest.mark.parametrize(
     "extra",
-    ["auth:\n  mode: invalid\n", "http:\n  url: http://localhost:5050\n  transport: sockjs\n",
-     "http:\n  trusted_proxies: []\n"],
+    ["auth:\n  mode: invalid\n", "http:\n  url: http://localhost:5050\n  transport: sockjs\n", "http:\n  trusted_proxies: []\n"],
 )
 def test_auth_validate_rejects_invalid_auth_or_http(tmp_path: Path, extra):
     base = "appdaemon:\n  latitude: 0\n  longitude: 0\n  elevation: 0\n  time_zone: UTC\n"
@@ -151,10 +250,7 @@ def test_auth_validate_rejects_invalid_auth_or_http(tmp_path: Path, extra):
 
 
 def test_auth_validate_rejects_unresolved_toml_secret(tmp_path: Path):
-    config = (
-        '[appdaemon]\nlatitude = 0\nlongitude = 0\nelevation = 0\ntime_zone = "UTC"\n'
-        '[http]\nurl = "http://localhost:5050"\npassword = "!secret missing"\n'
-    )
+    config = '[appdaemon]\nlatitude = 0\nlongitude = 0\nelevation = 0\ntime_zone = "UTC"\n[http]\nurl = "http://localhost:5050"\npassword = "!secret missing"\n'
     (tmp_path / "appdaemon.toml").write_text(config, encoding="utf-8")
     result = CliRunner().invoke(app, ["auth", "validate", "--offline", "--config-dir", str(tmp_path)])
     assert isinstance(result.exception, InvalidArgumentError)
@@ -241,9 +337,7 @@ def test_offline_bootstrap_and_recovery_use_same_database(tmp_path: Path):
     assert bootstrap.exit_code == 0, bootstrap.exception
     status = runner.invoke(app, ["auth", "status", *common, "--json"])
     assert json.loads(status.stdout)["user_count"] == 1
-    recovery = runner.invoke(
-        app, ["auth", "reset-password", "admin", *common], input=f"{replacement}\n{replacement}\n"
-    )
+    recovery = runner.invoke(app, ["auth", "reset-password", "admin", *common], input=f"{replacement}\n{replacement}\n")
     assert recovery.exit_code == 0, recovery.exception
     assert original not in bootstrap.stdout
     assert replacement not in recovery.stdout
@@ -302,9 +396,7 @@ def test_auth_password_policy_accepts_json_after_subcommand(tmp_path: Path):
 
 
 def test_global_options_are_normalized_after_state_subcommands():
-    assert cli.normalize_global_options(
-        ["state", "get", "sensor.temperature", "--json", "--url", "http://localhost:5050"]
-    ) == [
+    assert cli.normalize_global_options(["state", "get", "sensor.temperature", "--json", "--url", "http://localhost:5050"]) == [
         "--json",
         "--url",
         "http://localhost:5050",
@@ -323,9 +415,7 @@ def test_global_options_are_normalized_after_state_subcommands():
 
 def test_profile_show_human_readable_output(tmp_path: Path):
     ProfileStore(tmp_path).add("home", "http://localhost:5050")
-    result = CliRunner().invoke(
-        app, ["--client-config-dir", str(tmp_path), "--no-color", "profile", "show", "home"]
-    )
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "--no-color", "profile", "show", "home"])
     assert result.exit_code == 0, result.exception
     assert "URL: http://localhost:5050" in result.stdout
     assert "Default: yes" in result.stdout

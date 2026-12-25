@@ -22,6 +22,91 @@ specified with ``--namespace`` or as a namespace/entity pair:
    adctl state get --namespace default sensor.temperature
    adctl state get default/sensor.temperature
 
+Online authentication management
+--------------------------------
+
+Use ``--interactive`` to prompt for a managed username and hidden password.
+Each invocation uses the normal HTTP login and same-origin WebSocket session,
+then logs out; credentials are not stored. Use HTTPS on untrusted networks and
+configure trusted proxies as described in :doc:`CONFIGURE`. Normal login rate
+limits apply, including successful attempts; frequent scripted invocations can
+receive HTTP 429. Existing legacy credentials and ``ADCTL_TOKEN`` continue to
+work for operations they authorize, but neither grants management access.
+The client checks the managed login endpoint before prompting. When discovery
+identifies an older server without identity discovery or an AppDaemon 5
+server using legacy mode, it reports that management is unavailable and
+suggests upgrading or enabling managed authentication. If the endpoint is
+missing and the server requires legacy credentials before discovery, its mode
+cannot be determined without credentials; check the server version, mode and
+reverse-proxy path. A missing endpoint can also indicate a misconfigured proxy.
+``auth whoami`` reports unsupported identity discovery rather than inventing
+an identity when an older Stream server returns ``unavailable request``.
+
+.. code-block:: console
+
+   adctl --interactive auth user list --json
+   adctl --interactive auth user create alice "Alice"
+   adctl --interactive auth user create robot "Robot" --passwordless
+   adctl --interactive auth user password-policy
+   adctl --interactive auth group create operators --description "Operators"
+   adctl --interactive auth capability list
+   adctl --interactive auth group capability add operators state.read
+   adctl --interactive auth user group add alice operators
+   adctl --interactive auth user show alice
+
+``auth user`` also provides ``update``, ``enable``, ``disable`` and ``delete``;
+``auth group`` provides ``list``, ``show``, ``update`` and ``delete``. Both
+membership and group capability commands provide ``add`` and ``remove``.
+Use ``--yes`` for scripted destructive operations. User creation prompts for
+the new password and displays the configured strength policy; ``--force``
+explicitly overrides strength checks. Passwordless users cannot log in
+interactively.
+
+Personal account and credential management uses the same interactive login:
+
+.. code-block:: console
+
+   adctl --interactive auth account show
+   adctl --interactive auth token create dashboard --capability state.read --json
+   adctl --interactive auth token list
+   adctl --interactive auth token show TOKEN_ID
+   adctl --interactive auth token update TOKEN_ID renamed
+   adctl --interactive auth token capability set TOKEN_ID --capability event.listen
+   adctl --interactive auth token expiration set TOKEN_ID --expires-at 2030-01-01T00:00:00Z
+   adctl --interactive auth token expiration set TOKEN_ID --never
+   adctl --interactive auth token revoke TOKEN_ID --yes
+   adctl --interactive auth session list
+   adctl --interactive auth session show SESSION_ID
+   adctl --interactive auth session revoke SESSION_ID --yes
+   adctl --interactive auth session revoke-others --yes
+   adctl --interactive auth session revoke-current --yes
+   adctl --interactive auth session revoke-all --yes
+   adctl --interactive auth password change --yes
+
+Administrators can use ``--user USERNAME`` for token creation and filtered
+token and session lists; ``--all`` lists all users. Use ``--admin`` to act on
+another user's token or session ID, ``session revoke-all --user USERNAME``
+for a selected user, and ``password reset USERNAME`` for an administrative
+reset. Password commands prompt without echo; ``--force`` is an explicit
+administrator-only strength-policy override.
+
+Creation displays the token credential once, on standard output; save it
+securely. ``--json`` makes the result suitable for deliberate capture and
+``--quiet`` is rejected for creation. Inspection never reveals the
+credential. If the creation response is lost, inspect the token list, revoke
+the unknown token and create a replacement. Credentials are not saved to
+configuration. A server error can also occur after a mutation commits; treat
+an unsuccessful creation response as potentially ambiguous and inspect
+before attempting another creation.
+
+Commands normally log out their temporary session. A cleanup network failure
+may leave a session active; inspect and revoke abandoned sessions. Revoking
+the current session or changing its password can close the connection before
+confirmation. In that case the result is ambiguous: reauthenticate and
+verify, without automatically retrying. ``revoke-current`` resolves the
+current session within the same invocation; session IDs shown by an earlier
+invocation identify its already-logged-out temporary session.
+
 Offline authentication commands
 --------------------------------
 
@@ -137,6 +222,7 @@ after subcommands. For example, ``adctl state list --json`` and
 ``adctl --json state list`` are equivalent:
 
 * ``--url URL``: connect to this AppDaemon server.
+* ``--interactive``: prompt for a temporary managed interactive session.
 * ``--profile NAME``: select a saved connection profile.
 * ``--offline``: select local/offline mode. Offline authentication provisioning,
   ``version`` and local ``profile`` commands work without a server; state and
@@ -155,8 +241,7 @@ after subcommands. For example, ``adctl state list --json`` and
 * ``--color auto|always|never``: select color behavior. The default is
   ``auto``; ``--no-color`` or the ``NO_COLOR`` environment variable disables
   color.
-* ``--yes`` / ``-y``: confirmation option reserved for destructive
-  management operations; no such operations are currently implemented.
+* ``--yes`` / ``-y``: confirm destructive management operations.
 
 Output and errors
 -----------------

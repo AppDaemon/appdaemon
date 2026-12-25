@@ -240,6 +240,7 @@ External operation              Managed policy
 ``/livez``, ``/readyz``         Public overall status; details administrator
 Login, CSRF, logout             Public flow, with its authentication/CSRF checks
 Managed identity                Authenticated
+Stream ``auth_manage``          Operation-specific; see below
 Static assets and AUI redirect  Public, except explicitly authenticated assets
 Dashboard pages/discovery       Administrator
 REST ``/api/appdaemon``         Authenticated
@@ -318,8 +319,150 @@ permissions. Managed stream authorization failures contain ``error_code`` of
 ``adctl`` reports permission denial with exit code 5. Client capability metadata
 is advisory; server enforcement is authoritative.
 
-Filtering does not provide entity- or namespace-level ACLs. Remote
-authentication management APIs and an administrative UI are not yet provided.
+Filtering does not provide entity- or namespace-level ACLs. An administrative
+UI is not yet provided.
+
+Authentication management
+-------------------------
+
+The ``auth_manage`` stream request uses operation-specific authorization:
+global operations require a currently valid managed interactive administrator;
+the explicitly listed personal operations also allow ordinary managed
+interactive users for their own resources. Anonymous and legacy identities
+and all access tokens (including tokens with ``auth.manage``) are denied.
+Unknown operations default to administrator-only authorization.
+The request's ``data`` is an object containing ``operation`` and the fields
+below. Identifiers are usernames, group names and capability IDs; returned
+objects also include stable UUIDs. Successful responses use the standard stream
+envelope and put the structured result in ``data``. Request echoes omit all
+management data, including passwords.
+
+.. code-block:: text
+
+   operation                Additional fields                     Result
+   user.list                none                                  Array of users
+   user.get                 username                              User
+   user.create              username, display_name, password      User
+                            (string or null), optional force
+   user.update              username, display_name                User
+   user.enable              username                              User
+   user.disable             username                              User
+   user.delete              username                              {"deleted": username}
+   capability.list          none                                  Capability array
+   group.list               none                                  Group array
+   group.get                group                                 Group
+   group.create             group, description                    Group
+   group.update             group, description                    Group
+   group.delete             group                                 {"deleted": group}
+   group.capability.add     group, capability                     Group
+   group.capability.remove  group, capability                     Group
+   user.group.add           username, group                       User
+   user.group.remove        username, group                       User
+   password_policy.get      none                                  Password policy object
+
+The following operations are additional global administrator operations.
+Token and session IDs are stable non-secret identifiers, not credentials.
+
+.. code-block:: text
+
+   operation                Additional fields                     Result
+   token.list               optional username                     Token array
+   token.get                token_id                              Token
+   token.create             username, name, capabilities,         {"token": Token, "credential": string}
+                            optional expires_at
+   token.update             token_id, name                        Token
+   token.capabilities.set   token_id, capabilities                Token
+   token.expiration.set     token_id, expires_at                   Token
+   token.revoke             token_id                              Token
+   session.list             optional username                     Session array
+   session.get              session_id                            Session
+   session.revoke           session_id                            {"revoked": session_id}
+   session.revoke_all       username                              {"revoked": count}
+   password.reset           username, new_password, optional force {"reset": username}
+
+Personal operations derive ownership from the authenticated session and reject
+``username`` and ``user_id`` fields. They never accept an owner supplied by
+the client.
+
+.. code-block:: text
+
+   operation                       Additional fields              Result
+   account.get                     none                           User, current_session_id, password_policy
+   self.password_policy.get        none                           Password policy
+   self.token.list                 none                           Token array
+   self.token.get                  token_id                       Token
+   self.token.create               name, capabilities,            {"token": Token, "credential": string}
+                                   optional expires_at
+   self.token.update               token_id, name                 Token
+   self.token.capabilities.set     token_id, capabilities         Token
+   self.token.expiration.set       token_id, expires_at           Token
+   self.token.revoke               token_id                       Token
+   self.session.list               none                           Session array
+   self.session.get                session_id                     Session
+   self.session.revoke             session_id                     {"revoked": session_id}
+   self.session.revoke_all         none                           {"revoked": count}
+   self.session.revoke_others      none                           {"revoked": count}
+   self.password.change            current_password, new_password, {"changed": true}
+                                   optional force
+
+Token metadata includes ``id``, ``user_id``, ``username``, ``name``,
+``created_at``, ``expires_at``, ``last_used_at``, ``revoked_at``,
+``owner_enabled``, ``expired``, ``valid``, ``capabilities`` and
+``effective_capabilities``. Expiration defaults to null (never); an explicit
+expiration must be a future ISO 8601 timestamp with timezone. Setting it to
+null removes a future deadline. Expired and revoked tokens cannot be revived.
+Capabilities must be an explicit array and cannot exceed the owner's
+permissions; a token's effective capabilities are always intersected with
+the owner's current permissions, including for administrator-owned tokens.
+Creation alone returns the raw credential. If that response is lost, inspect
+the tokens, revoke the unknown credential and create a replacement.
+
+Session metadata includes ``id``, ``user_id``, ``username``, ``created_at``,
+``last_activity_at``, ``expires_at``, ``idle_expires_at``, ``revoked_at``,
+``expired``, ``owner_enabled``, ``valid`` and ``current``. Null deadlines
+indicate no corresponding timeout. These are stored session records, not a
+list of connected clients. Neither session credentials nor token or password
+hashes are returned.
+
+Personal password changes require the current password. Only administrators
+may use ``force`` to override strength policy; administrative reset does not
+require the old password. Both revoke interactive sessions without revoking
+independently issued tokens. A password change, reset, or session revocation
+that invalidates the requesting session can close the connection before its
+response. Reauthenticate and verify the resulting state; a disconnect alone
+does not prove success, and clients must not automatically retry the mutation.
+
+A user has ``id``, ``username``, ``display_name``, ``enabled``,
+``has_password``, ``is_administrator``, ``groups`` (objects with ``id``,
+``name``, ``is_system``), ``capabilities``, ``created_at``, ``modified_at``
+and nullable ``last_login_at``. Effective capabilities are empty for a
+disabled user. A group has ``id``, ``name``, ``description``, ``is_system``,
+``is_administrators``, ``capabilities``, ``users`` (usernames) and
+``created_at``. Catalog entries have ``id``, ``name`` and ``description``.
+The policy contains ``enabled``, ``min_length``, ``max_length`` and
+``reject_common_passwords``. Timestamps are ISO 8601 strings.
+
+``password: null`` explicitly creates a token-only account. A password is
+never returned; ``force`` overrides strength checks only, not the non-empty
+and technical size requirements. Only registered capabilities can be
+assigned. Built-in groups cannot be edited or deleted; the last enabled,
+password-bearing interactive administrator cannot be disabled, deleted or
+removed from Administrators. Mutations publish committed runtime state and
+invalidate affected connections.
+
+Errors use the standard unsuccessful response with ``error_code`` such as
+``unauthorized``, ``forbidden``, ``invalid_argument``, ``not_found``,
+``conflict``, ``protected_resource``, ``rate_limited``, ``unavailable`` or ``internal_error``.
+Successful mutations and rejected operations are audited without secrets.
+
+The Python Stream client exposes ``UnsupportedOperationError`` (a
+``RemoteOperationError`` with code ``unsupported_operation``) for a
+structured unsupported-operation response or the legacy Stream protocol's
+exact ``unavailable request`` response. Other structured server errors retain
+their codes; a server-side ``unavailable`` error is not treated as an
+unsupported operation. Authentication, permission, transport and timeout
+errors remain distinct. Older servers without identity discovery do not supply
+identity or capability metadata.
 
 Stream protocol versioning
 --------------------------

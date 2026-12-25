@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import uuid
+from typing import Any, Awaitable, Callable, cast
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -9,6 +10,7 @@ from appdaemon.authorization import (
     ADMINISTRATOR,
     AUTHENTICATED,
     EVENT_LISTEN,
+    INTERACTIVE,
     LOGS_READ,
     PUBLIC,
     SERVICE_CALL,
@@ -23,6 +25,7 @@ from appdaemon.exceptions import RequestHandlerException
 from appdaemon.stream.socketio_handler import SocketIOHandler
 from appdaemon.stream.sockjs_handler import SockJSHandler
 from appdaemon.stream.ws_handler import WSHandler
+from appdaemon.stream.auth_management import ManagementError, SELF_OPERATIONS, audit_denial, execute as execute_auth_management
 
 
 STREAM_PROTOCOL_VERSION = 1
@@ -30,6 +33,7 @@ STREAM_PROTOCOL_VERSION = 1
 STREAM_POLICIES = {
     "hello": PUBLIC,
     "get_auth_context": AUTHENTICATED,
+    "auth_manage": ADMINISTRATOR,
     "get_services": ADMINISTRATOR,
     "list_dashes": ADMINISTRATOR,
     "get_logs": LOGS_READ,
@@ -205,7 +209,9 @@ class RequestHandler:
 
                 await self._respond_subscription(
                     {"data": data, "response_id": sub["response_id"], "response_type": "state_changed"},
-                    "state", handle, sub,
+                    "state",
+                    handle,
+                    sub,
                 )
             return
 
@@ -228,7 +234,9 @@ class RequestHandler:
 
             await self._respond_subscription(
                 {"data": data, "response_id": sub["response_id"], "response_type": "event"},
-                "event", handle, sub,
+                "event",
+                handle,
+                sub,
             )
 
     async def _respond_subscription(self, data, kind, handle, subscription):
@@ -240,7 +248,7 @@ class RequestHandler:
 
     @staticmethod
     def _response_request(msg):
-        if msg.get("request_type") not in ("hello", "get_auth_context"):
+        if msg.get("request_type") not in ("hello", "get_auth_context", "auth_manage"):
             return msg
         return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
 
@@ -286,7 +294,7 @@ class RequestHandler:
         if not hasattr(self, msg["request_type"]):
             return await self._response_error(msg, "unavailable request")
 
-        fn = getattr(self, msg["request_type"])
+        fn: Any = getattr(self, msg["request_type"])
 
         if not callable(fn):
             return await self._response_error(msg, "uncallable request")
@@ -296,6 +304,8 @@ class RequestHandler:
 
         try:
             if not self.authed and msg["request_type"] != "hello":
+                if msg["request_type"] == "auth_manage":
+                    raise AuthenticationRequired
                 raise RequestHandlerException("unauthorized")
             policy = self._request_policy(msg["request_type"], request_data)
             await authorize(
@@ -304,17 +314,27 @@ class RequestHandler:
                 policy,
                 operation=f"stream.{msg['request_type']}",
                 source=self.source,
-                legacy_allowed=msg["request_type"] in STREAM_POLICIES,
+                audit=msg["request_type"] != "auth_manage",
+                legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] != "auth_manage",
             )
-            data = await fn(request_data, request_id)
+            handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
+            data = await handler(request_data, request_id)
             if data is not None or request_id is not None:
                 return await self._response_success(msg, data)
         except AuthenticationRequired:
+            if msg["request_type"] == "auth_manage":
+                await audit_denial(self.AD.auth, self.auth_context, request_data, self.source, "unauthorized")
             return await self._response_error(msg, "unauthorized", error_code="unauthorized")
         except AuthorizationDenied:
+            if msg["request_type"] == "auth_manage":
+                await audit_denial(self.AD.auth, self.auth_context, request_data, self.source, "forbidden")
             return await self._response_error(msg, "forbidden", error_code="forbidden")
+        except ManagementError as error:
+            return await self._response_error(msg, str(error), error_code=error.code)
         except SQLAlchemyError as error:
             self.logger.error("Stream authorization failed: %s", type(error).__name__)
+            if msg["request_type"] == "auth_manage":
+                await audit_denial(self.AD.auth, self.auth_context, request_data, self.source, "unavailable")
             return await self._response_error(msg, "Authorization unavailable", error_code="unavailable")
         except RequestHandlerException as e:
             return await self._response_error(msg, str(e))
@@ -322,14 +342,25 @@ class RequestHandler:
             if msg["request_type"] == "hello":
                 self.logger.error("Unexpected stream authentication error: %s", type(e).__name__)
                 return await self._response_error(msg, "Unknown authentication error")
+            if msg["request_type"] == "auth_manage":
+                self.logger.error("Unexpected authentication management error: %s", type(e).__name__)
+                await audit_denial(self.AD.auth, self.auth_context, request_data, self.source, "internal_error")
+                return await self._response_error(msg, "Authentication management failed", error_code="internal_error")
             await self._response_error(msg, "Unknown error occurred, check AppDaemon logs: {}".format(str(e)))
             raise
 
     @staticmethod
     def _request_policy(request_type, request_data):
+        if request_type == "auth_manage" and isinstance(request_data, dict):
+            operation = request_data.get("operation")
+            if isinstance(operation, str) and operation in SELF_OPERATIONS:
+                return INTERACTIVE
         if request_type == "listen_event" and isinstance(request_data, dict) and request_data.get("event") == "__AD_LOG_EVENT":
             return LOGS_READ
         return STREAM_POLICIES.get(request_type, ADMINISTRATOR)
+
+    async def auth_manage(self, data, request_id):
+        return await execute_auth_management(self.AD.auth, self.auth_context, data, source=self.source)
 
     async def hello(self, data, request_id):
         if not isinstance(data, dict):
@@ -342,9 +373,7 @@ class RequestHandler:
         if not self.authed or self.auth_context is None or self.auth_context.principal == "legacy.anonymous":
             needs_limit = self.AD.auth.legacy_requires_password
             if needs_limit and not self.AD.auth.rate_limiter.admit(self.source or "<unknown>"):
-                await self.AD.auth.audit_stream_authentication(
-                    None, method="legacy.stream", source=self.source, failure_category="rate_limited"
-                )
+                await self.AD.auth.audit_stream_authentication(None, method="legacy.stream", source=self.source, failure_category="rate_limited")
                 raise RequestHandlerException("authorization failed")
             try:
                 self.auth_context = await self.AD.auth.authenticate_legacy_stream(
@@ -462,12 +491,8 @@ class RequestHandler:
                 del service_data["__name"]
 
         if self.auth_context is not None and not self.auth_context.method.startswith("legacy."):
-            return await self.AD.services.call_service_external(
-                self.auth_context, data["namespace"], domain, service, service_data, source=self.source
-            )
-        return await self.AD.services.call_service(
-            namespace=data["namespace"], domain=domain, service=service, data=service_data
-        )
+            return await self.AD.services.call_service_external(self.auth_context, data["namespace"], domain, service, service_data, source=self.source)
+        return await self.AD.services.call_service(namespace=data["namespace"], domain=domain, service=service, data=service_data)
 
     async def get_state(self, data, request_id):
         if not self.authed:

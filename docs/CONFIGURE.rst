@@ -106,6 +106,10 @@ An optional top-level ``storage`` section can override the database URL:
 
 Relative SQLite paths are resolved under ``<config_dir>/.storage``. Absolute paths are supported.
 AppDaemon currently supports SQLite only; PostgreSQL and other engines are not enabled.
+Database parameter values are hidden from SQLAlchemy engine logs. DEBUG records
+from the ``aiosqlite`` and ``sqlalchemy.engine.Engine`` loggers are suppressed
+process-wide because database driver diagnostics can otherwise expose credential
+hashes; higher-severity records remain enabled.
 SQLite paths containing ``?`` or ``%`` and databases with multiple hard links are not supported.
 Database URLs may use AppDaemon's secret-handling conventions, but credentials must not be written to
 logs or source-controlled configuration.
@@ -136,6 +140,10 @@ groups, access tokens, interactive sessions, password hashing and audit events.
 Legacy authentication remains the default. Managed authentication and
 server-side authorization are available when explicitly configured.
 Existing legacy anonymous and shared-password behavior remains unchanged.
+Online user and capability group administration uses the managed Stream API
+and requires an interactive administrator session. ``auth.manage`` on a
+scoped token does not grant administrator access. See :doc:`REST_STREAM_API`
+and :doc:`ADCTL` for operations and authentication.
 
 Legacy HTTP and stream authentication is validated by ``AuthManager`` using
 the existing ``http.password`` setting and bcrypt browser cookies. Passwordless

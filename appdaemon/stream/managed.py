@@ -14,6 +14,7 @@ from appdaemon import auth as auth_module
 from appdaemon.exceptions import RequestHandlerException
 from appdaemon.authorization import AUTHENTICATED, PUBLIC, authorize_runtime
 from appdaemon.auth import RuntimeAuthorizationChange
+from appdaemon.stream.auth_management import audit_denial
 from appdaemon.http_auth import SESSION_COOKIE, ManagedHTTPAuth, _SESSION_PATTERN, _TOKEN_PATTERN
 from appdaemon.request_security import request_security
 from appdaemon.stream.adstream import ADStream, RequestHandler, STREAM_PROTOCOL_VERSION
@@ -265,6 +266,8 @@ class ManagedRequestHandler(RequestHandler):
         if msg.get("request_type") != "hello":
             if not self.authed:
                 if isinstance(msg.get("request_type"), str):
+                    if msg["request_type"] == "auth_manage":
+                        await audit_denial(self.AD.auth, self.auth_context, msg.get("data"), self.source, "unauthorized")
                     return await self._response_error(msg, "unauthorized", error_code="unauthorized")
                 return
             if self.auth_context is not None and not self.auth_context.method.startswith("legacy.") and not self.AD.auth.runtime_available:

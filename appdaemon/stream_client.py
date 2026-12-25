@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -38,6 +39,25 @@ class InvalidArgumentError(StreamClientError, ValueError):
 
 class TimeoutError(StreamClientError):
     """A Stream connection or request timed out."""
+
+
+class RemoteOperationError(StreamClientError):
+    """A stream operation was rejected with a structured server error."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class UnsupportedOperationError(RemoteOperationError):
+    """The server does not implement the requested operation."""
+
+    def __init__(self, request_type: str):
+        if request_type == "get_auth_context":
+            message = "Server does not support identity discovery; upgrade AppDaemon to use 'auth whoami'."
+        else:
+            message = f"Server does not support '{request_type}'; check server version and configuration."
+        super().__init__("unsupported_operation", message)
 
 
 def validate_server_url(value: str) -> str:
@@ -108,6 +128,7 @@ class StreamClient:
         password: str | None = None,
         cookie: str | None = None,
         token: str | None = None,
+        session_cookie: str | None = None,
         timeout: float = 10,
         client_name: str = "appdaemon-stream-client",
     ) -> None:
@@ -119,10 +140,16 @@ class StreamClient:
             raise InvalidArgumentError("Token must be a non-empty string")
         if token is not None and (password is not None or cookie is not None):
             raise InvalidArgumentError("A managed token cannot be combined with legacy credentials")
+        if session_cookie is not None:
+            if not isinstance(session_cookie, str) or re.fullmatch(r"[A-Za-z0-9_-]{43}", session_cookie) is None:
+                raise InvalidArgumentError("Invalid managed session cookie")
+            if token is not None or password is not None or cookie is not None:
+                raise InvalidArgumentError("A managed session cannot be combined with other credentials")
         self.url = build_stream_url(url)
         self.password = password
         self.cookie = cookie
         self.token = token
+        self._session_cookie = session_cookie
         self.timeout = float(timeout)
         self.client_name = client_name
         self.session: aiohttp.ClientSession | None = None
@@ -161,9 +188,15 @@ class StreamClient:
         self._reader_error = None
         try:
             self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout))
+            headers = None
+            if self._session_cookie is not None:
+                parsed = urlparse(self.url)
+                origin = parsed._replace(scheme={"ws": "http", "wss": "https"}[parsed.scheme], path="", params="", query="", fragment="").geturl()
+                headers = {"Origin": origin, "Cookie": f"ad_session={self._session_cookie}"}
             self.socket = await self.session.ws_connect(
                 self.url,
                 heartbeat=None,
+                headers=headers,
             )
         except asyncio.TimeoutError as error:
             await self.close()
@@ -407,12 +440,23 @@ class StreamClient:
                 future.set_result(message["data"])
             else:
                 error = message["response_error"].lower()
-                if message.get("error_code") == "forbidden":
+                code = message.get("error_code")
+                if code is not None and not isinstance(code, str):
+                    future.set_exception(ProtocolError("AppDaemon sent an invalid error code"))
+                elif code == "forbidden":
                     future.set_exception(PermissionDeniedError("AppDaemon permission denied"))
-                elif message.get("error_code") == "unauthorized" or "authorization failed" in error or "unauthorized" in error:
+                elif code == "unauthorized" or (
+                    code is None and error in {"authorization failed", "unauthorized", "error handling http request: authorization failed", "error handling http request: unauthorized"}
+                ):
                     future.set_exception(AuthenticationError("AppDaemon authentication failed"))
+                elif code == "unsupported_operation" or (code is None and error == "unavailable request"):
+                    future.set_exception(UnsupportedOperationError(request_type))
+                elif code in {"invalid_argument", "not_found", "conflict", "protected_resource", "rate_limited", "unavailable", "internal_error"}:
+                    future.set_exception(RemoteOperationError(code, message["response_error"]))
+                elif code is None and error == "invalid request":
+                    future.set_exception(RemoteOperationError("invalid_argument", "AppDaemon rejected the request as invalid"))
                 else:
-                    future.set_exception(ConnectionError(f"AppDaemon rejected request '{request_type}'"))
+                    future.set_exception(RemoteOperationError("remote_error", f"AppDaemon rejected request '{request_type}'"))
 
     async def request(
         self,

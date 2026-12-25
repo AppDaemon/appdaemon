@@ -3,6 +3,13 @@ Testing AppDaemon
 
 AppDaemon uses `pytest <https://docs.pytest.org/en/stable/>`_ and `pytest-asyncio <https://pytest-asyncio.readthedocs.io/en/stable/>`_.
 
+The installed authentication acceptance workflow is
+``tests/functional/installed_auth_acceptance.py``. Build a wheel, install it
+with its dependencies into a dedicated virtual environment, then run that
+environment's Python on the script from outside the checkout. It starts an
+isolated server and database in a temporary directory, invokes the installed
+``appdaemon`` and ``adctl`` entry points, and removes the configuration on exit.
+
 - Pytest is configured in the this section in the `pyproject.toml <https://docs.pytest.org/en/stable/reference/customize.html#pyproject-toml>`_ file.
 
   .. literalinclude:: ../pyproject.toml

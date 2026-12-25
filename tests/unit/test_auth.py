@@ -15,6 +15,7 @@ from appdaemon.auth import (
     AuthContext,
     AuthenticationError,
     AuthManager,
+    AuthorizationError,
     AuthSession,
     PasswordPolicyError,
     ProtectedAdministratorError,
@@ -25,6 +26,54 @@ from appdaemon.storage import Storage
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@pytest.mark.ci
+@pytest.mark.asyncio
+async def test_credential_mutation_rechecks_actor_and_owner_under_lock(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    auth = AuthManager(storage, config=AuthConfig())
+    await auth.initialize()
+    try:
+        await auth.bootstrap_administrator("admin", "an administrator password")
+        await auth.create_user("alice", "Alice", password="a long test password")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("alice", "readers")
+        actor, _ = await auth.login("alice", "a long test password")
+        assert actor.credential_id is not None
+        async with auth._security_lock:
+            revoke = asyncio.create_task(auth.revoke_session(actor.credential_id))
+            await asyncio.sleep(0)
+            create = asyncio.create_task(auth.create_access_token("alice", "late", capabilities=["state.read"], actor=actor))
+            await asyncio.sleep(0)
+        await revoke
+        with pytest.raises(AuthorizationError):
+            await create
+        actor, _ = await auth.login("alice", "a long test password")
+        async with auth._security_lock:
+            remove = asyncio.create_task(auth.remove_group_capability("readers", "state.read"))
+            await asyncio.sleep(0)
+            create = asyncio.create_task(auth.create_access_token("alice", "excess", capabilities=["state.read"], actor=actor))
+            await asyncio.sleep(0)
+        await remove
+        with pytest.raises(auth_module.AuthError, match="exceed"):
+            await create
+        admin, _ = await auth.login("admin", "an administrator password")
+        assert admin.credential_id is not None
+        async with auth._security_lock:
+            revoke = asyncio.create_task(auth.revoke_session(admin.credential_id))
+            await asyncio.sleep(0)
+            create_group = asyncio.create_task(auth.create_group("late-group", "Late", actor=admin))
+            await asyncio.sleep(0)
+        await revoke
+        with pytest.raises(AuthorizationError):
+            await create_group
+        assert all(group["name"] != "late-group" for group in await auth.list_groups())
+    finally:
+        await auth.dispose()
+        await storage.dispose()
 
 
 @pytest.mark.asyncio
@@ -168,6 +217,7 @@ async def test_runtime_authorization_is_invalidated_during_mutation(tmp_path: Pa
     await storage.dispose()
 
 
+@pytest.mark.ci
 @pytest.mark.asyncio
 async def test_runtime_recovers_after_rollback_and_fails_closed_after_publication_error(tmp_path: Path, monkeypatch):
     storage = Storage(tmp_path)
@@ -178,7 +228,7 @@ async def test_runtime_recovers_after_rollback_and_fails_closed_after_publicatio
     await auth.create_group("readers", "Readers")
     await auth.assign_group_capability("readers", "state.read")
     await auth.add_user_to_group("reader", "readers")
-    _, credential = await auth.create_access_token("reader", "token", capabilities={"state.read"})
+    token, credential = await auth.create_access_token("reader", "token", capabilities={"state.read"})
     context = await auth.validate_access_token(credential)
     assert context is not None and context.current_validator is not None
     begin = storage.begin
@@ -198,7 +248,12 @@ async def test_runtime_recovers_after_rollback_and_fails_closed_after_publicatio
         await auth.remove_group_capability("readers", "state.read")
     current = await context.current_validator()
     assert current is not None and current.has_capability("state.read")
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        await auth.revoke_access_token(token.id)
+    current = await context.current_validator()
+    assert current is not None and current.has_capability("state.read")
     monkeypatch.setattr(storage, "begin", begin)
+    assert await auth.validate_access_token(credential) is not None
 
     publish = auth._publish_runtime_state
 
@@ -696,16 +751,7 @@ async def test_last_administrator_is_protected(tmp_path: Path):
 def test_top_level_auth_config_yaml_and_toml_shape(tmp_path: Path):
     yaml_file = tmp_path / "appdaemon.yaml"
     yaml_file.write_text(
-        "appdaemon:\n"
-        "  latitude: 1\n"
-        "  longitude: 2\n"
-        "  elevation: 3\n"
-        "  time_zone: UTC\n"
-        "auth:\n"
-        "  password_policy:\n"
-        "    enabled: false\n"
-        "  session_idle_timeout: 0\n"
-        "  session_max_lifetime: 0\n",
+        "appdaemon:\n  latitude: 1\n  longitude: 2\n  elevation: 3\n  time_zone: UTC\nauth:\n  password_policy:\n    enabled: false\n  session_idle_timeout: 0\n  session_max_lifetime: 0\n",
         encoding="utf-8",
     )
     model = MainConfig.from_config_file(yaml_file)
@@ -724,18 +770,7 @@ def test_auth_config_rejects_negative_timeout():
 def test_top_level_auth_config_toml_shape(tmp_path: Path):
     toml_file = tmp_path / "appdaemon.toml"
     toml_file.write_text(
-        "[appdaemon]\n"
-        "latitude = 1\n"
-        "longitude = 2\n"
-        "elevation = 3\n"
-        "time_zone = \"UTC\"\n"
-        "\n"
-        "[auth.password_policy]\n"
-        "enabled = false\n"
-        "\n"
-        "[auth]\n"
-        "session_idle_timeout = 0\n"
-        "session_max_lifetime = 0\n",
+        '[appdaemon]\nlatitude = 1\nlongitude = 2\nelevation = 3\ntime_zone = "UTC"\n\n[auth.password_policy]\nenabled = false\n\n[auth]\nsession_idle_timeout = 0\nsession_max_lifetime = 0\n',
         encoding="utf-8",
     )
     model = MainConfig.from_config_file(toml_file)

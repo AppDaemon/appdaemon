@@ -340,6 +340,38 @@ async def test_storage_errors_fail_closed_without_leaking_details(tmp_path, monk
         assert "SQLAlchemyError" in caplog.text
 
 
+async def test_login_storage_failure_does_not_issue_session_cookie(tmp_path, monkeypatch, caplog):
+    async with managed_app(tmp_path) as (auth, _, client):
+        async def fail(*args, **kwargs):
+            raise SQLAlchemyError("sensitive database detail")
+
+        monkeypatch.setattr(auth, "login", fail)
+        response = await login(client)
+        assert response.status == 503
+        assert SESSION_COOKIE not in response.cookies
+        assert "sensitive database detail" not in await response.text()
+        assert "sensitive database detail" not in caplog.text
+
+
+async def test_logout_storage_failure_reports_error_and_preserves_session(tmp_path, monkeypatch, caplog):
+    async with managed_app(tmp_path) as (auth, _, client):
+        await auth.create_user("user", "User", password="a long test password")
+        headers = await csrf(client)
+        response = await login(client, headers=headers)
+        credential = response.cookies[SESSION_COOKIE].value
+
+        async def fail(*args, **kwargs):
+            raise SQLAlchemyError("sensitive database detail")
+
+        monkeypatch.setattr(auth, "revoke_session_credential", fail)
+        response = await client.post("/api/appdaemon/auth/logout", headers=headers)
+        assert response.status == 503
+        assert SESSION_COOKIE not in response.cookies
+        assert await auth.validate_session(credential) is not None
+        assert "sensitive database detail" not in await response.text()
+        assert "sensitive database detail" not in caplog.text
+
+
 @pytest.mark.parametrize("change", ["expired", "revoke", "disable", "delete"])
 async def test_token_expiry_revocation_and_owner_status(tmp_path, change):
     async with managed_app(tmp_path) as (auth, _, client):

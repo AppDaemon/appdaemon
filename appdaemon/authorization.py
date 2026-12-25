@@ -10,6 +10,7 @@ from .auth import AuthContext, AuthManager
 class Access(Enum):
     PUBLIC = "public"
     AUTHENTICATED = "authenticated"
+    INTERACTIVE = "interactive"
     CAPABILITIES = "capabilities"
     ADMINISTRATOR = "administrator"
 
@@ -26,6 +27,7 @@ class Policy:
 
 PUBLIC = Policy(Access.PUBLIC)
 AUTHENTICATED = Policy(Access.AUTHENTICATED)
+INTERACTIVE = Policy(Access.INTERACTIVE)
 ADMINISTRATOR = Policy(Access.ADMINISTRATOR)
 
 
@@ -87,6 +89,8 @@ class AuthenticationRequired(Exception):
 def _permitted(context: AuthContext, policy: Policy, administrator: bool) -> bool:
     if policy.access is Access.AUTHENTICATED:
         return True
+    if policy.access is Access.INTERACTIVE:
+        return context.method == "session"
     if policy.access is Access.CAPABILITIES:
         return policy.capabilities <= context.effective_capabilities
     if policy.access is Access.ADMINISTRATOR:
@@ -94,9 +98,7 @@ def _permitted(context: AuthContext, policy: Policy, administrator: bool) -> boo
     return policy.access is Access.PUBLIC
 
 
-def authorize_runtime(
-    auth: AuthManager, context: AuthContext | None, policy: Policy, *, legacy_allowed: bool = False
-) -> bool:
+def authorize_runtime(auth: AuthManager, context: AuthContext | None, policy: Policy, *, legacy_allowed: bool = False) -> bool:
     """Evaluate a managed policy synchronously against the current runtime snapshot."""
     if context is None:
         return policy.access is Access.PUBLIC

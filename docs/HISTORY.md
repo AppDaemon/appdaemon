@@ -4,6 +4,10 @@
 
 **Features**
 
+- Added interactive administrator and personal management of access tokens,
+  sessions and passwords through the stream API and `adctl`.
+- Added administrator-only stream and interactive `adctl` management of users,
+  capability groups, memberships and the capability catalog.
 - Added single-hop trusted proxy request resolution for managed authentication
   and offline `adctl auth validate` prerequisite checks.
 - Integrated managed authentication with production startup, HTTP routing and
@@ -31,6 +35,8 @@
 
 **Fixes**
 
+- Improved `adctl` and Python Stream diagnostics for older servers and
+  unavailable managed authentication.
 - Bound tracked managed stream connections, unauthenticated handshake time and
   serialized outbound message size. Isolated AppDaemon instances now have
   independent app-update locks.

@@ -14,6 +14,7 @@ from appdaemon.stream_client import (
     ConnectionError,
     InvalidArgumentError,
     ProtocolError,
+    RemoteOperationError,
     StreamClient,
     TimeoutError,
     build_stream_url,
@@ -160,6 +161,71 @@ async def test_legacy_handshake_infers_protocol_version_one():
         assert client.server_version == "4.5.0"
         assert client.stream_version == 1
         assert client.has_capability("state.read") is None
+
+
+@pytest.mark.ci
+async def test_legacy_unavailable_request_is_not_a_connection_failure():
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            data = message.json()
+            if data["request_type"] == "hello":
+                await socket.send_json(success(data, {"version": "4.6.1"}))
+            else:
+                await socket.send_json(
+                    {
+                        "response_type": data["request_type"],
+                        "response_id": data["request_id"],
+                        "response_success": False,
+                        "response_error": "unavailable request",
+                        "request": data,
+                    }
+                )
+        return socket
+
+    async with stream_server(handler) as url, StreamClient(url) as client:
+        with pytest.raises(RemoteOperationError) as error:
+            await client.get_auth_context()
+        assert error.value.code == "unsupported_operation"
+        assert client.has_capability("state.read") is None
+
+
+@pytest.mark.ci
+@pytest.mark.parametrize(
+    ("code", "text", "expected_code"),
+    [
+        ("invalid_argument", "unauthorized value", "invalid_argument"),
+        ("unavailable", "unavailable request", "unavailable"),
+        ("unsupported_operation", "not implemented", "unsupported_operation"),
+        (None, "invalid request", "invalid_argument"),
+        (None, "other server failure", "remote_error"),
+    ],
+)
+async def test_remote_errors_are_not_misclassified_as_connection_or_authentication(code, text, expected_code):
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            data = message.json()
+            if data["request_type"] == "hello":
+                await handshake(socket, data)
+            else:
+                response = {
+                    "response_type": data["request_type"],
+                    "response_id": data["request_id"],
+                    "response_success": False,
+                    "response_error": text,
+                }
+                if code is not None:
+                    response["error_code"] = code
+                await socket.send_json(response)
+        return socket
+
+    async with stream_server(handler) as url, StreamClient(url) as client:
+        with pytest.raises(RemoteOperationError) as error:
+            await client.request("test")
+        assert error.value.code == expected_code
 
 
 async def test_token_never_accepts_legacy_handshake_or_falls_back():

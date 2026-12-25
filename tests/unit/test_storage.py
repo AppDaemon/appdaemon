@@ -128,6 +128,19 @@ async def test_storage_unsupported_engine_is_rejected(tmp_path: Path):
         Storage(tmp_path, "postgresql+asyncpg://user:password@localhost/appdaemon")
 
 
+@pytest.mark.ci
+@pytest.mark.asyncio
+async def test_migration_without_database_path_raises_storage_error(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    try:
+        storage.database_path = None
+        with pytest.raises(StorageError, match="SQLite migration requires a database path"):
+            storage._run_migrations()
+    finally:
+        await storage.dispose()
+
+
 @pytest.mark.asyncio
 async def test_unknown_revision_is_rejected(tmp_path: Path):
     storage = Storage(tmp_path)
