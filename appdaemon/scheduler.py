@@ -109,8 +109,9 @@ class Scheduler:
 
     def stop(self) -> None:
         """Stops the scheduler by cancelling the task for :py:meth:`~appdaemon.scheduler.Scheduler.loop`"""
-        self.loop_task.cancel()
-        self.logger.debug("Scheduler loop task was cancelled")
+        if (task := getattr(self, "loop_task", None)) is not None:
+            task.cancel()
+            self.logger.debug("Scheduler loop task was cancelled")
 
     @property
     def active(self) -> bool:

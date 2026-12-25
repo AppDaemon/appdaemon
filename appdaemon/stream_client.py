@@ -24,6 +24,10 @@ class AuthenticationError(StreamClientError):
     """The server rejected the client's credentials."""
 
 
+class PermissionDeniedError(StreamClientError):
+    """The authenticated client is not permitted to perform an operation."""
+
+
 class ProtocolError(StreamClientError):
     """The server sent an invalid or unsupported Stream response."""
 
@@ -103,6 +107,7 @@ class StreamClient:
         *,
         password: str | None = None,
         cookie: str | None = None,
+        token: str | None = None,
         timeout: float = 10,
         client_name: str = "appdaemon-stream-client",
     ) -> None:
@@ -110,15 +115,21 @@ class StreamClient:
             raise InvalidArgumentError("Timeout must be a finite number greater than zero")
         if not isinstance(client_name, str) or not client_name.strip():
             raise InvalidArgumentError("Client name must be a non-empty string")
+        if token is not None and (not isinstance(token, str) or not token or len(token) > 4096):
+            raise InvalidArgumentError("Token must be a non-empty string")
+        if token is not None and (password is not None or cookie is not None):
+            raise InvalidArgumentError("A managed token cannot be combined with legacy credentials")
         self.url = build_stream_url(url)
         self.password = password
         self.cookie = cookie
+        self.token = token
         self.timeout = float(timeout)
         self.client_name = client_name
         self.session: aiohttp.ClientSession | None = None
         self.socket: aiohttp.ClientWebSocketResponse | None = None
         self.server_version: str | None = None
         self.stream_version: int | None = None
+        self.auth_context: dict[str, Any] | None = None
         self.dropped_events = 0
 
         self._pending: dict[str, tuple[str, asyncio.Future[Any]]] = {}
@@ -173,7 +184,9 @@ class StreamClient:
 
         self._reader_task = asyncio.create_task(self._read_messages(), name="appdaemon-stream-reader")
         hello_data = {"client_name": self.client_name}
-        if self.password is not None:
+        if self.token is not None:
+            hello_data["token"] = self.token
+        elif self.password is not None:
             hello_data["password"] = self.password
         elif self.cookie is not None:
             hello_data["cookie"] = self.cookie
@@ -182,6 +195,8 @@ class StreamClient:
         try:
             hello = await self.request("hello", hello_data, timeout=self.timeout)
             self._validate_handshake(hello)
+            if self._closing:
+                raise self._reader_error or ConnectionError("AppDaemon Stream connection is closed")
             self._connected = True
             handshake_complete = True
         finally:
@@ -199,12 +214,55 @@ class StreamClient:
             raise ProtocolError("AppDaemon hello response has an invalid Stream protocol version")
         if stream_version not in SUPPORTED_STREAM_PROTOCOL_VERSIONS:
             raise ProtocolError(f"Unsupported AppDaemon Stream protocol version: {stream_version}")
+        context = self._parse_auth_context(data["auth"]) if "auth" in data else None
+        if self.token is not None and (context is None or context.get("auth_method") != "access_token"):
+            raise AuthenticationError("Server did not confirm managed token authentication")
         self.server_version = version
         self.stream_version = stream_version
+        self.auth_context = context
+
+    @staticmethod
+    def _parse_auth_context(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ProtocolError("Malformed authentication metadata")
+        result: dict[str, Any] = {}
+        for key in ("principal", "user_id", "username", "display_name", "auth_method"):
+            item = value.get(key)
+            if item is not None and not isinstance(item, str):
+                raise ProtocolError("Malformed authentication metadata")
+            if key in value:
+                result[key] = item
+        if "is_administrator" in value:
+            if not isinstance(value["is_administrator"], bool):
+                raise ProtocolError("Malformed authentication metadata")
+            result["is_administrator"] = value["is_administrator"]
+        if value.get("auth_method") == "access_token" and value.get("is_administrator") is True:
+            raise ProtocolError("Invalid administrator token metadata")
+        if "capabilities" in value:
+            capabilities = value["capabilities"]
+            if not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities):
+                raise ProtocolError("Malformed authentication metadata")
+            result["capabilities"] = list(capabilities)
+        return result
+
+    def has_capability(self, capability: str) -> bool | None:
+        """Return advisory capability status, or None when metadata is unavailable."""
+        if self.auth_context is None or "capabilities" not in self.auth_context:
+            return None
+        return bool(self.auth_context.get("is_administrator")) or capability in self.auth_context["capabilities"]
+
+    async def get_auth_context(self) -> dict[str, Any]:
+        """Fetch current advisory identity and capabilities from the server."""
+        context = self._parse_auth_context(await self.request("get_auth_context"))
+        if self._closing or not self._connected:
+            raise self._reader_error or ConnectionError("AppDaemon Stream connection is closed")
+        self.auth_context = context
+        return context
 
     async def close(self) -> None:
         self._closing = True
         self._connected = False
+        self.auth_context = None
         self._closed_event.set()
         self._fail_pending(ConnectionError("AppDaemon Stream connection is closed"))
         async with self._close_lock:
@@ -302,6 +360,7 @@ class StreamClient:
             if not self._closing:
                 self._reader_error = failure or ConnectionError("AppDaemon Stream connection closed")
                 self._connected = False
+                self.auth_context = None
                 self._closing = True
                 self._closed_event.set()
                 self._fail_pending(self._reader_error)
@@ -348,7 +407,9 @@ class StreamClient:
                 future.set_result(message["data"])
             else:
                 error = message["response_error"].lower()
-                if "authorization failed" in error or "unauthorized" in error:
+                if message.get("error_code") == "forbidden":
+                    future.set_exception(PermissionDeniedError("AppDaemon permission denied"))
+                elif message.get("error_code") == "unauthorized" or "authorization failed" in error or "unauthorized" in error:
                     future.set_exception(AuthenticationError("AppDaemon authentication failed"))
                 else:
                     future.set_exception(ConnectionError(f"AppDaemon rejected request '{request_type}'"))

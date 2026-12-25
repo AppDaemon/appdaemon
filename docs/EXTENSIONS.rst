@@ -97,11 +97,30 @@ The public ``context`` provides:
 * ``create_task()`` for scheduling extension tasks.
 * ``add_cleanup()`` for synchronous or asynchronous lifecycle cleanup callbacks.
 * ``register_http_endpoint(method, path, handler, auth=..., name=...)`` for HTTP routes.
+* ``register_external_event(namespace, event)`` for a trusted general-event producer.
+* ``set_external_service_policy(namespace, domain, service, policy)`` for a
+  previously registered service.
 
 Executable endpoints require an explicit ``auth="appdaemon"`` or ``auth="none"``.
 The AppDaemon authentication policy uses existing cookie, header and API-password
 conventions. The ``none`` policy is suitable for protocol endpoints or kiosk-style
 applications that manage access separately.
+
+For isolated managed integration, executable routes additionally accept an
+``authorization`` policy from ``appdaemon.authorization``. The default is
+administrator-only, including routes declared with ``auth="none"``. For
+example, ``authorization=capabilities("state.read")`` requires that
+capability; ``PUBLIC`` explicitly permits anonymous managed access.
+``auth="appdaemon"`` still requires authentication even with a public policy.
+Invalid supplied managed credentials are rejected. This does not change legacy
+behavior or activate managed mode.
+
+An event producer handle emits only its registered event and namespace. Its
+payload is visible to listeners holding ``event.listen``: producers are
+responsible for excluding state, logs and other sensitive information. Do not
+reclassify events reflected from untrusted sources. Unclassified events remain
+administrator-only in managed operation. The full matrix and registration
+examples are in :doc:`REST_STREAM_API`.
 
 Lifecycle activation occurs before aiohttp freezes its route table. All pending routes
 are validated and then committed only after initialization and startup succeed. Failed

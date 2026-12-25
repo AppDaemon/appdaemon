@@ -132,6 +132,7 @@ class AppDaemon:
         self.stop_event = asyncio.Event()
         storage_url = getattr(storage_config, "url", None) if storage_config is not None else None
         self.storage = Storage(self.config_dir, storage_url, logger=self.logging.get_child("storage"))
+        self._database_ownership = self.storage.database_ownership()
         self.auth = AuthManager(
             self,
             config=auth_config,
@@ -395,12 +396,16 @@ class AppDaemon:
 
     async def initialize(self) -> None:
         """Initialize persistence before normal subsystems begin execution."""
+        self._database_ownership.acquire()
         try:
             await self.storage.initialize()
             await self.auth.initialize()
-        except Exception:
-            await self.auth.dispose()
-            await self.storage.dispose()
+        except BaseException:
+            try:
+                await self.auth.dispose()
+            finally:
+                await self.storage.dispose()
+                self._database_ownership.release()
             raise
 
     async def stop(self) -> None:
@@ -420,6 +425,9 @@ class AppDaemon:
 
         self._shutdown_logger.info("Stopping AppDaemon")
         self.stopping = True
+
+        if self.http is not None:
+            await self.http.stop_server()
 
         if hasattr(self, "extensions"):
             try:
@@ -443,7 +451,9 @@ class AppDaemon:
         self.sched.stop()
         self.state.stop()
         self.threading.stop()
+        await self.auth.dispose()
         await self.storage.dispose()
+        self._database_ownership.release()
 
         self.executor.shutdown(wait=True)
 

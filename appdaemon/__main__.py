@@ -430,13 +430,25 @@ class ADMain:
         self._cleanup_stack.enter_context(self.startup_text())
         self._cleanup_stack.enter_context(self.run_context(self.loop))
         self.AD.start()
+        managed_failure = []
+        if self.model.auth.mode in {"managed", "managed_legacy"}:
+
+            def managed_task_finished(task):
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    managed_failure.append(error)
+                    self.stop()
+
+            self.AD.utility.loop_task.add_done_callback(managed_task_finished)
         self.logger.debug("Running async event loop forever")
         self.loop.run_forever()
         self.logger.debug("Stopped running async event loop forever")
+        if managed_failure:
+            raise RuntimeError("Managed AppDaemon startup or utility loop failed") from managed_failure[0]
 
     @contextmanager
     def run_context(self, loop: asyncio.AbstractEventLoop):
         """Context manager for the main run logic with exception handling."""
+        initialized = False
         try:
             # Initialize AppDaemon
             self.AD = AppDaemon(
@@ -449,7 +461,9 @@ class ADMain:
                 auth_config=self.model.auth,
             )
             self.loop.run_until_complete(self.AD.initialize())
-            self.AD.app_management.dependency_manager = self.dep_manager
+            initialized = True
+            if self.AD.apps_enabled:
+                self.AD.app_management.dependency_manager = self.dep_manager
             exception_handler = functools.partial(ade.exception_handler, self.AD)
             self.loop.set_exception_handler(exception_handler)
 
@@ -478,7 +492,10 @@ class ADMain:
             self.logger.error("Unexpected error during run()")
             self.logger.error("-" * 60, exc_info=True)
             self.logger.error("-" * 60)
+            raise
         finally:
+            if initialized and not self.AD.stopping:
+                self.loop.run_until_complete(self.AD.stop())
             self.logger.debug("Exiting self.run_context")
             self.loop.set_exception_handler(None)
             self.logger.info("AppDaemon is stopped.")

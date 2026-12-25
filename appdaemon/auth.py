@@ -1,23 +1,37 @@
 import asyncio
 import hashlib
+import hmac
 import logging
 import os
+import re
 import secrets
 import time
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from threading import BoundedSemaphore
-from typing import Any, Awaitable, Callable
+from types import MappingProxyType
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
 from uuid import uuid4
 
+import bcrypt
 from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, VerificationError, VerifyMismatchError
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Table, Text, Column, select
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Table, Text, Column, or_, select, text, update
 from sqlalchemy import event as sqlalchemy_event
+from sqlalchemy.engine import CursorResult, Result
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql import ColumnElement
 
 from .storage import Base, Storage
+from .auth_rate_limit import AuthRateLimiter
+
+_DUMMY_PASSWORD_HASH = (
+    "$argon2id$v=19$m=65536,t=3,p=4$7/4zXeymVq5pRiMDC/loDA$"
+    "gFFaGWwQJk1BfmJYrobagiLu8t0Y5TfAnP9m5MwUrng"
+)
 
 
 UTC = timezone.utc
@@ -59,6 +73,12 @@ class ProtectedAdministratorError(AuthError):
     pass
 
 
+def _one_row_updated(result: Result[Any]) -> bool:
+    if not isinstance(result, CursorResult):
+        raise AuthError("Authentication update did not return a cursor result")
+    return result.rowcount == 1
+
+
 class _AuditAction(str, Enum):
     ADMIN_BOOTSTRAP = "auth.admin.bootstrap"
     ADMIN_PASSWORD_RECOVERY = "auth.admin.password_recovery"
@@ -82,6 +102,11 @@ class _AuditAction(str, Enum):
     MEMBERSHIP_CHANGED = "auth.membership.changed"
     CAPABILITY_ASSIGNED = "auth.capability.assigned"
     AUTHORIZATION_DENIED = "auth.authorization.denied"
+    LEGACY_AUTHENTICATION = "auth.legacy.authentication"
+    HTTP_AUTHENTICATION_REJECTED = "auth.http.rejected"
+    STREAM_AUTHENTICATION = "auth.stream.authentication"
+    STREAM_INVALIDATED = "auth.stream.invalidated"
+    RUNTIME_RECOVERY = "auth.runtime.recovery"
 
 
 user_group = Table(
@@ -249,6 +274,50 @@ class AuthContext:
             raise AuthorizationError(f"Capability denied: {capability}")
 
 
+@dataclass(frozen=True)
+class _RuntimeUser:
+    username: str
+    display_name: str
+    enabled: bool
+    administrator: bool
+    capabilities: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _RuntimeToken:
+    user_id: str
+    capabilities: frozenset[str]
+    expires_at: datetime | None
+
+
+@dataclass(frozen=True)
+class _RuntimeSession:
+    user_id: str
+    expires_at: datetime | None
+    last_activity_at: datetime
+
+
+@dataclass(frozen=True)
+class _RuntimeAuthorization:
+    users: Mapping[str, _RuntimeUser]
+    tokens: Mapping[str, _RuntimeToken]
+    sessions: Mapping[str, _RuntimeSession]
+
+
+@dataclass(frozen=True)
+class RuntimeAuthorizationChange:
+    users: frozenset[str] = frozenset()
+    tokens: frozenset[str] = frozenset()
+    sessions: frozenset[str] = frozenset()
+    expired_tokens: frozenset[str] = frozenset()
+    expired_sessions: frozenset[str] = frozenset()
+    unrecoverable: bool = False
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 class AuthManager:
     """Shared authentication and authorization foundation."""
 
@@ -263,7 +332,7 @@ class AuthManager:
     ) -> None:
         if hasattr(storage, "storage"):
             ad = storage
-            self.storage = ad.storage
+            self.storage = getattr(ad, "storage")
             self.ad = ad
         else:
             self.storage = storage
@@ -273,7 +342,17 @@ class AuthManager:
         self.loop = loop
         self.runtime_lifecycle = runtime_lifecycle
         self._lifecycle_lock = None
+        self._legacy_password: str | None = None
+        self._legacy_work_factor = 12
         self._hash_semaphore = BoundedSemaphore(4)
+        self.rate_limiter = AuthRateLimiter()
+        self._runtime: _RuntimeAuthorization | None = None
+        self._published_runtime: _RuntimeAuthorization | None = None
+        self._runtime_revision = 0
+        self._security_lock = asyncio.Lock()
+        self._runtime_listeners: set[Callable[[RuntimeAuthorizationChange], None]] = set()
+        self._recovery_task: asyncio.Task[None] | None = None
+        self._disposed = False
         self._password_hasher = PasswordHasher(
             time_cost=3,
             memory_cost=65536,
@@ -319,13 +398,9 @@ class AuthManager:
         )
 
     async def initialize(self) -> None:
+        mode = getattr(self.config, "mode", None) if self.config is not None else None
         if self.runtime_lifecycle:
             self._acquire_runtime_lifecycle_lock()
-        mode = getattr(self.config, "mode", None) if self.config is not None else None
-        if mode in {"managed", "managed_legacy"}:
-            raise AuthConfigurationError(
-                "Managed authentication is not active in Phase 1; configure it only after HTTP/stream integration."
-            )
         async with self.storage.begin() as session:
             for capability_id, (name, description) in self._capability_registry.items():
                 existing = await session.get(AuthCapability, capability_id)
@@ -353,14 +428,287 @@ class AuthManager:
             # assignments are written to this protected group.
         if self._session_idle_timeout == 0 and self._session_max_lifetime == 0:
             self.logger.warning("Both interactive session timeout settings are disabled; sessions have infinite lifetime")
+        await self.reload_runtime_state()
+        if mode in {"managed", "managed_legacy"}:
+            await self.ensure_interactive_administrator()
+
+    async def ensure_interactive_administrator(self) -> None:
+        async with self.storage.session() as session:
+            administrator = await session.scalar(
+                select(AuthUser.id)
+                .join(user_group, AuthUser.id == user_group.c.user_id)
+                .where(
+                    user_group.c.group_id == ADMINISTRATORS_GROUP_ID,
+                    AuthUser.enabled.is_(True),
+                    AuthUser.password_hash.is_not(None),
+                )
+                .limit(1)
+            )
+        if administrator is None or not self.runtime_available:
+            raise AuthConfigurationError("Managed authentication requires a usable interactive administrator")
+
+    @property
+    def runtime_revision(self) -> int:
+        """Revision changes whenever managed authorization is invalidated or published."""
+        return self._runtime_revision
+
+    @property
+    def runtime_available(self) -> bool:
+        return self._runtime is not None
+
+    def add_runtime_listener(self, listener: Callable[[RuntimeAuthorizationChange], None]) -> None:
+        self._runtime_listeners.add(listener)
+
+    def remove_runtime_listener(self, listener: Callable[[RuntimeAuthorizationChange], None]) -> None:
+        self._runtime_listeners.discard(listener)
+
+    def _notify_runtime_change(self, change: RuntimeAuthorizationChange) -> None:
+        failure = None
+        for listener in tuple(self._runtime_listeners):
+            try:
+                listener(change)
+            except Exception as error:
+                self.logger.error("Runtime authorization listener failed: %s", type(error).__name__)
+                failure = error
+        if failure is not None:
+            raise AuthError("Runtime authorization notification failed") from failure
+
+    async def _publish_runtime_state(self) -> None:
+        now = utcnow()
+        token_valid_time = or_(AuthAccessToken.expires_at.is_(None), AuthAccessToken.expires_at > now)
+        session_query = select(AuthSession.id, AuthSession.user_id, AuthSession.expires_at, AuthSession.last_activity_at).where(
+            AuthSession.revoked_at.is_(None),
+            or_(AuthSession.expires_at.is_(None), AuthSession.expires_at > now),
+        )
+        if self._session_idle_timeout:
+            session_query = session_query.where(AuthSession.last_activity_at > now - timedelta(seconds=self._session_idle_timeout))
+        async with self.storage.session() as session:
+            user_rows = (await session.execute(select(AuthUser.id, AuthUser.username, AuthUser.display_name, AuthUser.enabled))).all()
+            memberships = (
+                await session.execute(
+                    select(user_group.c.user_id, user_group.c.group_id, group_capability.c.capability_id).select_from(
+                        user_group.outerjoin(group_capability, user_group.c.group_id == group_capability.c.group_id)
+                    )
+                )
+            ).all()
+            token_rows = (await session.execute(select(AuthAccessToken.id, AuthAccessToken.user_id, AuthAccessToken.expires_at).where(AuthAccessToken.revoked_at.is_(None), token_valid_time))).all()
+            token_caps = (
+                await session.execute(
+                    select(token_capability.c.token_id, token_capability.c.capability_id)
+                    .join(AuthAccessToken, AuthAccessToken.id == token_capability.c.token_id)
+                    .where(AuthAccessToken.revoked_at.is_(None), token_valid_time)
+                )
+            ).all()
+            session_rows = (await session.execute(session_query)).all()
+
+        user_caps: dict[str, set[str]] = {}
+        administrators: set[str] = set()
+        for user_id, group_id, capability in memberships:
+            if group_id == ADMINISTRATORS_GROUP_ID:
+                administrators.add(user_id)
+            elif capability in self._capability_registry:
+                user_caps.setdefault(user_id, set()).add(capability)
+        users = {user_id: _RuntimeUser(username, display_name, enabled, user_id in administrators, frozenset(user_caps.get(user_id, ()))) for user_id, username, display_name, enabled in user_rows}
+        assigned: dict[str, set[str]] = {}
+        for token_id, capability in token_caps:
+            if capability in self._capability_registry:
+                assigned.setdefault(token_id, set()).add(capability)
+        tokens = {
+            token_id: _RuntimeToken(user_id, frozenset(assigned.get(token_id, ())), expires_at) for token_id, user_id, expires_at in token_rows if expires_at is None or _as_utc(expires_at) > now
+        }
+        sessions = {
+            session_id: _RuntimeSession(user_id, expires_at, last_activity)
+            for session_id, user_id, expires_at, last_activity in session_rows
+            if (expires_at is None or _as_utc(expires_at) > now) and (not self._session_idle_timeout or _as_utc(last_activity) + timedelta(seconds=self._session_idle_timeout) > now)
+        }
+        previous = self._published_runtime
+        published = _RuntimeAuthorization(MappingProxyType(users), MappingProxyType(tokens), MappingProxyType(sessions))
+        self._runtime = published
+        self._runtime_revision += 1
+        if previous is not None:
+            def user_authorization(user: _RuntimeUser | None) -> tuple[bool, bool, frozenset[str]] | None:
+                return None if user is None else (user.enabled, user.administrator, user.capabilities)
+
+            changed_users = frozenset(
+                user_id for user_id in previous.users.keys() | users.keys()
+                if user_authorization(previous.users.get(user_id)) != user_authorization(users.get(user_id))
+            )
+            changed_tokens = frozenset(
+                token_id for token_id in previous.tokens.keys() | tokens.keys()
+                if previous.tokens.get(token_id) != tokens.get(token_id)
+            )
+            changed_sessions = frozenset(
+                session_id for session_id in previous.sessions.keys() | sessions.keys()
+                if previous.sessions.get(session_id) is None or sessions.get(session_id) is None
+                or (
+                    previous.sessions[session_id].user_id,
+                    previous.sessions[session_id].expires_at,
+                ) != (sessions[session_id].user_id, sessions[session_id].expires_at)
+            )
+            expired_tokens = frozenset(
+                token_id for token_id in changed_tokens
+                if token_id not in tokens
+                and (token := previous.tokens.get(token_id)) is not None
+                and token.expires_at is not None and _as_utc(token.expires_at) <= now
+            )
+            expired_sessions = frozenset(
+                session_id for session_id in changed_sessions
+                if session_id not in sessions
+                and (interactive := previous.sessions.get(session_id)) is not None
+                and (
+                    (interactive.expires_at is not None and _as_utc(interactive.expires_at) <= now)
+                    or (
+                        self._session_idle_timeout
+                        and _as_utc(interactive.last_activity_at) + timedelta(seconds=self._session_idle_timeout) <= now
+                    )
+                )
+            )
+            if changed_users or changed_tokens or changed_sessions:
+                self._notify_runtime_change(RuntimeAuthorizationChange(
+                    changed_users, changed_tokens, changed_sessions, expired_tokens, expired_sessions
+                ))
+        self._published_runtime = published
+
+    def _schedule_runtime_recovery(self) -> None:
+        if self._disposed or self._published_runtime is None:
+            return
+        if self._recovery_task is None or self._recovery_task.done():
+            self._recovery_task = asyncio.create_task(self._recover_runtime_state())
+            self._recovery_task.add_done_callback(self._runtime_recovery_finished)
+
+    def _runtime_recovery_finished(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.logger.error("Runtime authorization recovery task failed: %s", type(error).__name__)
+
+    async def _recover_runtime_state(self) -> None:
+        async with self._security_lock:
+            if self._disposed or self._runtime is not None:
+                return
+            try:
+                await self._publish_runtime_state()
+            except Exception as error:
+                self._runtime = None
+                self.logger.error("Runtime authorization recovery failed: %s", type(error).__name__)
+                try:
+                    self._notify_runtime_change(RuntimeAuthorizationChange(unrecoverable=True))
+                finally:
+                    await self._audit(self.storage, _AuditAction.RUNTIME_RECOVERY, outcome="failure", failure_category="unavailable")
+            else:
+                await self._audit(self.storage, _AuditAction.RUNTIME_RECOVERY, outcome="success")
+
+    async def reload_runtime_state(self) -> None:
+        """Reload managed authorization after startup or a failed mutation."""
+        async with self._security_lock:
+            self._runtime = None
+            self._runtime_revision += 1
+            try:
+                await self._publish_runtime_state()
+            except BaseException:
+                self._runtime = None
+                self._schedule_runtime_recovery()
+                raise
+
+    @asynccontextmanager
+    async def _security_transaction(self) -> AsyncIterator[AsyncSession]:
+        async with self._security_lock:
+            self._runtime = None
+            self._runtime_revision += 1
+            try:
+                async with self.storage.begin() as session:
+                    yield session
+                await self._publish_runtime_state()
+            except asyncio.CancelledError:
+                self._runtime = None
+                self._schedule_runtime_recovery()
+                raise
+            except BaseException:
+                self._runtime = None
+                try:
+                    await self._publish_runtime_state()
+                except BaseException as error:
+                    self._runtime = None
+                    self.logger.error("Could not recover runtime authorization state: %s", type(error).__name__)
+                    self._schedule_runtime_recovery()
+                raise
+
+    def _runtime_context(self, user_id: str, method: str, credential_id: str | None) -> AuthContext | None:
+        runtime = self._runtime
+        if runtime is None:
+            return None
+        user = runtime.users.get(user_id)
+        if user is None or not user.enabled:
+            return None
+        now = utcnow()
+        if method == "access_token":
+            token = runtime.tokens.get(credential_id or "")
+            if token is None or token.user_id != user_id or (token.expires_at is not None and _as_utc(token.expires_at) <= now):
+                return None
+            effective = token.capabilities & user.capabilities
+        elif method == "session":
+            interactive = runtime.sessions.get(credential_id or "")
+            if interactive is None or interactive.user_id != user_id:
+                return None
+            if interactive.expires_at is not None and _as_utc(interactive.expires_at) <= now:
+                return None
+            if self._session_idle_timeout and _as_utc(interactive.last_activity_at) + timedelta(seconds=self._session_idle_timeout) <= now:
+                return None
+            effective = frozenset(self._capability_registry) if user.administrator else user.capabilities
+        elif method == "password":
+            effective = frozenset(self._capability_registry) if user.administrator else user.capabilities
+        else:
+            return None
+
+        async def validate_current() -> AuthContext | None:
+            return self._runtime_context(user_id, method, credential_id)
+
+        return AuthContext(
+            principal=f"user:{user.username}",
+            user_id=user_id,
+            credential_id=credential_id,
+            method=method,
+            effective_capabilities=effective,
+            current_validator=validate_current,
+        )
+
+    def resolve_runtime_identity(self, context: AuthContext) -> tuple[AuthContext, bool] | None:
+        """Resolve a credential and administrator status from the current snapshot."""
+        if context.user_id is None:
+            return None
+        current = self._runtime_context(context.user_id, context.method, context.credential_id)
+        runtime = self._runtime
+        user = runtime.users.get(context.user_id) if runtime is not None else None
+        if current is None or user is None:
+            return None
+        return current, current.method == "session" and user.administrator
+
+    def runtime_credential_deadline(self, context: AuthContext) -> datetime | None:
+        runtime = self._runtime
+        if runtime is None or context.credential_id is None:
+            return None
+        if context.method == "access_token":
+            token = runtime.tokens.get(context.credential_id)
+            return _as_utc(token.expires_at) if token is not None and token.expires_at is not None else None
+        if context.method == "session":
+            session = runtime.sessions.get(context.credential_id)
+            if session is None:
+                return None
+            deadlines = []
+            if session.expires_at is not None:
+                deadlines.append(_as_utc(session.expires_at))
+            if self._session_idle_timeout:
+                deadlines.append(_as_utc(session.last_activity_at) + timedelta(seconds=self._session_idle_timeout))
+            return min(deadlines) if deadlines else None
+        return None
 
     def register_capability(self, capability_id: str, name: str, description: str) -> None:
         if not capability_id or not capability_id.strip():
             raise AuthConfigurationError("Capability identifiers must not be empty")
+        if self._capability_registry.get(capability_id) != (name, description):
+            self._runtime_revision += 1
         self._capability_registry[capability_id] = (name, description)
 
     async def synchronize_capabilities(self) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             for capability_id, (name, description) in self._capability_registry.items():
                 existing = await session.get(AuthCapability, capability_id)
                 if existing is None:
@@ -371,6 +719,218 @@ class AuthManager:
 
     def get_password_policy(self) -> PasswordPolicy:
         return self._password_policy
+
+    def configure_legacy(self, password: str | None, work_factor: int) -> None:
+        """Configure the existing shared-password and bcrypt-cookie mechanism."""
+        self._legacy_password = password
+        self._legacy_work_factor = work_factor
+
+    @property
+    def legacy_requires_password(self) -> bool:
+        return self._legacy_password is not None
+
+    @property
+    def legacy_compatibility_available(self) -> bool:
+        return bool(self._legacy_password)
+
+    @property
+    def session_max_lifetime(self) -> int:
+        return self._session_max_lifetime
+
+    async def audit_http_rejection(self, category: str, *, source: str | None = None) -> None:
+        await self._audit(
+            self.storage,
+            _AuditAction.HTTP_AUTHENTICATION_REJECTED,
+            outcome="failure",
+            method="http",
+            source=source,
+            failure_category=category,
+        )
+
+    async def audit_stream_authentication(
+        self, context: AuthContext | None, *, method: str, source: str | None, failure_category: str | None = None
+    ) -> None:
+        await self._audit(
+            self.storage,
+            _AuditAction.STREAM_AUTHENTICATION,
+            outcome="success" if context is not None else "failure",
+            actor=context.principal if context is not None else None,
+            method=method,
+            source=source,
+            failure_category=failure_category,
+        )
+
+    async def audit_stream_invalidation(self, context: AuthContext, *, source: str | None, reason: str) -> None:
+        await self._audit(
+            self.storage,
+            _AuditAction.STREAM_INVALIDATED,
+            outcome="success",
+            actor=context.principal,
+            method=context.method,
+            target=context.credential_id,
+            source=source,
+            metadata={"reason": reason},
+        )
+
+    async def audit_authorization_denial(
+        self, context: AuthContext, *, operation: str, source: str | None = None
+    ) -> None:
+        await self._audit(
+            self.storage,
+            _AuditAction.AUTHORIZATION_DENIED,
+            outcome="failure",
+            actor=context.principal,
+            method=context.method,
+            target=operation,
+            source=source,
+            failure_category="insufficient_permissions",
+        )
+
+    async def describe_identity(self, context: AuthContext) -> dict[str, Any] | None:
+        username = display_name = None
+        is_administrator = False
+        user_id = context.user_id
+        if user_id is not None:
+            current = self._runtime_context(user_id, context.method, context.credential_id)
+            if current is None:
+                return None
+            context = current
+            runtime = self._runtime
+            user = runtime.users.get(user_id) if runtime is not None else None
+            if user is None or not user.enabled:
+                return None
+            username, display_name = user.username, user.display_name
+            is_administrator = context.method == "session" and user.administrator
+        return {
+            "principal": context.principal,
+            "user_id": context.user_id,
+            "username": username,
+            "display_name": display_name,
+            "auth_method": context.method,
+            "is_administrator": is_administrator,
+            "capabilities": sorted(context.effective_capabilities),
+        }
+
+    @staticmethod
+    def _legacy_context(authenticated: bool, method: str) -> AuthContext:
+        return AuthContext(
+            principal="legacy.authenticated" if authenticated else "legacy.anonymous",
+            method=method,
+        )
+
+    def legacy_anonymous_context(self) -> AuthContext | None:
+        if self.legacy_requires_password:
+            return None
+        return self._legacy_context(False, "legacy.anonymous")
+
+    def _legacy_password_matches(self, supplied: object) -> bool:
+        if self._legacy_password is None or not isinstance(supplied, str):
+            return False
+        try:
+            return hmac.compare_digest(supplied.encode("utf-8"), self._legacy_password.encode("utf-8"))
+        except UnicodeError:
+            return False
+
+    async def _legacy_cookie_matches(self, cookie: object) -> bool:
+        password = self._legacy_password
+        if password is None or not isinstance(cookie, str):
+            return False
+        if (
+            re.fullmatch(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}", cookie) is None
+            or cookie[4:6] != f"{int(self._legacy_work_factor):02d}"
+        ):
+            return False
+
+        def verify() -> bool:
+            with self._hash_semaphore:
+                try:
+                    return bcrypt.checkpw(password.encode("utf-8"), cookie.encode("utf-8"))
+                except (ValueError, UnicodeError):
+                    return False
+
+        return await asyncio.to_thread(verify)
+
+    async def _audit_legacy(self, context: AuthContext | None, method: str, source: str | None) -> None:
+        await self._audit(
+            self.storage,
+            _AuditAction.LEGACY_AUTHENTICATION,
+            outcome="success" if context is not None else "failure",
+            actor=context.principal if context is not None else None,
+            method=method,
+            source=source,
+            failure_category=None if context is not None else "invalid_credentials",
+        )
+
+    async def authenticate_legacy_browser(self, password: object, *, source: str | None = None) -> AuthContext | None:
+        context = self._legacy_context(True, "legacy.password") if self._legacy_password_matches(password) else None
+        await self._audit_legacy(context, "legacy.browser", source)
+        return context
+
+    async def create_legacy_cookie(self, context: AuthContext) -> str:
+        password = self._legacy_password
+        if (
+            context.principal != "legacy.authenticated"
+            or context.method != "legacy.password"
+            or password is None
+        ):
+            raise AuthenticationError("Legacy password authentication is required")
+
+        def create() -> str:
+            with self._hash_semaphore:
+                return bcrypt.hashpw(
+                    password.encode("utf-8"), bcrypt.gensalt(self._legacy_work_factor)
+                ).decode("ascii")
+
+        return await asyncio.to_thread(create)
+
+    async def authenticate_legacy_http(
+        self,
+        *,
+        cookie: str | None = None,
+        header: str | None = None,
+        query: str | None = None,
+        cookie_only: bool = False,
+        source: str | None = None,
+    ) -> AuthContext | None:
+        if not self.legacy_requires_password:
+            return self.legacy_anonymous_context()
+        if cookie is not None:
+            valid = await self._legacy_cookie_matches(cookie)
+            method = "legacy.cookie"
+        elif not cookie_only:
+            valid = self._legacy_password_matches(header) or self._legacy_password_matches(query)
+            method = "legacy.password"
+        else:
+            valid = False
+            method = "legacy.cookie"
+        context = self._legacy_context(True, method) if valid else None
+        if context is None and (cookie is not None or header is not None or query is not None):
+            await self._audit_legacy(None, "legacy.http", source)
+        return context
+
+    async def authenticate_legacy_stream(
+        self, *, password: object = None, cookie: object = None, source: str | None = None
+    ) -> AuthContext | None:
+        context = self.legacy_anonymous_context()
+        if context is None and self._legacy_password_matches(password):
+            context = self._legacy_context(True, "legacy.password")
+        elif context is None and cookie is not None and await self._legacy_cookie_matches(cookie):
+            context = self._legacy_context(True, "legacy.cookie")
+        await self._audit_legacy(context, "legacy.stream", source)
+        return context
+
+    async def authenticate_legacy_route(
+        self, *, cookie: str | None, token: str | None, valid_tokens: list[str], source: str | None = None
+    ) -> AuthContext | None:
+        if not self.legacy_requires_password or not valid_tokens:
+            return self._legacy_context(False, "legacy.anonymous")
+        if cookie is not None:
+            return await self.authenticate_legacy_http(cookie=cookie, cookie_only=True, source=source)
+        if token in valid_tokens:
+            return self._legacy_context(True, "legacy.route_token")
+        if token is not None:
+            await self._audit_legacy(None, "legacy.route", source)
+        return None
 
     def _acquire_runtime_lifecycle_lock(self) -> None:
         storage_dir = getattr(getattr(self, "storage", None), "storage_dir", None)
@@ -416,6 +976,15 @@ class AuthManager:
                 time.sleep(0.05)
 
     async def dispose(self) -> None:
+        self._disposed = True
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            await asyncio.gather(self._recovery_task, return_exceptions=True)
+        async with self._security_lock:
+            self._runtime = None
+            self._runtime_revision += 1
+            self._notify_runtime_change(RuntimeAuthorizationChange(unrecoverable=True))
+            self._runtime_listeners.clear()
         if self._lifecycle_lock is not None:
             if os.name == "nt":
                 import msvcrt
@@ -482,6 +1051,11 @@ class AuthManager:
     async def password_hash_needs_rehash(self, encoded: str) -> bool:
         return await asyncio.to_thread(self._password_hasher.check_needs_rehash, encoded)
 
+    @staticmethod
+    def _validate_username(username: str) -> None:
+        if not isinstance(username, str) or username == "" or username.strip() != username:
+            raise CredentialSafetyError("Username must be a non-empty string without surrounding whitespace")
+
     async def create_user(
         self,
         username: str,
@@ -492,9 +1066,8 @@ class AuthManager:
         actor_can_override: bool = False,
         enabled: bool = True,
     ) -> AuthUser:
-        if not isinstance(username, str) or username == "" or username.strip() != username:
-            raise CredentialSafetyError("Username must be a non-empty string without surrounding whitespace")
-        async with self.storage.begin() as session:
+        self._validate_username(username)
+        async with self._security_transaction() as session:
             if await session.scalar(select(AuthUser).where(AuthUser.username == username)):
                 raise AuthError("A user with that username already exists")
             password_hash = None
@@ -534,7 +1107,7 @@ class AuthManager:
     ) -> AuthUser:
         self.validate_password(password, force=force, actor_can_override=actor_can_override)
         password_hash = await self.hash_password(password)
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -578,17 +1151,16 @@ class AuthManager:
                     source=source,
                 )
                 raise AuthenticationError("Invalid username or password")
-            if await self.password_hash_needs_rehash(user.password_hash):
-                upgraded = await self.hash_password(password)
-                async with self.storage.begin() as upgrade_session:
-                    stored = await upgrade_session.get(AuthUser, user.id)
-                    if stored is not None:
-                        stored.password_hash = upgraded
+            password_hash = user.password_hash
+            upgraded = await self.hash_password(password) if await self.password_hash_needs_rehash(password_hash) else password_hash
             async with self.storage.begin() as success_session:
-                stored = await success_session.get(AuthUser, user.id)
-                stored.last_login_at = utcnow()
-            capabilities = await self.get_user_capabilities(user.id)
-
+                result = await success_session.execute(
+                    update(AuthUser)
+                    .where(AuthUser.id == user.id, AuthUser.enabled.is_(True), AuthUser.password_hash == password_hash)
+                    .values(password_hash=upgraded, last_login_at=utcnow())
+                )
+                if not _one_row_updated(result):
+                    raise AuthenticationError("Invalid username or password")
         await self._audit(
             self.storage,
             _AuditAction.AUTHENTICATION_SUCCEEDED,
@@ -598,28 +1170,10 @@ class AuthManager:
             method="password",
             source=source,
         )
-        async def validate_current_password_context() -> AuthContext | None:
-            async with self.storage.session() as session:
-                stored = await session.get(AuthUser, user.id)
-                if stored is None or not stored.enabled:
-                    return None
-                current_caps = await self.get_user_capabilities(stored.id)
-                return AuthContext(
-                    principal=f"user:{stored.username}",
-                    user_id=stored.id,
-                    method="password",
-                    effective_capabilities=frozenset(current_caps),
-                    current_validator=validate_current_password_context,
-                )
-
-        return AuthContext(
-            principal=f"user:{username}",
-            user_id=user.id,
-            credential_id=None,
-            method="password",
-            effective_capabilities=frozenset(capabilities),
-            current_validator=validate_current_password_context,
-        )
+        context = self._runtime_context(user.id, "password", None)
+        if context is None:
+            raise AuthenticationError("Invalid username or password")
+        return context
 
     async def get_user_capabilities(self, user_id: str) -> set[str]:
         async with self.storage.session() as session:
@@ -641,7 +1195,7 @@ class AuthManager:
             return set(result.scalars().all())
 
     async def add_user_to_group(self, username: str, group_name: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name))
             if user is None or group is None:
@@ -660,7 +1214,7 @@ class AuthManager:
             )
 
     async def remove_user_from_group(self, username: str, group_name: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name))
             if user is None or group is None:
@@ -693,7 +1247,7 @@ class AuthManager:
             raise ProtectedAdministratorError("The last usable administrator cannot be removed")
 
     async def disable_user(self, username: str) -> AuthUser:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -715,7 +1269,7 @@ class AuthManager:
             return user
 
     async def enable_user(self, username: str) -> AuthUser:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -724,7 +1278,7 @@ class AuthManager:
             return user
 
     async def delete_user(self, username: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -745,23 +1299,38 @@ class AuthManager:
         display_name: str = "Administrator",
         force: bool = False,
     ) -> AuthUser:
-        async with self.storage.begin() as session:
+        self._validate_username(username)
+        self.validate_password(password, force=force, actor_can_override=True)
+        password_hash = await self.hash_password(password)
+        async with self._security_transaction() as session:
+            # Serialize the empty-database check with concurrent user creation.
+            await session.execute(text("BEGIN IMMEDIATE"))
             existing = await session.scalar(select(AuthUser).limit(1))
             if existing is not None:
                 raise AuthError("Authentication has already been provisioned")
             admin = await session.get(AuthCapabilityGroup, ADMINISTRATORS_GROUP_ID)
             if admin is None:
                 raise AuthError("Administrators group is not initialized")
-        self.validate_password(password, force=force, actor_can_override=True)
-        user = await self.create_user(
-            username,
-            display_name,
-            password=password,
-            force_password_policy=force,
-            actor_can_override=True,
-        )
-        await self.add_user_to_group(username, "Administrators")
-        async with self.storage.begin() as session:
+            user = AuthUser(username=username, display_name=display_name, password_hash=password_hash, enabled=True)
+            session.add(user)
+            await session.flush()
+            await session.execute(user_group.insert().values(user_id=user.id, group_id=admin.id))
+            await self._audit(
+                session,
+                _AuditAction.USER_CREATED,
+                outcome="success",
+                actor="system",
+                target=username,
+                metadata={"passwordless": False},
+            )
+            await self._audit(
+                session,
+                _AuditAction.MEMBERSHIP_CHANGED,
+                outcome="success",
+                actor="system",
+                target=username,
+                metadata={"group": "Administrators", "action": "add"},
+            )
             await self._audit(
                 session,
                 _AuditAction.ADMIN_BOOTSTRAP,
@@ -771,7 +1340,7 @@ class AuthManager:
                 method="offline",
                 metadata={"password_policy_override": force},
             )
-        return user
+            return user
 
     async def create_access_token(
         self,
@@ -783,7 +1352,7 @@ class AuthManager:
     ) -> tuple[AuthAccessToken, str]:
         credential = "ad_at_" + secrets.token_urlsafe(32)
         credential_hash = hashlib.sha256(credential.encode("ascii")).hexdigest()
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -854,40 +1423,15 @@ class AuthManager:
                     expires = expires.replace(tzinfo=UTC)
                 if expires <= now:
                     return None
-            user = await session.get(AuthUser, token.user_id)
-            if user is None or not user.enabled:
-                return None
-            assigned_result = await session.execute(
-                select(AuthCapability.id).join(
-                    token_capability,
-                    AuthCapability.id == token_capability.c.capability_id,
-                ).where(token_capability.c.token_id == token.id)
-            )
-            assigned = set(assigned_result.scalars().all()) & set(self._capability_registry)
-            owner_caps = await self.get_user_capabilities(user.id)
-            if user.id:
-                await session.refresh(user, attribute_names=["groups"])
-                admin = await session.get(AuthCapabilityGroup, ADMINISTRATORS_GROUP_ID)
-                if admin is not None:
-                    await session.refresh(admin, attribute_names=["users"])
-                    if user in admin.users:
-                        owner_caps = await self._non_administrator_owner_capabilities(session, user.id)
-            effective = assigned & owner_caps
+            user_id = token.user_id
         async with self.storage.begin() as session:
             stored = await session.get(AuthAccessToken, token.id)
             if stored is not None:
                 stored.last_used_at = now
-        return AuthContext(
-            principal=f"user:{user.username}",
-            user_id=user.id,
-            credential_id=token.id,
-            method="access_token",
-            effective_capabilities=frozenset(effective),
-            current_validator=lambda: self.validate_access_token(credential),
-        )
+        return self._runtime_context(user_id, "access_token", token.id)
 
     async def revoke_access_token(self, token_id: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             token = await session.get(AuthAccessToken, token_id)
             if token is None:
                 raise AuthError("Access token does not exist")
@@ -901,7 +1445,7 @@ class AuthManager:
         *,
         is_system: bool = False,
     ) -> AuthCapabilityGroup:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             existing = await session.scalar(
                 select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == name)
             )
@@ -924,7 +1468,7 @@ class AuthManager:
             return group
 
     async def delete_group(self, name: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             group = await session.scalar(
                 select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == name)
             )
@@ -936,7 +1480,7 @@ class AuthManager:
             await session.delete(group)
 
     async def assign_group_capability(self, group_name: str, capability_id: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             group = await session.scalar(
                 select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name)
             )
@@ -957,7 +1501,7 @@ class AuthManager:
             )
 
     async def remove_group_capability(self, group_name: str, capability_id: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             group = await session.scalar(
                 select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name)
             )
@@ -976,7 +1520,7 @@ class AuthManager:
             )
 
     async def set_token_capabilities(self, token_id: str, capabilities: set[str] | list[str]) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             token = await session.get(AuthAccessToken, token_id)
             if token is None:
                 raise AuthError("Access token does not exist")
@@ -1055,7 +1599,7 @@ class AuthManager:
             }
 
     async def revoke_all_credentials(self, username: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -1073,19 +1617,51 @@ class AuthManager:
                 .values(revoked_at=now)
             )
 
-    async def create_session(self, username: str) -> tuple[AuthSession, str]:
+    async def login(self, username: str, password: str, *, source: str | None = None) -> tuple[AuthContext, str]:
+        """Verify a managed password and issue an interactive session."""
+        if not isinstance(username, str) or not isinstance(password, str):
+            raise AuthenticationError("Invalid username or password")
+        async with self.storage.session() as session:
+            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user_id = user.id if user is not None and user.enabled else None
+            password_hash = user.password_hash if user is not None and user.enabled else None
+
+        verified = await self.verify_password(password, password_hash or _DUMMY_PASSWORD_HASH)
+        if user_id is None or password_hash is None or not verified:
+            await self._audit(
+                self.storage,
+                _AuditAction.AUTHENTICATION_FAILED,
+                outcome="failure",
+                actor=username,
+                method="password",
+                source=source,
+                failure_category="invalid_credentials",
+            )
+            raise AuthenticationError("Invalid username or password")
+
+        upgraded_hash = (
+            await self.hash_password(password)
+            if await self.password_hash_needs_rehash(password_hash)
+            else password_hash
+        )
         credential = secrets.token_urlsafe(32)
         credential_hash = hashlib.sha256(credential.encode("utf-8")).hexdigest()
         now = utcnow()
         expires_at = None if self._session_max_lifetime == 0 else now + timedelta(seconds=self._session_max_lifetime)
-        async with self.storage.begin() as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
-            if user is None or not user.enabled:
-                raise AuthenticationError("User is not available for interactive authentication")
-            if user.password_hash is None:
-                raise AuthenticationError("Passwordless accounts cannot create password sessions")
+        async with self._security_transaction() as session:
+            result = await session.execute(
+                update(AuthUser)
+                .where(
+                    AuthUser.id == user_id,
+                    AuthUser.enabled.is_(True),
+                    AuthUser.password_hash == password_hash,
+                )
+                .values(password_hash=upgraded_hash, last_login_at=now)
+            )
+            if not _one_row_updated(result):
+                raise AuthenticationError("Invalid username or password")
             interactive = AuthSession(
-                user_id=user.id,
+                user_id=user_id,
                 credential_hash=credential_hash,
                 created_at=now,
                 expires_at=expires_at,
@@ -1101,7 +1677,18 @@ class AuthManager:
                 target=interactive.id,
                 method="password",
             )
-            return interactive, credential
+            await self._audit(
+                session,
+                _AuditAction.AUTHENTICATION_SUCCEEDED,
+                outcome="success",
+                actor=username,
+                method="password",
+                source=source,
+            )
+        context = await self.validate_session(credential)
+        if context is None:
+            raise AuthenticationError("Invalid username or password")
+        return context, credential
 
     async def validate_session(self, credential: str) -> AuthContext | None:
         credential_hash = hashlib.sha256(credential.encode("utf-8")).hexdigest()
@@ -1125,41 +1712,96 @@ class AuthManager:
                 last_activity = last_activity if last_activity.tzinfo is not None else last_activity.replace(tzinfo=UTC)
                 if last_activity + timedelta(seconds=self._session_idle_timeout) <= now:
                     return None
-            capabilities = await self.get_user_capabilities(user.id)
-        return AuthContext(
-            principal=f"user:{user.username}",
-            user_id=user.id,
-            credential_id=interactive.id,
-            method="session",
-            effective_capabilities=frozenset(capabilities),
-            current_validator=lambda: self.validate_session(credential),
-        )
+        return self._runtime_context(user.id, "session", interactive.id)
 
     async def record_session_activity(self, credential: str) -> bool:
         credential_hash = hashlib.sha256(credential.encode("utf-8")).hexdigest()
-        now = utcnow()
-        async with self.storage.begin() as session:
-            interactive = await session.scalar(
-                select(AuthSession).where(AuthSession.credential_hash == credential_hash)
-            )
-            if interactive is None or interactive.revoked_at is not None:
+        return await self._record_session_activity(AuthSession.credential_hash == credential_hash)
+
+    async def record_session_activity_by_id(self, session_id: str) -> bool:
+        """Record activity for an already authenticated session."""
+        return await self._record_session_activity(AuthSession.id == session_id)
+
+    async def _record_session_activity(self, identity: ColumnElement[bool]) -> bool:
+        async with self._security_lock:
+            runtime = self._runtime
+            if runtime is None:
                 return False
-            last_activity = interactive.last_activity_at
-            last_activity = last_activity if last_activity.tzinfo is not None else last_activity.replace(tzinfo=UTC)
-            if now - last_activity >= timedelta(seconds=60):
-                interactive.last_activity_at = now
-            return True
+            now = utcnow()
+            statement = (
+                update(AuthSession)
+                .where(
+                    identity,
+                    AuthSession.revoked_at.is_(None),
+                    or_(AuthSession.expires_at.is_(None), AuthSession.expires_at > now),
+                    AuthSession.user_id.in_(select(AuthUser.id).where(AuthUser.enabled.is_(True))),
+                )
+                .values(last_activity_at=now)
+                .returning(AuthSession.id)
+            )
+            if self._session_idle_timeout:
+                statement = statement.where(AuthSession.last_activity_at > now - timedelta(seconds=self._session_idle_timeout))
+            try:
+                async with self.storage.begin() as session:
+                    session_id = (await session.execute(statement)).scalar_one_or_none()
+                    if session_id is not None:
+                        interactive = runtime.sessions.get(session_id)
+                        completed_at = utcnow()
+                        if (
+                            interactive is None
+                            or (interactive.expires_at is not None and _as_utc(interactive.expires_at) <= completed_at)
+                            or (
+                                self._session_idle_timeout
+                                and _as_utc(interactive.last_activity_at) + timedelta(seconds=self._session_idle_timeout) <= completed_at
+                            )
+                        ):
+                            await session.rollback()
+                            return False
+                if session_id is not None:
+                    interactive = runtime.sessions.get(session_id)
+                    if interactive is not None:
+                        sessions = dict(runtime.sessions)
+                        sessions[session_id] = replace(interactive, last_activity_at=now)
+                        self._runtime = replace(runtime, sessions=MappingProxyType(sessions))
+                        self._published_runtime = self._runtime
+                        self._runtime_revision += 1
+                return session_id is not None
+            except BaseException:
+                self._runtime = None
+                self._runtime_revision += 1
+                self._schedule_runtime_recovery()
+                raise
 
     async def revoke_session(self, session_id: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             interactive = await session.get(AuthSession, session_id)
             if interactive is None:
                 raise AuthError("Session does not exist")
             interactive.revoked_at = utcnow()
             await self._audit(session, _AuditAction.SESSION_REVOKED, outcome="success", target=session_id)
 
+    async def revoke_session_credential(self, credential: str) -> bool:
+        credential_hash = hashlib.sha256(credential.encode("utf-8")).hexdigest()
+        async with self._security_transaction() as session:
+            session_id = await session.scalar(
+                select(AuthSession.id).where(
+                    AuthSession.credential_hash == credential_hash, AuthSession.revoked_at.is_(None)
+                )
+            )
+            if session_id is None:
+                return False
+            result = await session.execute(
+                update(AuthSession)
+                .where(AuthSession.id == session_id, AuthSession.revoked_at.is_(None))
+                .values(revoked_at=utcnow())
+            )
+            if not _one_row_updated(result):
+                return False
+            await self._audit(session, _AuditAction.SESSION_REVOKED, outcome="success", target=session_id)
+            return True
+
     async def revoke_user_sessions(self, username: str) -> None:
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
             if user is None:
                 raise AuthenticationError("User does not exist")
@@ -1172,7 +1814,7 @@ class AuthManager:
 
     async def cleanup_expired_sessions(self) -> int:
         now = utcnow()
-        async with self.storage.begin() as session:
+        async with self._security_transaction() as session:
             candidates = (await session.execute(select(AuthSession))).scalars().all()
             expired = []
             idle_cutoff = (
@@ -1188,7 +1830,7 @@ class AuthManager:
                 idle_expired = idle_cutoff is not None and (
                     interactive.last_activity_at if interactive.last_activity_at.tzinfo is not None
                     else interactive.last_activity_at.replace(tzinfo=UTC)
-                ) < idle_cutoff
+                ) <= idle_cutoff
                 if absolute_expired or idle_expired or interactive.revoked_at is not None:
                     expired.append(interactive)
             for interactive in expired:
@@ -1220,7 +1862,7 @@ class AuthManager:
             "metadata": metadata or {},
         }
         audit = getattr(getattr(self.ad, "logging", None), "get_audit", lambda: self.logger)()
-        if outcome == "success" and hasattr(session_or_storage, "sync_session"):
+        if outcome == "success" and isinstance(session_or_storage, AsyncSession):
             sync_session = session_or_storage.sync_session
 
             def log_after_commit(_sync_session) -> None:

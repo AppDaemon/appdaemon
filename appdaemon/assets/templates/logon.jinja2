@@ -32,8 +32,14 @@
 
         <br/>
         <section class="loginform cf">
-        <form name="login" action="/logon_response" method="post" accept-charset="utf-8">
-            <label for="password">AppDaemon Password</label>
+        {% if auth_error %}<p>Invalid username or password.</p>{% endif %}
+        <form name="login" action="{{ '/api/appdaemon/auth/login' if managed else '/logon_response' }}" method="post" accept-charset="utf-8">
+            {% if managed %}
+            <label for="username">Username</label>
+            <input type="text" name="username" autocomplete="username" required>
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {% endif %}
+            <label for="password">{{ 'Password' if managed else 'AppDaemon Password' }}</label>
             <input type="password" name="password" placeholder="password" required>
             <input type="submit" value="Login">
         </form>

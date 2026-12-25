@@ -2,9 +2,22 @@ import asyncio
 import threading
 import uuid
 
-import bcrypt
+from sqlalchemy.exc import SQLAlchemyError
 
 import appdaemon.utils as utils
+from appdaemon.authorization import (
+    ADMINISTRATOR,
+    AUTHENTICATED,
+    EVENT_LISTEN,
+    LOGS_READ,
+    PUBLIC,
+    SERVICE_CALL,
+    STATE_READ,
+    AuthenticationRequired,
+    AuthorizationDenied,
+    authorize,
+    is_administrative_event,
+)
 from appdaemon.appdaemon import AppDaemon
 from appdaemon.exceptions import RequestHandlerException
 from appdaemon.stream.socketio_handler import SocketIOHandler
@@ -13,6 +26,21 @@ from appdaemon.stream.ws_handler import WSHandler
 
 
 STREAM_PROTOCOL_VERSION = 1
+
+STREAM_POLICIES = {
+    "hello": PUBLIC,
+    "get_auth_context": AUTHENTICATED,
+    "get_services": ADMINISTRATOR,
+    "list_dashes": ADMINISTRATOR,
+    "get_logs": LOGS_READ,
+    "fire_event": ADMINISTRATOR,
+    "call_service": SERVICE_CALL,
+    "get_state": STATE_READ,
+    "listen_state": STATE_READ,
+    "cancel_listen_state": AUTHENTICATED,
+    "listen_event": EVENT_LISTEN,
+    "cancel_listen_event": AUTHENTICATED,
+}
 
 
 class ADStream:
@@ -53,16 +81,23 @@ class ADStream:
     async def on_connect(self, request):
         # New connection - create a handler and add it to the list
         handle = uuid.uuid4().hex
-        rh = RequestHandler(self.AD, self, handle, request)
+        rh = self._create_handler(handle, request)
         with self.handlers_lock:
             self.handlers[handle] = rh
-        return await rh.stream.run()
+        try:
+            return await rh.stream.run()
+        except BaseException:
+            await rh._on_disconnect()
+            raise
+
+    def _create_handler(self, handle, request):
+        return RequestHandler(self.AD, self, handle, request)
 
     async def on_disconnect(self, handle):
         with self.handlers_lock:
-            del self.handlers[handle]
+            self.handlers.pop(handle, None)
 
-    async def process_event(self, data):  # noqa: C901
+    async def process_event(self, data, producer=None):  # noqa: C901
         try:
             with self.handlers_lock:
                 if len(self.handlers) > 0:
@@ -70,7 +105,7 @@ class ADStream:
                     for handler in self.handlers:
                         if self.handlers[handler].authed is True:  # if authenticated
                             # await self.handlers[handler]._event(data)
-                            asyncio.ensure_future(self.handlers[handler]._event(data))
+                            asyncio.ensure_future(self.handlers[handler]._event(data, producer))
 
         except Exception as error:
             self.logger.error("-" * 60)
@@ -88,8 +123,14 @@ class RequestHandler:
         self.AD = ad
         self.handle = handle
         self.adstream = adstream
-        self.authed = False
+        self.auth_context = self.AD.auth.legacy_anonymous_context()
+        self.authed = self.auth_context is not None
         self.client_name = None
+        self._disconnected = False
+        if isinstance(request, dict):
+            self.source = request.get("environ", {}).get("REMOTE_ADDR")
+        else:
+            self.source = getattr(request, "remote", None)
         self.subscriptions = {
             "state": {},
             "event": {},
@@ -97,9 +138,6 @@ class RequestHandler:
 
         self.logger = ad.logging.get_child("_stream")
         self.access = ad.logging.get_access()
-
-        if self.AD.http.password is None:
-            self.authed = True
 
         # Create a stream
         #
@@ -110,9 +148,12 @@ class RequestHandler:
         await self._request(data)
 
     async def _on_disconnect(self):
-        await self.adstream.on_disconnect(self.handle)
+        if self._disconnected:
+            return
+        self._disconnected = True
         self.subscriptions["state"].clear()
         self.subscriptions["event"].clear()
+        await self.adstream.on_disconnect(self.handle)
         self.access.info("Stream client disconnected")
         event_data = {
             "event_type": "stream_disconnected",
@@ -121,7 +162,28 @@ class RequestHandler:
 
         await self.AD.events.process_event("admin", event_data)
 
-    async def _event(self, data):
+    def _event_policy(self, data, producer):
+        event_type = data["event_type"]
+        if event_type == "state_changed":
+            return STATE_READ
+        if event_type == "__AD_LOG_EVENT":
+            return LOGS_READ
+        if is_administrative_event(data["namespace"], event_type):
+            return ADMINISTRATOR
+        if self.AD.events.is_classified_producer(producer, data["namespace"], event_type) is True:
+            return EVENT_LISTEN
+        return ADMINISTRATOR
+
+    async def _event(self, data, producer=None):
+        if self.auth_context is not None and not self.auth_context.method.startswith("legacy."):
+            policy = self._event_policy(data, producer)
+            try:
+                await authorize(self.AD.auth, self.auth_context, policy, operation="stream.event", audit=False)
+            except (AuthenticationRequired, AuthorizationDenied):
+                return
+            except SQLAlchemyError as error:
+                self.logger.error("Stream event authorization failed: %s", type(error).__name__)
+                return
         # Sends yield to cancellation, disconnect, and registration of reused handles.
         if data["event_type"] == "state_changed":
             for handle, sub in list(self.subscriptions["state"].items()):
@@ -141,7 +203,10 @@ class RequestHandler:
                     if not data["data"]["entity_id"] == sub["entity_id"]:
                         continue
 
-                await self._respond({"data": data, "response_id": sub["response_id"], "response_type": "state_changed"})
+                await self._respond_subscription(
+                    {"data": data, "response_id": sub["response_id"], "response_type": "state_changed"},
+                    "state", handle, sub,
+                )
             return
 
         for handle, sub in list(self.subscriptions["event"].items()):
@@ -161,11 +226,23 @@ class RequestHandler:
                 if not data["event_type"] == sub["event"]:
                     continue
 
-            await self._respond({"data": data, "response_id": sub["response_id"], "response_type": "event"})
+            await self._respond_subscription(
+                {"data": data, "response_id": sub["response_id"], "response_type": "event"},
+                "event", handle, sub,
+            )
+
+    async def _respond_subscription(self, data, kind, handle, subscription):
+        await self._respond(data)
 
     async def _respond(self, data):
         self.logger.debug("Sending Stream response")
         await self.stream.sendclient(data)
+
+    @staticmethod
+    def _response_request(msg):
+        if msg.get("request_type") not in ("hello", "get_auth_context"):
+            return msg
+        return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
 
     async def _response_success(self, msg, data=None):
         response = {"response_type": msg["request_type"]}
@@ -177,24 +254,30 @@ class RequestHandler:
         else:
             response["data"] = data
 
-        response["request"] = msg
+        response["request"] = self._response_request(msg)
 
         await self._respond(response)
 
-    async def _response_error(self, msg, error):
-        response = {"response_type": msg["request_type"]}
+    async def _response_error(self, msg, error, *, error_code=None):
+        response = {"response_type": msg.get("request_type")}
         if "request_id" in msg:
             response["response_id"] = msg["request_id"]
         response["response_success"] = False
         response["response_error"] = error
-        response["request"] = msg
+        if error_code is not None:
+            response["error_code"] = error_code
+            response["request"] = {key: msg[key] for key in ("request_type", "request_id") if key in msg}
+        else:
+            response["request"] = self._response_request(msg)
 
         await self._respond(response)
 
     async def _request(self, msg):
         self.logger.debug("Received Stream request")
 
-        if "request_type" not in msg:
+        if not isinstance(msg, dict):
+            return
+        if not isinstance(msg.get("request_type"), str) or not msg["request_type"]:
             return await self._response_error(msg, "invalid request")
 
         if msg["request_type"][0] == "_":
@@ -212,40 +295,67 @@ class RequestHandler:
         request_id = msg.get("request_id", None)
 
         try:
+            if not self.authed and msg["request_type"] != "hello":
+                raise RequestHandlerException("unauthorized")
+            policy = self._request_policy(msg["request_type"], request_data)
+            await authorize(
+                self.AD.auth,
+                self.auth_context,
+                policy,
+                operation=f"stream.{msg['request_type']}",
+                source=self.source,
+                legacy_allowed=msg["request_type"] in STREAM_POLICIES,
+            )
             data = await fn(request_data, request_id)
             if data is not None or request_id is not None:
                 return await self._response_success(msg, data)
+        except AuthenticationRequired:
+            return await self._response_error(msg, "unauthorized", error_code="unauthorized")
+        except AuthorizationDenied:
+            return await self._response_error(msg, "forbidden", error_code="forbidden")
+        except SQLAlchemyError as error:
+            self.logger.error("Stream authorization failed: %s", type(error).__name__)
+            return await self._response_error(msg, "Authorization unavailable", error_code="unavailable")
         except RequestHandlerException as e:
             return await self._response_error(msg, str(e))
         except Exception as e:
+            if msg["request_type"] == "hello":
+                self.logger.error("Unexpected stream authentication error: %s", type(e).__name__)
+                return await self._response_error(msg, "Unknown authentication error")
             await self._response_error(msg, "Unknown error occurred, check AppDaemon logs: {}".format(str(e)))
             raise
 
-    async def _check_adcookie(self, cookie):
-        return await utils.run_in_executor(self, bcrypt.checkpw, str.encode(self.AD.http.password), str.encode(cookie))
-
-    async def _auth_data(self, data):
-        if "password" in data:
-            if data["password"] == self.AD.http.password:
-                self.authed = True
-                return
-
-        if "cookie" in data:
-            if await self._check_adcookie(data["cookie"]):
-                self.authed = True
-                return
+    @staticmethod
+    def _request_policy(request_type, request_data):
+        if request_type == "listen_event" and isinstance(request_data, dict) and request_data.get("event") == "__AD_LOG_EVENT":
+            return LOGS_READ
+        return STREAM_POLICIES.get(request_type, ADMINISTRATOR)
 
     async def hello(self, data, request_id):
+        if not isinstance(data, dict):
+            raise RequestHandlerException("invalid hello data")
         if "client_name" not in data:
             raise RequestHandlerException("client_name required")
         else:
             self.client_name = data["client_name"]
 
-        if self.AD.http.password is None:
-            self.authed = True
-
-        if not self.authed:
-            await self._auth_data(data)
+        if not self.authed or self.auth_context is None or self.auth_context.principal == "legacy.anonymous":
+            needs_limit = self.AD.auth.legacy_requires_password
+            if needs_limit and not self.AD.auth.rate_limiter.admit(self.source or "<unknown>"):
+                await self.AD.auth.audit_stream_authentication(
+                    None, method="legacy.stream", source=self.source, failure_category="rate_limited"
+                )
+                raise RequestHandlerException("authorization failed")
+            try:
+                self.auth_context = await self.AD.auth.authenticate_legacy_stream(
+                    password=data.get("password"),
+                    cookie=data.get("cookie"),
+                    source=self.source,
+                )
+            finally:
+                if needs_limit:
+                    self.AD.auth.rate_limiter.release()
+            self.authed = self.auth_context is not None
 
         if not self.authed:
             raise RequestHandlerException("authorization failed")
@@ -263,6 +373,19 @@ class RequestHandler:
         await self.AD.events.process_event("admin", event_data)
 
         return response_data
+
+    async def get_auth_context(self, data, request_id):
+        if not self.authed or self.auth_context is None:
+            raise RequestHandlerException("unauthorized")
+        context = self.auth_context
+        if context.current_validator is not None:
+            context = await context.current_validator()
+        if context is None:
+            raise RequestHandlerException("unauthorized")
+        identity = await self.AD.auth.describe_identity(context)
+        if identity is None:
+            raise RequestHandlerException("unauthorized")
+        return identity
 
     async def get_services(self, data, request_id):
         if not self.authed:
@@ -338,12 +461,13 @@ class RequestHandler:
             if "__name" in service_data:
                 del service_data["__name"]
 
+        if self.auth_context is not None and not self.auth_context.method.startswith("legacy."):
+            return await self.AD.services.call_service_external(
+                self.auth_context, data["namespace"], domain, service, service_data, source=self.source
+            )
         return await self.AD.services.call_service(
-            namespace=data["namespace"],
-            domain=domain,
-            service=service,
-            data=service_data
-        )  # fmt: skip
+            namespace=data["namespace"], domain=domain, service=service, data=service_data
+        )
 
     async def get_state(self, data, request_id):
         if not self.authed:

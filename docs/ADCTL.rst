@@ -25,21 +25,57 @@ specified with ``--namespace`` or as a namespace/entity pair:
 Offline authentication commands
 --------------------------------
 
-Phase 1 authentication management is available only while the AppDaemon
-instance is stopped:
+Authentication writes require the AppDaemon instance to be stopped:
 
 .. code-block:: console
 
    adctl --offline --config-dir /path/to/conf auth status
    adctl --offline --config-dir /path/to/conf auth password-policy
    adctl --offline --config-dir /path/to/conf auth bootstrap
+   adctl --offline --config-dir /path/to/conf auth validate
    adctl --offline --config-dir /path/to/conf auth reset-password admin
 
-Bootstrap prompts securely for a password and confirmation. Use ``--force`` on
-bootstrap or password recovery to bypass strength requirements only; an
+Bootstrap prompts securely for a password and confirmation. Bootstrap creates
+the user and administrator membership in one transaction. Use ``--force`` on
+bootstrap or password recovery to bypass strength requirements only; a
 password is still required to be non-empty and within the technical input-size
-limit. The commands report that managed external authentication is not active
-yet: HTTP and stream authentication are unchanged in Phase 1.
+limit. Bootstrap does not change the selected authentication mode.
+
+``auth status`` reads the configured database without modifying it and can be
+used while AppDaemon is running; its results are diagnostic, not a transaction
+across concurrent changes. It reports the resolved database path. Bootstrap
+and recovery require an existing ``appdaemon.toml`` or ``appdaemon.yaml`` in
+the selected directory. ``auth validate`` takes the same ownership locks,
+initializes and migrates the configured database, validates the configuration
+and proxy networks, and verifies an enabled administrator with a password.
+It can create or migrate database files but never changes configuration files,
+their permissions, secret references or legacy passwords. Validation does not
+activate managed authentication. No configuration rewriting or atomic replacement
+is implemented. With AppDaemon stopped, back up the selected file, run
+``auth bootstrap`` and ``auth validate``, and manually add
+``mode: managed`` under the existing YAML ``auth`` section, or
+``mode = "managed"`` under the TOML ``[auth]`` table. Preserve other values and
+secret references; do not create a duplicate section. Start AppDaemon and sign
+in at ``/auth/login``. If necessary, stop it and run ``auth reset-password
+admin`` to recover access before restarting. Legacy password compatibility is
+not enabled by this process. As with normal directory-based startup, TOML takes
+precedence when both exist. These commands do not support selecting a custom
+configuration filename; use the conventional configuration file for offline
+administration.
+
+Default, relative and absolute SQLite database paths are supported. AppDaemon
+and offline writes take an exclusive operating-system lock associated with the
+resolved database path, including across configuration directories and symbolic
+links. They fail if another owner holds the lock. Stop older AppDaemon versions
+before upgrading or administering a shared database: they do not take this
+database-scoped lock. Lock files are persistent metadata, not evidence that a
+process is running; do not delete them while a process may hold them. Hard-linked
+databases, paths containing ``?`` or ``%``, and filesystems without reliable
+cross-process advisory locks are unsupported. Direct database modifications
+do not participate in this coordination. A stopped configuration using the
+default or relative database can be copied to another directory; stale lock
+files do not prevent acquiring ownership there. An absolute database path
+continues to refer to its original external location.
 
 Connection settings
 -------------------
@@ -80,8 +116,13 @@ contain a default password and profile-specific passwords:
    password = "home-password"
 
 On POSIX systems, restrict this file so only its owner can read or write it.
-Alternatively, supply credentials through ``ADCTL_PASSWORD`` or
+Alternatively, supply legacy credentials through ``ADCTL_PASSWORD`` or
 ``ADCTL_COOKIE``. ``ADCTL_PASSWORD`` takes precedence over file passwords.
+For managed servers, ``ADCTL_TOKEN`` supplies a managed access token
+for online commands and takes precedence over both legacy credentials without
+fallback. It is not stored in profiles or accepted as a command argument; use
+an appropriately protected environment and avoid putting secrets in shell
+history. Managed authentication must be explicitly configured.
 Server URLs may use ``http``, ``https``, ``ws``, or ``wss`` and may include a
 reverse-proxy path. They must not include user information, query strings,
 fragments, or semicolon path parameters (including percent-encoded forms).
@@ -97,10 +138,10 @@ after subcommands. For example, ``adctl state list --json`` and
 
 * ``--url URL``: connect to this AppDaemon server.
 * ``--profile NAME``: select a saved connection profile.
-* ``--offline``: select local/offline mode. Only ``version`` and local
-  ``profile`` commands work without a server; state and status commands are
-  not available offline. ``--offline`` cannot be combined with ``--url`` or
-  ``--profile``.
+* ``--offline``: select local/offline mode. Offline authentication provisioning,
+  ``version`` and local ``profile`` commands work without a server; state and
+  online status commands do not. ``--offline`` cannot be combined with
+  ``--url`` or ``--profile``.
 * ``--config-dir PATH``: server configuration directory for future offline
   operations; it does not select client profile storage.
 * ``--client-config-dir PATH``: override the directory containing client
@@ -146,9 +187,8 @@ Errors use these process exit codes:
 Offline mode
 ------------
 
-``--offline`` is reserved for local management operations. Phase 1 supports
-the local client version and profile commands only; it does not implement
-offline state or storage operations and does not access a database.
+``--offline`` supports the local client version, profiles and authentication
+provisioning and recovery. It does not provide offline state operations.
 
 Current commands
 ----------------
@@ -157,6 +197,10 @@ Current commands
 * ``adctl status`` — Stream API connection status
 * ``adctl state list`` — state entities in a namespace (default: ``default``)
 * ``adctl state get ENTITY`` — one state entity; missing entities exit with 6
+* ``adctl auth whoami`` — current online identity and advisory capabilities;
+  supports ``--json``. Older servers may not support identity discovery.
+* ``adctl auth status|password-policy|bootstrap|validate|reset-password`` — offline
+  authentication inspection, provisioning and recovery
 * ``adctl profile add|list|show|use|remove`` — local connection profiles
 
 Use ``-h``, ``--help``, or a trailing ``help`` token at every command level

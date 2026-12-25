@@ -179,6 +179,8 @@ class Utility:
         if self.AD.http is not None and not self.AD.http.has_been_started:
             http_start_event = self.AD.exit_stack.enter_context(self.AD.http)
             await http_start_event.wait()
+            if self.AD.http.managed_mode:
+                await self.AD.http.wait_started()
 
         await self._register_services()
 

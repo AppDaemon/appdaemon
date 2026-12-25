@@ -106,8 +106,15 @@ An optional top-level ``storage`` section can override the database URL:
 
 Relative SQLite paths are resolved under ``<config_dir>/.storage``. Absolute paths are supported.
 AppDaemon currently supports SQLite only; PostgreSQL and other engines are not enabled.
+SQLite paths containing ``?`` or ``%`` and databases with multiple hard links are not supported.
 Database URLs may use AppDaemon's secret-handling conventions, but credentials must not be written to
 logs or source-controlled configuration.
+
+AppDaemon holds an exclusive operating-system lock associated with the resolved database path from
+before migrations until storage shutdown. Another AppDaemon instance or an offline authentication
+write using the same path cannot run concurrently, even from a different configuration directory.
+Lock files must not be removed while in use. Filesystems must provide reliable cross-process advisory
+locks. Direct SQLite writers and older AppDaemon versions do not participate in this coordination.
 
 AppDaemon automatically applies Alembic migrations during startup. Before migrating an existing SQLite
 database, it creates a consistent backup under ``<config_dir>/.storage/backups`` using SQLite's backup
@@ -124,10 +131,31 @@ absolute deployment paths require separate migration arrangements.
 Authentication foundation
 =========================
 
-AppDaemon 5 Phase 1 provides database-backed users, capabilities, capability
+AppDaemon 5 provides database-backed users, capabilities, capability
 groups, access tokens, interactive sessions, password hashing and audit events.
-This infrastructure is not yet enforced by HTTP or stream authentication.
-Existing anonymous and shared-password behavior remains unchanged.
+Legacy authentication remains the default. Managed authentication and
+server-side authorization are available when explicitly configured.
+Existing legacy anonymous and shared-password behavior remains unchanged.
+
+Legacy HTTP and stream authentication is validated by ``AuthManager`` using
+the existing ``http.password`` setting and bcrypt browser cookies. Passwordless
+clients have the synthetic principal ``legacy.anonymous``; authenticated
+legacy clients have ``legacy.authenticated``. These principals are not managed
+users and have no managed administrator privileges. HTTP requests expose their
+context through ``appdaemon.http.AUTH_CONTEXT_KEY``; stream connections retain
+their context internally. The manager's ``login(username, password)`` verifies
+a managed password and issues a session together. Managed endpoints accept
+sessions and scoped access tokens when managed mode is selected.
+
+Stream cookie verification now requires the configured browser-cookie bcrypt
+work factor, matching HTTP. Cookies created with another work factor are
+rejected before verification; sign in again to obtain a compatible cookie.
+
+Browser and stream authentication attempts and failed legacy API credentials
+produce audit events. Audit records use the main log by default; an explicit
+``audit_log`` destination can be configured through the normal logging
+configuration. HTTP access logs omit query strings and request headers to
+avoid recording credentials supplied in URLs or referrers.
 
 The default authentication configuration is:
 
@@ -150,10 +178,224 @@ plaintext; managed passwords use independently salted Argon2id hashes.
 Password policy is independent of credential safety, and an authorized
 administrator may use ``--force`` for an individual password operation.
 
-An explicitly configured managed mode is rejected by Phase 1 startup. Managed
-authentication will be activated in a later phase. Use ``adctl --offline``
-commands to inspect status and provision or recover the initial administrator
-while AppDaemon is stopped.
+To activate managed authentication, stop AppDaemon, bootstrap an administrator,
+validate the database, and explicitly configure ``auth.mode: managed`` before
+starting. See :doc:`ADCTL` for commands and offline password recovery.
+
+Runtime authorization
+---------------------
+
+The managed handlers use an immutable, in-memory authorization
+snapshot owned by ``AuthManager``. SQLite remains the durable source of users,
+memberships, capabilities, tokens and sessions; the snapshot contains identity,
+effective group permissions, credential IDs and expiry information, but no
+passwords, raw tokens or raw session credentials. Token permissions are the
+intersection of assigned capabilities and the owner's non-administrator-group
+capabilities. Interactive administrator sessions retain unrestricted access.
+
+The snapshot is loaded at initialization and replaced after each managed
+security mutation. Mutations are serialized and managed authorization is
+temporarily unavailable while a transaction and its snapshot reload run. This
+also covers the interval after commit and before publication. After a failed
+transaction the manager attempts to reload from storage. Cancellation or an
+unsuccessful reload schedules one additional recovery after transaction
+cleanup, serialized with other security mutations. Recovery always reads
+committed storage rather than restoring an old snapshot. If it fails, managed
+authorization stays unavailable and managed connections are closed; operators
+must restore storage and reload the runtime state before accepting new sessions.
+The manager does not continuously probe storage: an outage is detected when
+an operation next requires database access.
+Committed snapshots are compared for changed users, tokens and sessions; the
+managed stream indexes connections by user and credential IDs and rechecks only
+affected connections. Effective permission changes close those connections,
+including on grants, while changes that do not alter a credential's effective
+authorization do not. Reconnection is required. The capability snapshot on a
+context is advisory; current policy decisions remain authoritative.
+
+Expiration is checked against the current clock in memory. Meaningful session
+requests persist activity immediately in SQLite; this deliberately keeps one
+write per such request rather than coalescing timestamps and changing restart
+semantics. Activity is checked after waiting for the mutation lock and again
+after a delayed database update, which is rolled back if the original deadline
+has elapsed. Passive delivery does not update activity. Ordinary outbound
+authorization does not query SQLite. Snapshot size and reload cost scale with
+persisted users, memberships and unrevoked, unexpired credentials; reloads occur
+on security mutations rather than on each event. A single stream deadline heap
+schedules session idle and absolute expiry and token expiry without database
+polling. Activity can move a session deadline; obsolete heap entries are bounded
+and rechecked before closing a connection.
+
+These guarantees apply to changes made through this manager in a single
+AppDaemon process. Direct database changes do not invalidate its snapshot.
+Cooperating AppDaemon instances and offline authentication writers are excluded
+by database ownership locking. Managed WebSockets recheck
+current authorization after acquiring their send lock; protected messages are
+dropped if the snapshot is unavailable. Invalidated connections are marked
+immediately, their subscriptions and queued deliveries are removed, and their
+network closure is scheduled independently of mutations. Already committed
+transport data cannot be recalled.
+
+Managed HTTP authentication
+---------------------------
+
+Provisioning a user or setting ``allow_legacy_password`` does not enable managed
+mode. When managed mode is selected, startup must acquire database
+ownership, initialize storage and migrations, load authorization state and
+verify an enabled interactive administrator before opening the HTTP listener.
+Failures abort startup. Shutdown stops the HTTP listener and managed sockets
+before disposing authentication and storage and releasing ownership. Legacy
+mode remains the default and does not require managed accounts.
+
+The managed same-origin interface is:
+
+* ``GET /auth/login`` returns the managed username/password form.
+* ``GET /api/appdaemon/auth/csrf`` returns ``{"csrf_token": "..."}`` and sets
+  the matching ``ad_csrf`` cookie.
+* ``POST /api/appdaemon/auth/login`` accepts JSON with ``username`` and
+  ``password`` and returns ``{"authenticated": true}``, or accepts the browser
+  form and redirects to ``/``. It sets an opaque ``ad_session`` cookie, not a
+  credential in the response body. Invalid credentials produce a generic 401.
+* ``POST /api/appdaemon/auth/logout`` revokes the session and clears its cookie.
+  JSON clients receive ``{"authenticated": false}``; browser forms redirect to
+  ``/auth/login``. Repeated logout is safe.
+* ``GET /api/appdaemon/auth/me`` returns ``principal``, ``user_id``,
+  ``username``, ``display_name``, ``auth_method``, ``is_administrator``, and
+  the current credential's ``capabilities``. Legacy synthetic identities have
+  no managed user ID. These capabilities are advisory; authentication alone
+  never authorizes an operation.
+
+The ``ad_session`` cookie is HttpOnly, SameSite=Strict and scoped to ``/``.
+It is Secure for direct HTTPS or HTTPS reported by an explicitly trusted
+proxy under the contract below. A positive
+absolute timeout sets the cookie's maximum age; when disabled, the cookie is a
+browser-session cookie. Server-side idle and absolute expiration and revocation
+remain authoritative across restarts. Plain HTTP exposes credentials and
+cookies to network observers: use HTTPS on untrusted networks.
+
+Login and logout require a matching same-origin ``Origin`` (or ``Referer`` when
+Origin is absent), plus the CSRF cookie and matching token. JSON requests send
+the token in ``X-CSRF-Token``; forms send ``csrf_token``. Unsafe requests using
+session or legacy cookies also require both checks. Bearer-only clients do not
+need CSRF tokens, and the handlers do not enable CORS.
+
+For managed requests, an explicitly supplied Authorization header is selected
+first; it must contain a valid ``Bearer ad_at_...`` token. Otherwise an
+``ad_session`` cookie is selected. An invalid selected credential never falls
+back. Only explicitly enabled legacy compatibility may then use the existing
+legacy cookie, header or query password, with the cookie retaining precedence.
+Managed credentials are not accepted in query parameters. Neither compatibility
+nor any managed credential grants unrestricted access to existing API routes.
+In managed compatibility mode, legacy header and query passwords that look like
+managed session or access-token credentials are rejected to prevent credential
+confusion; legacy-only mode is unchanged.
+
+Login admits at most 10 attempts per username and 30 per source in a rolling
+60-second window, including successful attempts, with at most four concurrent
+verifications and 4096 tracked keys. Excess attempts return 429 with
+``Retry-After``. The bounded in-memory state resets on restart and uses the
+socket peer, or the validated client address supplied by a trusted proxy.
+Untrusted forwarding headers cannot select a source. Credential submissions are size-limited. Manager audit
+events record logins, failures, session creation and revocation; HTTP protection
+failures and rate limits are also audited without credential values.
+
+Managed WebSocket authentication supports ``ad_session`` on the HTTP
+upgrade and managed access tokens in the ``hello`` message. The browser sends
+the HttpOnly cookie automatically; JavaScript must not read or retransmit it.
+Session authentication requires a same-origin WebSocket ``Origin``. Token
+clients need no Origin. SockJS and Socket.IO remain legacy-only. Stream and
+HTTP authentication share the bounded rate limiter, with stream handshakes
+counting toward its source and concurrency limits. An unknown peer address
+can make several clients share a source limit.
+Managed routing explicitly allows bundled login assets; user-defined static
+directories and other unclassified routes require administrator authorization.
+Existing bundled clients remain legacy clients. See :doc:`REST_STREAM_API` for
+the protocol and authorization matrix.
+
+Managed stream resource limits
+------------------------------
+
+Managed WebSockets default to at most 256 tracked connections, a 30-second
+authentication deadline, and a 16 MiB maximum serialized outbound message.
+These settings are configurable under ``http``:
+
+.. code-block:: yaml
+
+   http:
+     url: http://127.0.0.1:5050
+     managed_stream_max_connections: 256
+     managed_stream_handshake_timeout: 30
+     managed_stream_max_outbound_bytes: 16777216
+
+Connections above the limit receive HTTP 503; an expired handshake or an
+oversized outbound message closes the connection rather than silently dropping
+an update. Limits apply only to managed WebSockets. The existing per-connection
+limit of 128 pending event deliveries also closes slow consumers. Inbound
+WebSocket frames use aiohttp's 4 MiB default, and the managed login body has
+an 8 KiB limit.
+
+These are not a strict total-memory bound: event payloads can already be large
+before they are queued, and serialization allocates memory before the outbound
+size check. Invalidation removes a tracked connection before transport cleanup
+finishes. Deployments should apply appropriate upstream connection, traffic and
+payload limits as well. Increasing the configured limits increases resource
+exposure.
+
+Trusted reverse proxies for managed authentication
+--------------------------------------------------
+
+Direct access requires no proxy configuration:
+the actual connection supplies the client address, scheme and Host. Forwarded
+headers from an untrusted peer are ignored. Direct deployments must restrict
+access and validate DNS and Host routing at their network boundary.
+
+For a single controlled reverse proxy, list only its immediate source IP or
+network; IPv4 and IPv6 addresses and CIDRs are accepted. Nothing, including
+localhost or private networks, is trusted by default:
+
+.. code-block:: yaml
+
+   http:
+     url: http://127.0.0.1:5050
+     trusted_proxies:
+       - 127.0.0.1
+       - 2001:db8:1234::10
+
+Each request from a trusted peer **must** contain exactly one value for each
+of these headers, with no comma-separated chains or whitespace:
+
+* ``X-Forwarded-For``: the browser's IP address, without a port.
+* ``X-Forwarded-Proto``: ``http`` or ``https``.
+* ``X-Forwarded-Host``: the public DNS hostname, IPv4 address, or bracketed
+  IPv6 address, optionally with its external port.
+* ``X-Forwarded-Port``: the external port, including default ports 80 or 443.
+  If the host includes a port, both values must agree.
+
+The standardized ``Forwarded`` header, multiple hops, scoped IPv6 addresses,
+and partially supplied forwarding information are unsupported and are
+rejected for trusted peers. Malformed, duplicate, conflicting or missing
+supported headers receive HTTP 400, not a direct-request fallback. The proxy
+must overwrite all four headers on every request, remove ``Forwarded``, and
+reject unexpected external Host values. It must not append a client-supplied
+chain. Configure the external hostname and port from a controlled virtual host,
+not an unsanitized incoming header. For example, an HTTPS virtual host for
+``appdaemon.example.com`` can set the following nginx directives in its proxy
+location, in addition to the deployment's normal WebSocket upgrade directives:
+
+.. code-block:: nginx
+
+   proxy_set_header X-Forwarded-For $remote_addr;
+   proxy_set_header X-Forwarded-Proto https;
+   proxy_set_header X-Forwarded-Host appdaemon.example.com;
+   proxy_set_header X-Forwarded-Port 443;
+   proxy_set_header Forwarded "";
+
+Restrict the upstream listener so that untrusted clients cannot connect from
+a trusted address, and trust only proxies under your control. Broad CIDRs are
+dangerous because every host in the range can impersonate clients and origins.
+The proxy must accept only the intended external host and prevent direct
+access that bypasses these restrictions. Audit events use the validated client
+address; HTTP access logs retain the immediate peer. Legacy mode does not
+interpret these headers for managed authentication.
 
 .. _appdaemon:
 

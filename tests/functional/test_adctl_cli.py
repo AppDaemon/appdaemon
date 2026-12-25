@@ -19,7 +19,7 @@ async def run_adctl(
     password: str = "integration-secret",
 ):
     env = os.environ.copy()
-    for name in ("ADCTL_URL", "ADCTL_PROFILE", "ADCTL_PASSWORD", "ADCTL_COOKIE"):
+    for name in ("ADCTL_URL", "ADCTL_PROFILE", "ADCTL_PASSWORD", "ADCTL_COOKIE", "ADCTL_TOKEN"):
         env.pop(name, None)
     env["ADCTL_PASSWORD"] = password
     process = await asyncio.create_subprocess_exec(
@@ -49,6 +49,7 @@ async def test_cli_state_operations_against_appdaemon_stream(ad_obj, tmp_path):
             "stream_update": AsyncMock(),
         },
     )()
+    ad_obj.auth.configure_legacy("integration-secret", 12)
     ad_obj.state.state["default"]["sensor.temperature"] = {
         "state": "21",
         "attributes": {"unit_of_measurement": "C"},

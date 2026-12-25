@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 from . import dependency
 from . import exceptions as ade
 from .appdaemon import AppDaemon
+from .authorization import Policy
 from .entity import Entity
-from .events import EventCallback
+from .events import EventCallback, ExternalEventProducer
 from .logging import Logging
 from .models.config.app import AppConfig
 from .state import StateCallbackType
@@ -1338,6 +1339,10 @@ class ADAPI:
         """
         await self.AD.http.deregister_endpoint(handle, self.name)
 
+    def set_external_endpoint_policy(self, handle: str, policy: Policy, *, route: bool = False) -> None:
+        """Set the external policy for one of this app's registered endpoints or routes."""
+        self.AD.http.set_external_endpoint_policy(self.name, handle, policy, route=route)
+
     #
     # Web Route
     #
@@ -1876,6 +1881,15 @@ class ADAPI:
                 name=self.name,
                 **kwargs
             )  # fmt: skip
+
+    def set_external_service_policy(self, service: str, policy: Policy, namespace: str | None = None) -> None:
+        """Set the external authorization policy for a registered service."""
+        domain, service_name = service.split("/", 1)
+        self.AD.services.set_external_service_policy(namespace or self.namespace, domain, service_name, policy)
+
+    def register_external_event(self, event: str, namespace: str | None = None) -> ExternalEventProducer:
+        """Register a trusted producer for an externally visible general event."""
+        return self.AD.events.register_external_event(namespace or self.namespace, event)
 
     def deregister_service(self, service: str, namespace: str | None = None) -> bool:
         """Deregister a service that had been previously registered.

@@ -7,6 +7,10 @@ from aiohttp import web
 from appdaemon import utils as utils
 
 
+class OutboundMessageTooLarge(Exception):
+    pass
+
+
 class WSHandler:
     def __init__(self, ADStream, app, path, ad):
         self.AD = ad
@@ -39,13 +43,15 @@ class WSStream:
         self.access = ad.logging.get_access()
         self.ws = None
         self.client_name = kwargs.get("client_name")
+        self.compress = True
+        self.max_outbound_bytes = None
 
     def set_client_name(self, client_name):
         self.client_name = client_name
 
     async def run(self):
         self.lock = asyncio.Lock()
-        self.ws = web.WebSocketResponse()
+        self.ws = web.WebSocketResponse(compress=self.compress)
         await self.ws.prepare(self.request)
 
         try:
@@ -59,23 +65,41 @@ class WSStream:
                         self.logger.warning("Unexpected error in JSON conversion when receiving from stream")
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     self.access.info("WebSocket connection closed with an error")
+                    break
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
+                    break
         except Exception as error:
             self.logger.debug("-" * 60)
             self.logger.debug("Unexpected client disconnection: %s", type(error).__name__)
             self.logger.debug("-" * 60)
             self.logger.debug("-" * 60)
         finally:
-            await self.on_disconnect()
-            self.logger.debug("Closing websocket ...")
-            await self.ws.close()
-            self.logger.debug("Done")
+            try:
+                await self.on_disconnect()
+            finally:
+                self.logger.debug("Closing websocket ...")
+                await self.ws.close()
+                self.logger.debug("Done")
         return self.ws
 
-    async def sendclient(self, data):
+    async def sendclient(self, data, *, guard=None):
+        if self.ws is None:
+            raise RuntimeError("WebSocket is not initialized")
         try:
             async with self.lock:
-                await self.ws.send_json(data, dumps=utils.convert_json)
+                if guard is None:
+                    await self.ws.send_json(data, dumps=utils.convert_json)
+                else:
+                    if not guard():
+                        return
+                    serialized = utils.convert_json(data)
+                    if self.max_outbound_bytes is not None and len(serialized.encode("utf-8")) > self.max_outbound_bytes:
+                        raise OutboundMessageTooLarge
+                    if guard():
+                        await self.ws.send_str(serialized)
 
+        except OutboundMessageTooLarge:
+            raise
         except TypeError:
             self.logger.debug("-" * 60)
             self.logger.warning("Unexpected error in JSON conversion when writing to stream")

@@ -1,6 +1,7 @@
 import asyncio
 import math
 import os
+import re
 import sqlite3
 from contextlib import contextmanager, closing
 from pathlib import Path
@@ -11,12 +12,15 @@ import typer
 from typer.core import TyperGroup
 from rich.table import Table
 from rich.text import Text
+from pydantic import ValidationError
 
 from appdaemon.stream_client import ProtocolError, StreamClient
 from appdaemon.version import __version__
-from appdaemon.auth import AuthManager
+from appdaemon.auth import AuthConfigurationError, AuthManager
 from appdaemon.models.config.appdaemon import AuthConfig
-from appdaemon.storage import Storage
+from appdaemon.models.config import MainConfig
+from appdaemon.models.config.misc import StorageConfig
+from appdaemon.storage import DatabaseOwnershipError, Storage, StorageError
 
 from .exceptions import (
     InvalidArgumentError,
@@ -127,7 +131,7 @@ state_app = typer.Typer(
 )
 auth_app = typer.Typer(
     name="auth",
-    help="Inspect and provision managed authentication in offline mode.",
+    help="Inspect identity or provision managed authentication offline.",
     no_args_is_help=True,
 )
 app.add_typer(profile_app)
@@ -216,8 +220,10 @@ def run_online(ctx: typer.Context) -> tuple[str, str | None, str | None, dict]:
     store = profile_store(options)
     diagnostic(options, "Resolving online connection settings")
     server_url, selected_profile = store.resolve(url=options["url"], profile=options["profile"])
-    password = store.password(selected_profile)
-    cookie = os.getenv("ADCTL_COOKIE")
+    token = os.getenv("ADCTL_TOKEN")
+    options["token"] = token
+    password = store.password(selected_profile) if token is None else None
+    cookie = os.getenv("ADCTL_COOKIE") if token is None else None
     return server_url, password, cookie, options
 
 
@@ -232,6 +238,7 @@ async def stream_connection(
         server_url,
         password=password,
         cookie=cookie,
+        token=options.get("token"),
         timeout=options["timeout"],
         client_name="adctl",
     )
@@ -469,8 +476,8 @@ def _offline_config_dir(options: dict) -> Path:
     return config_dir
 
 
-def _load_auth_config(config_dir: Path) -> AuthConfig:
-    for name in ("appdaemon.yaml", "appdaemon.toml"):
+def _load_offline_config(config_dir: Path, *, require_file: bool = False) -> tuple[AuthConfig, StorageConfig | None]:
+    for name in ("appdaemon.toml", "appdaemon.yaml"):
         path = config_dir / name
         if path.is_file():
             try:
@@ -479,16 +486,126 @@ def _load_auth_config(config_dir: Path) -> AuthConfig:
                 raw = read_config_file(path)
             except Exception as error:
                 raise InvalidArgumentError("Could not read the AppDaemon configuration") from error
-            auth = raw.get("auth", {}) if isinstance(raw, dict) else {}
+            if not isinstance(raw, dict):
+                raise InvalidArgumentError("Invalid AppDaemon configuration")
+            auth = raw.get("auth")
             # Compatibility for configurations created during initial development.
-            if not auth:
-                appdaemon = raw.get("appdaemon", {}) if isinstance(raw, dict) else {}
-                auth = appdaemon.get("auth", {}) if isinstance(appdaemon, dict) else {}
+            if auth is None or auth == {}:
+                appdaemon = raw.get("appdaemon")
+                if appdaemon is None:
+                    appdaemon = {}
+                if not isinstance(appdaemon, dict):
+                    raise InvalidArgumentError("Invalid AppDaemon configuration")
+                auth = appdaemon.get("auth", {})
             try:
-                return AuthConfig.model_validate(auth)
-            except Exception as error:
-                raise InvalidArgumentError("Invalid authentication configuration") from error
-    return AuthConfig()
+                auth_config = AuthConfig.model_validate(auth)
+                storage = raw.get("storage")
+                storage_config = StorageConfig.model_validate(storage) if storage is not None else None
+                return auth_config, storage_config
+            except ValidationError as error:
+                raise InvalidArgumentError("Invalid authentication or storage configuration") from error
+    if require_file:
+        raise InvalidArgumentError("Offline authentication changes require an appdaemon.toml or appdaemon.yaml configuration")
+    return AuthConfig(), None
+
+
+def _offline_storage(config_dir: Path, storage_config: StorageConfig | None) -> Storage:
+    try:
+        return Storage(config_dir, storage_config.url if storage_config else None)
+    except StorageError as error:
+        raise InvalidArgumentError(str(error)) from error
+
+
+def _unresolved_config_reference(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(_unresolved_config_reference(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_unresolved_config_reference(item) for item in value)
+    return isinstance(value, str) and re.match(r"^!(secret|env)\s+\w+$", value) is not None
+
+
+@auth_app.command("validate")
+def auth_validate(
+    ctx: typer.Context,
+    json_output: Optional[bool] = typer.Option(None, "--json", help="Write machine-readable JSON results."),
+    offline: Optional[bool] = typer.Option(None, "--offline", help="Select local/offline management mode."),
+    config_dir: Optional[str] = typer.Option(None, "--config-dir", help="Local AppDaemon server configuration directory."),
+) -> None:
+    """Validate managed authentication prerequisites without activating it."""
+    options = apply_auth_local_options(ctx, json_output=json_output, offline=offline, config_dir=config_dir)
+    directory = _offline_config_dir(options)
+    _load_offline_config(directory, require_file=True)
+    config_file = next(directory / name for name in ("appdaemon.toml", "appdaemon.yaml") if (directory / name).is_file())
+    from appdaemon.utils import read_config_file
+
+    try:
+        raw = read_config_file(config_file)
+        if not isinstance(raw, dict) or not isinstance(raw.get("appdaemon"), dict):
+            raise ValueError("Invalid AppDaemon configuration")
+        if _unresolved_config_reference(raw):
+            raise ValueError("Unresolved configuration reference")
+        raw["appdaemon"]["config_file"] = config_file
+        raw["appdaemon"]["config_dir"] = directory
+        config = MainConfig.model_validate(raw)
+    except (ValidationError, ValueError, TypeError, OSError) as error:
+        raise InvalidArgumentError("Invalid AppDaemon, authentication, HTTP or trusted proxy configuration") from error
+    auth_config, storage_config, http_config = config.auth, config.storage, config.http
+    if http_config is not None and http_config.url is None:
+        raise InvalidArgumentError("HTTP configuration requires a URL")
+    if http_config is not None and http_config.transport != "ws":
+        raise InvalidArgumentError("Managed authentication requires WebSocket transport")
+    if auth_config.allow_legacy_password and (
+        http_config is None or http_config.password is None or not http_config.password.get_secret_value()
+    ):
+        raise InvalidArgumentError("Legacy password compatibility requires an HTTP password")
+    manager = AuthManager(
+        _offline_storage(directory, storage_config),
+        config=auth_config.model_copy(update={"mode": "legacy"}),
+        runtime_lifecycle=False,
+    )
+
+    async def validate() -> None:
+        with _database_admin_lock(manager.storage), _offline_admin_lock(directory):
+            try:
+                await manager.storage.initialize()
+                await manager.initialize()
+                await manager.ensure_interactive_administrator()
+            finally:
+                try:
+                    await manager.dispose()
+                finally:
+                    await manager.storage.dispose()
+
+    try:
+        asyncio.run(validate())
+    except AuthConfigurationError as error:
+        raise InvalidArgumentError(str(error)) from error
+    data = {
+        "config_file": str(config_file),
+        "database": str(manager.storage.database_path),
+        "validated": True,
+        "managed_external_authentication_active": False,
+        "activation": "select auth.mode: managed in the configuration; configuration was not changed",
+    }
+    if options["json"]:
+        print_json(data)
+    elif not options["quiet"]:
+        output = console(options["color"], options["no_color"])
+        output.print(Text("Managed authentication prerequisites validated.", style="green"))
+        output.print(Text(data["activation"], style="yellow"))
+
+
+@contextmanager
+def _database_admin_lock(storage: Storage):
+    ownership = storage.database_ownership()
+    try:
+        ownership.acquire()
+    except DatabaseOwnershipError as error:
+        raise OperationConflictError(str(error)) from error
+    try:
+        yield
+    finally:
+        ownership.release()
 
 
 @contextmanager
@@ -527,22 +644,6 @@ def _offline_admin_lock(config_dir: Path):
         os.close(descriptor)
 
 
-def _ensure_instance_stopped(config_dir: Path) -> None:
-    for pid_path in config_dir.glob("*.pid"):
-        try:
-            pid = int(pid_path.read_text(encoding="utf-8").strip())
-            os.kill(pid, 0)
-        except (ValueError, ProcessLookupError):
-            continue
-        except PermissionError as error:
-            raise OperationConflictError(
-                "The AppDaemon instance appears to be running; stop it before offline authentication modification"
-            ) from error
-        raise OperationConflictError(
-            "The AppDaemon instance appears to be running; stop it before offline authentication modification"
-        )
-
-
 @auth_app.command("status")
 def auth_status(
     ctx: typer.Context,
@@ -554,15 +655,16 @@ def auth_status(
     options = apply_auth_local_options(
         ctx, json_output=json_output, offline=offline, config_dir=config_dir
     )
-    config_dir = _offline_config_dir(options)
-    storage = Storage(config_dir)
+    server_config_dir = _offline_config_dir(options)
+    _, storage_config = _load_offline_config(server_config_dir)
+    storage = _offline_storage(server_config_dir, storage_config)
     database = storage.database_path
     provisioned = False
     user_count = 0
     revision = None
     if database is not None and database.is_file():
         try:
-            connection = sqlite3.connect(database)
+            connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
         except sqlite3.Error as error:
             raise InvalidArgumentError("Authentication database cannot be read") from error
         with closing(connection):
@@ -580,20 +682,45 @@ def auth_status(
                 revision = row[0] if row else None
     data = {
         "mode": "offline",
+        "database": str(database) if database is not None else None,
         "provisioned": provisioned,
         "user_count": user_count,
         "schema_revision": revision,
-        "managed_external_authentication_active": False,
+        "managed_external_authentication_active": None,
     }
     if options["json"]:
         print_json(data)
     else:
         output = console(options["color"], options["no_color"])
         output.print(Text("Offline authentication status", style="blue"))
+        _print_label_value(options, "Database: ", str(database))
         _print_label_value(options, "Provisioned: ", "yes" if provisioned else "no")
         _print_label_value(options, "Users: ", user_count)
         _print_label_value(options, "Schema revision: ", revision or "not initialized")
-        output.print(Text("Managed external authentication is not active in Phase 1", style="yellow"))
+        output.print(Text("Live authentication status is not checked by this offline command", style="yellow"))
+
+
+@auth_app.command("whoami")
+def auth_whoami(ctx: typer.Context) -> None:
+    """Show the current online identity and advisory capabilities."""
+    server_url, password, cookie, options = run_online(ctx)
+
+    async def fetch() -> dict:
+        async with stream_connection(server_url, password, cookie, options) as client:
+            return await client.get_auth_context()
+
+    data = asyncio.run(fetch())
+    if options["json"]:
+        print_json(data)
+    else:
+        _print_label_value(options, "Principal: ", data.get("principal") or "unknown")
+        _print_label_value(options, "Username: ", data.get("username") or "unknown")
+        _print_label_value(options, "Display name: ", data.get("display_name") or "unknown")
+        _print_label_value(options, "Authentication: ", data.get("auth_method") or "unknown")
+        administrator = data.get("is_administrator")
+        _print_label_value(options, "Administrator: ", "unknown" if administrator is None else "yes" if administrator else "no")
+        capabilities = data.get("capabilities")
+        _print_label_value(options, "Capabilities: ", ", ".join(capabilities) if capabilities is not None else "unknown")
 
 
 @auth_app.command("password-policy")
@@ -607,10 +734,11 @@ def auth_password_policy(
     options = apply_auth_local_options(
         ctx, json_output=json_output, offline=offline, config_dir=config_dir
     )
-    config_dir = _offline_config_dir(options)
+    server_config_dir = _offline_config_dir(options)
+    auth_config, _ = _load_offline_config(server_config_dir)
     policy = AuthManager(
-        Storage(config_dir),
-        config=_load_auth_config(config_dir),
+        Storage(server_config_dir),
+        config=auth_config,
         runtime_lifecycle=False,
     ).get_password_policy()
     data = policy.as_dict()
@@ -640,9 +768,13 @@ def auth_bootstrap(
     options = apply_auth_local_options(
         ctx, json_output=json_output, offline=offline, config_dir=config_dir
     )
-    config_dir = _offline_config_dir(options)
-    auth_config = _load_auth_config(config_dir)
-    manager = AuthManager(Storage(config_dir), config=auth_config, runtime_lifecycle=False)
+    server_config_dir = _offline_config_dir(options)
+    auth_config, storage_config = _load_offline_config(server_config_dir, require_file=True)
+    manager = AuthManager(
+        _offline_storage(server_config_dir, storage_config),
+        config=auth_config.model_copy(update={"mode": "legacy"}),
+        runtime_lifecycle=False,
+    )
 
     policy = manager.get_password_policy()
     if policy.enabled:
@@ -665,12 +797,17 @@ def auth_bootstrap(
         raise InvalidArgumentError("Passwords do not match")
 
     async def provision() -> dict:
-        _ensure_instance_stopped(config_dir)
-        with _offline_admin_lock(config_dir):
-            await manager.storage.initialize()
-            await manager.initialize()
-            user = await manager.bootstrap_administrator(username, password, force=force)
-            return {"username": user.username, "managed_external_authentication_active": False}
+        with _database_admin_lock(manager.storage), _offline_admin_lock(server_config_dir):
+            try:
+                await manager.storage.initialize()
+                await manager.initialize()
+                user = await manager.bootstrap_administrator(username, password, force=force)
+                return {"username": user.username, "managed_external_authentication_active": False}
+            finally:
+                try:
+                    await manager.dispose()
+                finally:
+                    await manager.storage.dispose()
 
     data = asyncio.run(provision())
     if options["json"]:
@@ -678,7 +815,7 @@ def auth_bootstrap(
     elif not options["quiet"]:
         output = console(options["color"], options["no_color"])
         output.print(Text("Administrator provisioned: ", style="green") + safe_text(data["username"], style="cyan"))
-        output.print(Text("Managed external authentication is not active in Phase 1", style="yellow"))
+        output.print(Text("Run auth validate, then explicitly select managed mode in the configuration", style="yellow"))
 
 
 @auth_app.command("reset-password")
@@ -694,9 +831,13 @@ def auth_reset_password(
     options = apply_auth_local_options(
         ctx, json_output=json_output, offline=offline, config_dir=config_dir
     )
-    config_dir = _offline_config_dir(options)
-    auth_config = _load_auth_config(config_dir)
-    manager = AuthManager(Storage(config_dir), config=auth_config, runtime_lifecycle=False)
+    server_config_dir = _offline_config_dir(options)
+    auth_config, storage_config = _load_offline_config(server_config_dir, require_file=True)
+    manager = AuthManager(
+        _offline_storage(server_config_dir, storage_config),
+        config=auth_config.model_copy(update={"mode": "legacy"}),
+        runtime_lifecycle=False,
+    )
 
     policy = manager.get_password_policy()
     if policy.enabled:
@@ -717,18 +858,23 @@ def auth_reset_password(
         raise InvalidArgumentError("Passwords do not match")
 
     async def recover() -> dict:
-        _ensure_instance_stopped(config_dir)
-        with _offline_admin_lock(config_dir):
-            await manager.storage.initialize()
-            await manager.initialize()
-            user = await manager.set_password(
-                username,
-                password,
-                force=force,
-                actor_can_override=True,
-                recovery=True,
-            )
-            return {"username": user.username}
+        with _database_admin_lock(manager.storage), _offline_admin_lock(server_config_dir):
+            try:
+                await manager.storage.initialize()
+                await manager.initialize()
+                user = await manager.set_password(
+                    username,
+                    password,
+                    force=force,
+                    actor_can_override=True,
+                    recovery=True,
+                )
+                return {"username": user.username}
+            finally:
+                try:
+                    await manager.dispose()
+                finally:
+                    await manager.storage.dispose()
 
     data = asyncio.run(recover())
     if options["json"]:

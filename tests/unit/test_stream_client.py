@@ -159,6 +159,88 @@ async def test_legacy_handshake_infers_protocol_version_one():
     async with stream_server(handler) as url, StreamClient(url) as client:
         assert client.server_version == "4.5.0"
         assert client.stream_version == 1
+        assert client.has_capability("state.read") is None
+
+
+async def test_token_never_accepts_legacy_handshake_or_falls_back():
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            data = message.json()
+            assert data["data"] == {"client_name": "appdaemon-stream-client", "token": "test-token"}
+            await handshake(socket, data)
+        return socket
+
+    async with stream_server(handler) as url:
+        client = StreamClient(url, token="test-token")
+        with pytest.raises(AuthenticationError, match="did not confirm"):
+            await client.connect()
+        assert client.auth_context is None
+        with pytest.raises(InvalidArgumentError):
+            StreamClient(url, token="test-token", password="legacy")
+
+
+@pytest.mark.parametrize(
+    ("metadata", "expected"),
+    [
+        ({"auth_method": "session"}, None),
+        ({"auth_method": "session", "capabilities": []}, False),
+        ({"auth_method": "session", "is_administrator": True, "capabilities": []}, True),
+    ],
+)
+async def test_auth_metadata_capability_semantics(metadata, expected):
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            await socket.send_json(success(message.json(), {"version": "5.0.0", "auth": metadata}))
+        return socket
+
+    async with stream_server(handler) as url, StreamClient(url) as client:
+        assert client.has_capability("state.read") is expected
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"capabilities": ["state.read", 42]},
+        {"is_administrator": "yes"},
+        {"auth_method": "access_token", "is_administrator": True},
+    ],
+)
+async def test_malformed_auth_metadata_is_rejected(metadata):
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            await socket.send_json(success(message.json(), {"version": "5.0.0", "auth": metadata}))
+        return socket
+
+    async with stream_server(handler) as url:
+        client = StreamClient(url)
+        with pytest.raises(ProtocolError, match="metadata"):
+            await client.connect()
+        assert client.auth_context is None
+
+
+async def test_auth_metadata_cleared_on_connection_loss():
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        message = await socket.receive_json()
+        await socket.send_json(success(message, {"version": "5.0.0", "auth": {"capabilities": ["state.read"]}}))
+        await asyncio.sleep(0.1)
+        await socket.close()
+        return socket
+
+    async with stream_server(handler) as url:
+        client = StreamClient(url)
+        await client.connect()
+        assert client.has_capability("state.read") is True
+        await asyncio.wait_for(client._closed_event.wait(), timeout=2)
+        assert client.auth_context is None
+        assert client.has_capability("state.read") is None
 
 
 async def test_out_of_order_concurrent_responses_are_correlated():

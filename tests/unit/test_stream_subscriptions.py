@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from appdaemon.auth import AuthManager
 from appdaemon.stream.adstream import ADStream
 from appdaemon.stream_client import StreamClient
 
@@ -15,6 +16,7 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
 async def stream_server():
     ad = MagicMock()
     ad.http.password = None
+    ad.auth = AuthManager(ad)
     ad.events.process_event = AsyncMock()
     ad.services.list_services.return_value = []
     app = web.Application()

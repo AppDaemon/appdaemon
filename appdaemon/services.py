@@ -5,6 +5,8 @@ from collections import defaultdict
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
+from .auth import AuthContext
+from .authorization import ADMINISTRATOR, SERVICE_CALL, Access, AuthorizationDenied, Policy, authorize, capabilities
 from .exceptions import DomainException, NamespaceException, ServiceException
 from .utils.functools import has_expanded_kwargs, unwrapped, warning_decorator
 from .utils.threading import run_in_executor
@@ -208,6 +210,40 @@ class Services:
             for service_name, info in domain_services.items()
             if info.get("__name") == app_name
         ]
+
+    def set_external_service_policy(self, namespace: str, domain: str, service: str, policy: Policy) -> None:
+        """Set the external policy for a registered service from trusted server code."""
+        if not isinstance(policy, Policy):
+            raise TypeError("Service authorization policy must be a Policy")
+        with self.services_lock:
+            self.services[namespace][domain][service]["__external_policy"] = policy
+
+    async def call_service_external(
+        self,
+        context: AuthContext,
+        namespace: str,
+        domain: str,
+        service: str,
+        data: dict[str, Any] | None = None,
+        *,
+        source: str | None = None,
+    ) -> Any:
+        """Authorize an external invocation against the exact registered service."""
+        with self.services_lock:
+            definition = self.services.get(namespace, {}).get(domain, {}).get(service)
+            policy = definition.get("__external_policy", ADMINISTRATOR) if definition is not None else ADMINISTRATOR
+        if policy.access is Access.CAPABILITIES:
+            required = capabilities("service.call", *policy.capabilities)
+        elif policy.access is Access.ADMINISTRATOR:
+            required = ADMINISTRATOR
+        else:
+            required = SERVICE_CALL
+        await authorize(self.AD.auth, context, required, operation="service.invoke", source=source)
+        with self.services_lock:
+            current = self.services.get(namespace, {}).get(domain, {}).get(service)
+            if current is not definition or (current is not None and current.get("__external_policy", ADMINISTRATOR) != policy):
+                raise AuthorizationDenied
+            return await self.call_service(namespace, domain, service, data)
 
     async def call_service(
         self,

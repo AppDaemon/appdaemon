@@ -1,6 +1,5 @@
 import asyncio
 import concurrent.futures
-import hmac
 import json
 import os
 import re
@@ -12,12 +11,27 @@ from socket import gaierror
 from typing import TYPE_CHECKING, Any, Callable, Optional
 from urllib.parse import urlparse
 
-import bcrypt
 import feedparser
 from aiohttp import web
+from aiohttp.abc import AbstractAccessLogger
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sqlalchemy.exc import SQLAlchemyError
 
 from . import exceptions as ade
+from .auth import AuthContext
+from .authorization import (
+    ADMINISTRATOR,
+    AUTHENTICATED,
+    LOGS_READ,
+    PUBLIC,
+    SERVICE_CALL,
+    STATE_READ,
+    AuthenticationRequired,
+    AuthorizationDenied,
+    Policy,
+    authorize,
+    external_authorization_handled,
+)
 from . import health
 from .admin import Admin
 from .dashboard import Dashboard
@@ -26,9 +40,55 @@ from .stream.adstream import ADStream
 from .utils.file import find_path
 from .utils.functools import convert_json, has_expanded_kwargs
 from .utils.threading import run_in_executor
+from .request_security import request_security
 
 if TYPE_CHECKING:
     from .appdaemon import AppDaemon
+
+AUTH_CONTEXT_KEY = web.RequestKey("auth_context", AuthContext) if hasattr(web, "RequestKey") else "auth_context"
+MANAGED_AUTH_KEY = web.RequestKey("managed_auth_attempted", bool) if hasattr(web, "RequestKey") else "managed_auth_attempted"
+
+HTTP_POLICIES = {
+    "get_ad": AUTHENTICATED,
+    "get_extensions": ADMINISTRATOR,
+    "get_entity": STATE_READ,
+    "get_namespace": STATE_READ,
+    "get_namespace_entities": STATE_READ,
+    "get_namespaces": STATE_READ,
+    "get_state": STATE_READ,
+    "get_logs": LOGS_READ,
+    "get_services": ADMINISTRATOR,
+    "call_service": SERVICE_CALL,
+    "fire_event": ADMINISTRATOR,
+    "call_app_endpoint": AUTHENTICATED,
+}
+
+
+async def _authorize_request(http, request, policy, operation, *, legacy_allowed=True):
+    await authorize(
+        http.AD.auth,
+        request.get(AUTH_CONTEXT_KEY),
+        policy,
+        operation=operation,
+        source=request_security(request).client if request.get(MANAGED_AUTH_KEY, False) is True else request.remote,
+        legacy_allowed=legacy_allowed,
+    )
+
+
+class CredentialSafeAccessLogger(AbstractAccessLogger):
+    """Log HTTP request paths without query strings or credential-bearing headers."""
+
+    def log(self, request, response, time):
+        self.logger.info(
+            '%s "%s %s HTTP/%s.%s" %s %s',
+            request.remote,
+            request.method,
+            request.rel_url.raw_path,
+            request.version.major,
+            request.version.minor,
+            response.status,
+            response.body_length,
+        )
 
 
 def securedata(myfunc):
@@ -39,11 +99,29 @@ def securedata(myfunc):
     async def wrapper(*args):
         self = args[0]
         request = args[1]
-        if await self.is_authorized(request):
-            return await myfunc(*args)
+        public_endpoint = (
+            myfunc.__name__ == "call_app_endpoint"
+            and request.get(MANAGED_AUTH_KEY, False) is True
+            and self._is_public_app_handler(request.match_info.get("endpoint"), route=False)
+        )
+        if public_endpoint or await self.is_authorized(request):
+            try:
+                if not public_endpoint:
+                    await _authorize_request(
+                        self, request, HTTP_POLICIES.get(myfunc.__name__, ADMINISTRATOR), f"http.{myfunc.__name__}",
+                        legacy_allowed=True,
+                    )
+                return await myfunc(*args)
+            except AuthenticationRequired:
+                return web.json_response({"error": "Unauthorized"}, status=401)
+            except AuthorizationDenied:
+                return web.json_response({"error": "Forbidden"}, status=403)
+            except SQLAlchemyError as error:
+                self.logger.error("HTTP authorization failed: %s", type(error).__name__)
+                return web.json_response({"error": "Authorization unavailable"}, status=503)
         return self.get_response(request, "401", "Unauthorized")
 
-    return wrapper
+    return external_authorization_handled(wrapper)
 
 
 def secure(myfunc):
@@ -55,10 +133,19 @@ def secure(myfunc):
         self = args[0]
         request = args[1]
         if await self.is_authorized(request, cookie_only=True):
-            return await myfunc(*args)
+            try:
+                await _authorize_request(self, request, ADMINISTRATOR, f"http.{myfunc.__name__}")
+                return await myfunc(*args)
+            except AuthenticationRequired:
+                return await self.forcelogon(request)
+            except AuthorizationDenied:
+                return web.Response(status=403, text="Forbidden")
+            except SQLAlchemyError as error:
+                self.logger.error("HTTP authorization failed: %s", type(error).__name__)
+                return web.Response(status=503, text="Authorization unavailable")
         return await self.forcelogon(request)
 
-    return wrapper
+    return external_authorization_handled(wrapper)
 
 
 def route_secure(myfunc):
@@ -69,18 +156,25 @@ def route_secure(myfunc):
     async def wrapper(*args):
         self = args[0]
         request = args[1]
-        if self.password is None or self.valid_tokens == []:
+        context = request.get(AUTH_CONTEXT_KEY)
+        if (
+            request.get(MANAGED_AUTH_KEY, False) is True
+            and self._is_public_app_handler(request.match_info.get("route"), route=True)
+        ):
             return await myfunc(*args)
-        elif "adcreds" in request.cookies:
-            authorized = await self.is_authorized(request, cookie_only=True)
-        else:
-            authorized = request.query.get("token") in self.valid_tokens
-
-        if authorized:
+        if not isinstance(context, AuthContext) and request.get(MANAGED_AUTH_KEY, False) is not True:
+            context = await self.AD.auth.authenticate_legacy_route(
+                cookie=request.cookies.get("adcreds"),
+                token=request.query.get("token"),
+                valid_tokens=self.valid_tokens,
+                source=request.remote,
+            )
+        if context is not None:
+            request[AUTH_CONTEXT_KEY] = context
             return await myfunc(*args)
         return self.get_response(request, "401", "Unauthorized")
 
-    return wrapper
+    return external_authorization_handled(wrapper)
 
 
 class HTTP:
@@ -119,6 +213,10 @@ class HTTP:
             self.http = main_cfg.http.model_dump(mode="json", exclude_none=True, by_alias=True)
         self.api = main_cfg.api
         self.runner = None
+        self.site = None
+        self._start_task = None
+        self.managed_auth = None
+        self.managed_mode = main_cfg.auth.mode in {"managed", "managed_legacy"}
 
         self.template_dir = os.path.join(os.path.dirname(__file__), "assets", "templates")
 
@@ -138,6 +236,7 @@ class HTTP:
         self._process_http(self.http)
         if (cfg := main_cfg.http) is not None and (p := cfg.password) is not None:
             self.password = p.get_secret_value()  # read secret directly
+        self.AD.auth.configure_legacy(self.password, self.work_factor)
 
         self.app_endpoints = {}
         self.app_routes = {}
@@ -171,14 +270,43 @@ class HTTP:
             if self.host == "":
                 raise ValueError("Invalid host for 'url'")
 
-            self.app = web.Application()
+            if self.managed_mode:
+                from .http_auth import ManagedHTTPAuth
+
+                if not self.AD.auth.runtime_available:
+                    raise RuntimeError("Managed authorization is not initialized")
+                self.managed_auth = ManagedHTTPAuth(
+                    self.AD.auth,
+                    allow_legacy_password=main_cfg.auth.allow_legacy_password,
+                    public_static_paths=frozenset({"/javascript", "/fonts", "/webfonts", "/images", "/css"}),
+                    trusted_proxies=main_cfg.http.trusted_proxies if main_cfg.http else [],
+                )
+                self.app = web.Application(middlewares=[self.managed_auth.middleware])
+                self.app.router.add_get("/auth/login", self.managed_auth.login_page)
+                self.app.router.add_get("/api/appdaemon/auth/csrf", self.managed_auth.csrf)
+                self.app.router.add_post("/api/appdaemon/auth/login", self.managed_auth.login)
+                self.app.router.add_post("/api/appdaemon/auth/logout", self.managed_auth.logout)
+                self.app.router.add_get("/api/appdaemon/auth/me", self.managed_auth.identity)
+            else:
+                self.app = web.Application()
 
             if "headers" in self.http:
                 self.app.on_response_prepare.append(self.add_response_headers)
 
             # Setup event stream
 
-            self.stream = ADStream(self.AD, self.app, self.transport)
+            if self.managed_mode:
+                from .stream.managed import ManagedADStream
+
+                assert main_cfg.http is not None
+                self.stream = ManagedADStream(
+                    self.AD, self.app, self.transport, allow_legacy_password=main_cfg.auth.allow_legacy_password,
+                    max_connections=main_cfg.http.managed_stream_max_connections,
+                    handshake_timeout=main_cfg.http.managed_stream_handshake_timeout,
+                    max_outbound_bytes=main_cfg.http.managed_stream_max_outbound_bytes,
+                )
+            else:
+                self.stream = ADStream(self.AD, self.app, self.transport)
             self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=5)
 
             if self.ssl_certificate is not None and self.ssl_key is not None:
@@ -262,6 +390,8 @@ class HTTP:
             self.logger.error("-" * 60)
             self.logger.error(traceback.format_exc())
             self.logger.error("-" * 60)
+            if self.managed_mode:
+                raise
 
     @property
     def logging(self):
@@ -277,8 +407,8 @@ class HTTP:
 
     def __enter__(self, *args, **kwargs) -> asyncio.Event:
         self.start_event = asyncio.Event()
-        start_task = self.AD.loop.create_task(self.start_server())
-        start_task.add_done_callback(lambda t: self.start_event.set())
+        self._start_task = self.AD.loop.create_task(self.start_server())
+        self._start_task.add_done_callback(lambda t: self.start_event.set())
         return self.start_event
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -286,6 +416,11 @@ class HTTP:
         if self.runner is not None:
             self.loop.run_until_complete(self.stop_server())
             # self.loop.create_task(self.stop_server())
+
+    async def wait_started(self) -> None:
+        await self.start_event.wait()
+        if self._start_task is not None:
+            await self._start_task
 
     def _process_dashboard(self, dashboard):
         self.logger.info("Starting Dashboards")
@@ -379,7 +514,7 @@ class HTTP:
 
     async def start_server(self) -> None:
         self.logger.debug("Starting webserver on %s:%s", self.host, self.port)
-        self.runner = web.AppRunner(self.app, access_log=self.access)
+        self.runner = web.AppRunner(self.app, access_log=self.access, access_log_class=CredentialSafeAccessLogger)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.host, int(self.port), ssl_context=self.context)
         try:
@@ -391,12 +526,17 @@ class HTTP:
             raise ade.HTTPFailure(f"{self.host}:{self.port}") from exc
 
     async def stop_server(self) -> None:
+        if self._start_task is not None and not self._start_task.done() and self._start_task is not asyncio.current_task():
+            self._start_task.cancel()
+            await asyncio.gather(self._start_task, return_exceptions=True)
         if self.site is not None:
             self.logger.debug("Stopping HTTP site")
             await self.site.stop()
+            self.site = None
         if self.runner is not None:
             self.logger.debug("Cleaning up AppRunner")
             await self.runner.cleanup()
+            self.runner = None
         self.logger.info("Stopped HTTP server gracefully")
 
     async def add_response_headers(self, request, response):
@@ -408,11 +548,9 @@ class HTTP:
             if arg in kwargs:
                 setattr(self, arg, kwargs[arg])
 
-    @staticmethod
-    def check_password(password, hash):
-        return bcrypt.checkpw, str.encode(password), str.encode(hash)
-
     async def forcelogon(self, request):
+        if self.managed_auth is not None:
+            return await self.managed_auth.login_page(request)
         response = await self.logon_page(request)
         return response
 
@@ -421,28 +559,27 @@ class HTTP:
             data = await request.post()
             password = data["password"]
 
-            if password == self.password:
+            context = await self.AD.auth.authenticate_legacy_browser(password, source=request.remote)
+            if context is not None:
                 self.access.info("Successful logon from %s", request.host)
-                hashed = bcrypt.hashpw(str.encode(self.password), bcrypt.gensalt(self.work_factor))
+                cookie = await self.AD.auth.create_legacy_cookie(context)
+                request[AUTH_CONTEXT_KEY] = context
                 if self.old_admin is not None:
                     response = await self._admin_page(request)
                 else:
                     response = await self._list_dash(request)
 
-                self.logger.debug("hashed=%s", hashed)
                 # Set cookie to last for 1 year
-                response.set_cookie("adcreds", hashed.decode("utf-8"), max_age=31536000)
+                response.set_cookie("adcreds", cookie, max_age=31536000)
 
             else:
                 self.access.warning("Unsuccessful logon from %s", request.host)
                 response = await self.logon_page(request)
 
             return response
-        except Exception:
+        except Exception as exc:
             self.logger.error("-" * 60)
-            self.logger.error("Unexpected error in logon_response()")
-            self.logger.error("-" * 60)
-            self.logger.error(traceback.format_exc())
+            self.logger.error("Unexpected error in logon_response(): %s", type(exc).__name__)
             self.logger.error("-" * 60)
             return self.get_response(request, 500, "Server error in logon_response()")
 
@@ -654,7 +791,7 @@ class HTTP:
         try:
             self.logger.debug("get_logs() called")
 
-            logs = await run_in_executor(self, self.AD.logging.get_admin_logs)
+            logs = await self.AD.logging.get_admin_logs()
 
             return web.json_response({"logs": logs}, dumps=convert_json)
         except Exception:
@@ -706,14 +843,20 @@ class HTTP:
 
             self.logger.debug("call_service() args = %s", args)
 
-            res = await self.AD.services.call_service(
-                namespace=namespace,
-                domain=domain,
-                service=service,
-                data=args
-            )  # fmt: skip
+            context = request.get(AUTH_CONTEXT_KEY)
+            if context is not None and not context.method.startswith("legacy."):
+                res = await self.AD.services.call_service_external(
+                    context, namespace, domain, service, args,
+                    source=request_security(request).client if request.get(MANAGED_AUTH_KEY, False) is True else request.remote,
+                )
+            else:
+                res = await self.AD.services.call_service(
+                    namespace=namespace, domain=domain, service=service, data=args
+                )
             return web.json_response({"response": res}, status=200, dumps=convert_json)
 
+        except (AuthenticationRequired, AuthorizationDenied, SQLAlchemyError):
+            raise
         except Exception:
             self.logger.error("-" * 60)
             self.logger.error("Unexpected error in call_service()")
@@ -758,15 +901,19 @@ class HTTP:
             return web.Response(status=500)
 
     # noinspection PyUnusedLocal
+    @external_authorization_handled
     async def not_found(self, request):
         return self.get_response(request, 404, "Not Found")
 
     # Stream Handling
 
-    async def stream_update(self, namespace, data):
+    async def stream_update(self, namespace, data, *, producer=None):
         # self.logger.debug("stream_update() %s:%s", namespace, data)
         data["namespace"] = namespace
-        self.AD.thread_async.call_async_no_wait(self.stream.process_event, data)
+        if producer is None:
+            self.AD.thread_async.call_async_no_wait(self.stream.process_event, data)
+        else:
+            self.AD.thread_async.call_async_no_wait(self.stream.process_event, data, producer)
 
     # Routes, Status and Templates
 
@@ -791,7 +938,8 @@ class HTTP:
         self.app.router.add_get("/readyz", self.readyz)
         self.app.router.add_get("/favicon.ico", self.not_found)
         self.app.router.add_get("/{gfx}.png", self.not_found)
-        self.app.router.add_post("/logon_response", self.logon_response)
+        if not self.managed_mode:
+            self.app.router.add_post("/logon_response", self.logon_response)
 
         # Add static path for JavaScript
         self.app.router.add_static("/javascript", self.javascript_dir)
@@ -864,36 +1012,44 @@ class HTTP:
         if os.path.isdir(custom_javascript):
             self.app.router.add_static("/custom_javascript", custom_javascript)
 
-    def _secret_matches(self, supplied: str | None) -> bool:
-        return supplied is not None and hmac.compare_digest(supplied.encode(), self.password.encode())
-
     async def is_authorized(self, request, *, cookie_only: bool = False) -> bool:
         """Whether the request carries valid credentials, or no password is configured.
 
         A login cookie, if present, decides on its own. Otherwise the API's header or query password is accepted,
         unless ``cookie_only``.
         """
-        if self.password is None:
+        if isinstance(request.get(AUTH_CONTEXT_KEY), AuthContext):
             return True
-        if "adcreds" in request.cookies:
-            cookie = request.cookies["adcreds"]
-            # The cost is part of the hash, so an attacker-chosen one (up to 31) would tie up an executor thread
-            if cookie[:4] not in ("$2a$", "$2b$", "$2y$") or cookie[4:6] != f"{int(self.work_factor):02d}":
-                return False
-            try:
-                return await run_in_executor(self, bcrypt.checkpw, str.encode(self.password), str.encode(cookie))
-            except ValueError:
-                # Not a valid bcrypt hash
-                return False
-        if cookie_only:
+        if request.get(MANAGED_AUTH_KEY, False) is True:
             return False
-        return self._secret_matches(request.headers.get("x-ad-access")) or self._secret_matches(request.query.get("api_password"))
+        context = await self.AD.auth.authenticate_legacy_http(
+            cookie=request.cookies.get("adcreds"),
+            header=request.headers.get("x-ad-access"),
+            query=request.query.get("api_password"),
+            cookie_only=cookie_only,
+            source=request.remote,
+        )
+        if context is not None:
+            request[AUTH_CONTEXT_KEY] = context
+        return context is not None
 
     async def _health_response(self, request, checks: health.Checks) -> web.Response:
         status = health.overall_status(checks)
         body: dict[str, Any] = {"status": status}
         if await self.is_authorized(request):
-            body["checks"] = checks
+            try:
+                await authorize(
+                    self.AD.auth, request.get(AUTH_CONTEXT_KEY), ADMINISTRATOR,
+                    operation="http.health_details",
+                    source=request_security(request).client if request.get(MANAGED_AUTH_KEY, False) is True else request.remote,
+                    audit=False, legacy_allowed=True,
+                )
+            except (AuthenticationRequired, AuthorizationDenied):
+                pass
+            except SQLAlchemyError as error:
+                self.logger.error("Health authorization failed: %s", type(error).__name__)
+            else:
+                body["checks"] = checks
         return web.json_response(
             body,
             status=503 if status == "fail" else 200,
@@ -901,9 +1057,11 @@ class HTTP:
             headers={"Cache-Control": "no-store"},
         )
 
+    @external_authorization_handled
     async def livez(self, request):
         return await self._health_response(request, health.liveness_checks(self.AD))
 
+    @external_authorization_handled
     async def readyz(self, request):
         return await self._health_response(request, health.readiness_checks(self.AD))
 
@@ -943,6 +1101,8 @@ class HTTP:
 
         try:
             ret, code = await self.dispatch_app_endpoint(endpoint, request)
+        except (AuthenticationRequired, AuthorizationDenied, SQLAlchemyError):
+            raise
         except Exception:
             self.logger.error("-" * 60)
             self.logger.error("Unexpected error during API call")
@@ -988,6 +1148,8 @@ class HTTP:
     async def dispatch_app_endpoint(self, endpoint, request):
         callback = None
         rargs = {"request": request}
+        policy = ADMINISTRATOR
+        endpoint_record = None
 
         for name in self.app_endpoints:
             if callback is not None:  # a callback has been collected
@@ -999,9 +1161,12 @@ class HTTP:
                 if app_endpoint == endpoint:
                     callback = self.app_endpoints[name][handle]["callback"]
                     rargs.update(self.app_endpoints[name][handle]["kwargs"])
+                    policy = self.app_endpoints[name][handle].get("external_policy", ADMINISTRATOR)
+                    endpoint_record = self.app_endpoints[name][handle]
                     break
 
         if callback is not None:
+            await _authorize_request(self, request, policy, "http.app_endpoint")
             use_dictionary_unpacking = has_expanded_kwargs(callback)
 
             if request.method == "POST":
@@ -1012,6 +1177,8 @@ class HTTP:
             else:
                 args = request.query
 
+            if self.app_endpoints.get(name, {}).get(handle) is not endpoint_record or endpoint_record.get("external_policy", ADMINISTRATOR) != policy:
+                raise AuthorizationDenied
             if asyncio.iscoroutinefunction(callback):
                 if use_dictionary_unpacking is True:
                     return await callback(args, **rargs)
@@ -1057,6 +1224,22 @@ class HTTP:
         if name in self.app_routes and handle in self.app_routes[name]:
             del self.app_routes[name][handle]
 
+    def set_external_endpoint_policy(self, name: str, handle: str, policy: Policy, *, route: bool = False) -> None:
+        """Set an app endpoint or route's external authorization policy."""
+        if not isinstance(policy, Policy):
+            raise TypeError("Endpoint authorization policy must be a Policy")
+        registry = self.app_routes if route else self.app_endpoints
+        registry[name][handle]["external_policy"] = policy
+
+    def _is_public_app_handler(self, identifier: str | None, *, route: bool) -> bool:
+        registry = self.app_routes if route else self.app_endpoints
+        key = "route" if route else "endpoint"
+        return any(
+            item[key] == identifier and item.get("external_policy") == PUBLIC
+            for handlers in registry.values()
+            for item in handlers.values()
+        )
+
     @route_secure
     async def app_webserver(self, request):
         name = None
@@ -1067,6 +1250,8 @@ class HTTP:
 
         callback = None
         rargs = {}
+        policy = ADMINISTRATOR
+        route_record = None
 
         for name in self.app_routes:
             if callback is not None:  # a callback has been collected
@@ -1078,9 +1263,22 @@ class HTTP:
                 if app_route == route:
                     callback = self.app_routes[name][handle]["callback"]
                     rargs.update(self.app_routes[name][handle]["kwargs"])
+                    policy = self.app_routes[name][handle].get("external_policy", ADMINISTRATOR)
+                    route_record = self.app_routes[name][handle]
                     break
 
         if callback is not None:
+            try:
+                await _authorize_request(self, request, policy, "http.app_route")
+                if self.app_routes.get(name, {}).get(handle) is not route_record or route_record.get("external_policy", ADMINISTRATOR) != policy:
+                    raise AuthorizationDenied
+            except AuthenticationRequired:
+                return web.Response(status=401, text="Unauthorized")
+            except AuthorizationDenied:
+                return web.Response(status=403, text="Forbidden")
+            except SQLAlchemyError as error:
+                self.logger.error("HTTP authorization failed: %s", type(error).__name__)
+                return web.Response(status=503, text="Authorization unavailable")
             self.access.debug("Web Call to %s for %s", route, name)
 
             try:
@@ -1106,6 +1304,7 @@ class HTTP:
     # Admin
     #
 
+    @external_authorization_handled
     async def aui_page(self, request):
         raise web.HTTPFound("/aui/index.html")
 
@@ -1123,6 +1322,7 @@ class HTTP:
         response = await run_in_executor(self, self.generate_logon_page, request.scheme, request.host)
         return web.Response(text=response, content_type="text/html")
 
+    @external_authorization_handled
     async def error_page(self, request):
         response = await run_in_executor(self, self.generate_error_page, request.scheme, request.host)
         return web.Response(text=response, content_type="text/html")

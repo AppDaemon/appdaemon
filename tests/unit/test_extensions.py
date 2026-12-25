@@ -719,7 +719,13 @@ async def test_registry_api_requires_appdaemon_authentication(tmp_path):
             return web.Response(status=code, text=error)
 
     fake_http = RegistryHTTP()
-    authorized_request = type("Request", (), {"authorized": True})()
+    from appdaemon.auth import AuthContext
+    from appdaemon.http import AUTH_CONTEXT_KEY
+
+    ad.auth = object()
+    authorized_request = type("Request", (dict,), {"authorized": True, "remote": None})(
+        {AUTH_CONTEXT_KEY: AuthContext(principal="legacy.authenticated", method="legacy.password")}
+    )
     unauthorized_request = type("Request", (), {"authorized": False})()
 
     authorized = await HTTP.get_extensions(fake_http, authorized_request)
@@ -874,6 +880,7 @@ async def test_extension_activation_waits_for_plugins_then_starts_http(tmp_path)
         (),
         {
             "has_been_started": False,
+            "managed_mode": False,
         },
     )()
     ad.http.exit_context = None

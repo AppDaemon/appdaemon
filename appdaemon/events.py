@@ -2,12 +2,15 @@ import datetime
 import json
 import traceback
 import uuid
+import weakref
 from collections.abc import Callable, Iterable
 from copy import deepcopy
+from dataclasses import dataclass
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .plugin_management import PluginBase
+from .authorization import is_administrative_event
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
 from .utils.misc import callback_kwargs_metadata
@@ -18,6 +21,20 @@ if TYPE_CHECKING:
 
 class EventCallback(Protocol):
     def __call__(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None: ...
+
+
+@dataclass(frozen=True, eq=False)
+class ExternalEventProducer:
+    """Trusted handle for emitting one explicitly classified general event."""
+
+    _events: "Events"
+    namespace: str
+    event: str
+
+    async def emit(self, data: dict[str, Any]) -> None:
+        await self._events.process_event(
+            self.namespace, {"event_type": self.event, "data": data}, _external_producer=self
+        )
 
 
 class Events:
@@ -33,6 +50,25 @@ class Events:
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
         self.logger = ad.logging.get_child("_events")
+        self._external_event_producers: weakref.WeakSet[ExternalEventProducer] = weakref.WeakSet()
+
+    def register_external_event(self, namespace: str, event: str) -> ExternalEventProducer:
+        """Classify events emitted through the returned trusted producer handle."""
+        if not isinstance(namespace, str) or not namespace or not isinstance(event, str) or not event:
+            raise ValueError("An exact namespace and event type are required")
+        if "*" in namespace or "*" in event or is_administrative_event(namespace, event) or event == "state_changed":
+            raise ValueError("Administrative, state, log, and wildcard events cannot be classified as general events")
+        producer = ExternalEventProducer(self, namespace, event)
+        self._external_event_producers.add(producer)
+        return producer
+
+    def is_classified_producer(self, producer: object, namespace: str, event: str) -> bool:
+        return (
+            isinstance(producer, ExternalEventProducer)
+            and producer in self._external_event_producers
+            and producer.namespace == namespace
+            and producer.event == event
+        )
 
     async def add_event_callback(
         self,
@@ -207,7 +243,7 @@ class Events:
                 # This is the case for the admin namespace, and any other namespaces that do not have a plugin.
                 return await self.AD.events.process_event(namespace, {"event_type": event, "data": kwargs})
 
-    async def process_event(self, namespace: str, data: dict[str, Any]):
+    async def process_event(self, namespace: str, data: dict[str, Any], *, _external_producer: ExternalEventProducer | None = None):
         """Processes an event that has been received either locally or from a plugin.
 
         Args:
@@ -287,7 +323,10 @@ class Events:
                 else:
                     mydata = deepcopy(data)
 
-                await self.AD.http.stream_update(namespace, mydata)
+                if _external_producer is None:
+                    await self.AD.http.stream_update(namespace, mydata)
+                else:
+                    await self.AD.http.stream_update(namespace, mydata, producer=_external_producer)
 
         except Exception:
             self.logger.error("-" * 60)

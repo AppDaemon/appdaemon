@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncIterator, BinaryIO
 
 from alembic import command
 from alembic.config import Config
@@ -28,6 +28,62 @@ metadata = Base.metadata
 
 class StorageError(RuntimeError):
     pass
+
+
+class DatabaseOwnershipError(StorageError):
+    pass
+
+
+class DatabaseOwnership:
+    """Exclusive process ownership of a resolved SQLite database path."""
+
+    def __init__(self, database_path: Path) -> None:
+        self.database_path = database_path
+        self.path = database_path.with_name(f".{database_path.name}.appdaemon-owner.lock")
+        self._file: BinaryIO | None = None
+
+    def acquire(self) -> None:
+        if self._file is not None:
+            raise DatabaseOwnershipError("Database ownership is already held")
+        if self.database_path.exists() and self.database_path.stat().st_nlink > 1:
+            raise DatabaseOwnershipError("SQLite databases with multiple hard links are not supported")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(self.path, flags, 0o600)
+        lock = os.fdopen(descriptor, "r+b", buffering=0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                lock.write(b"\0")
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            lock.close()
+            raise DatabaseOwnershipError(f"The authentication database is owned by another AppDaemon or offline operation: {self.path}") from error
+        self._file = lock
+
+    def release(self) -> None:
+        if self._file is None:
+            return
+        lock, self._file = self._file, None
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock.close()
 
 
 class Storage:
@@ -78,10 +134,11 @@ class Storage:
         database = url[len(prefix):]
         if database == "":
             raise StorageError("SQLite storage URL must specify a database path.")
-
         path = Path(database)
         if not path.is_absolute():
             path = self.storage_dir / path
+        if "?" in str(path) or "%" in str(path):
+            raise StorageError("SQLite storage paths with question marks or percent signs are not supported.")
 
         return f"{prefix}{path.as_posix()}"
 
@@ -94,6 +151,11 @@ class Storage:
         if not path.is_absolute():
             path = Path.cwd() / path
         return path.resolve()
+
+    def database_ownership(self) -> DatabaseOwnership:
+        if self.database_path is None:
+            raise StorageError("Database ownership requires a SQLite database path")
+        return DatabaseOwnership(self.database_path)
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -124,14 +186,24 @@ class Storage:
                 class_=AsyncSession,
             )
 
-            await asyncio.to_thread(self._run_migrations)
+            migration = asyncio.create_task(asyncio.to_thread(self._run_migrations))
+            try:
+                await asyncio.shield(migration)
+            except asyncio.CancelledError:
+                while not migration.done():
+                    try:
+                        await asyncio.shield(migration)
+                    except asyncio.CancelledError:
+                        continue
+                migration.result()
+                raise
             if os.name != "nt" and self.database_path is not None and self.database_path.exists():
                 os.chmod(self.database_path, 0o600)
             async with self.engine.connect() as connection:
                 await connection.execute(text("SELECT 1"))
             self._initialized = True
             self.logger.info("Database storage initialized")
-        except Exception:
+        except BaseException:
             await self._dispose_engine()
             raise
 

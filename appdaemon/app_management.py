@@ -78,7 +78,7 @@ class AppManagement:
     inactive_apps: set[str]
     non_apps: set[str] = {"global_modules", "sequence"}
     check_app_updates_profile_stats: str = ""
-    check_updates_lock: asyncio.Lock = asyncio.Lock()
+    check_updates_lock: asyncio.Lock
 
     dependency_manager: DependencyManager
 
@@ -92,6 +92,7 @@ class AppManagement:
 
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
+        self.check_updates_lock = asyncio.Lock()
         self.logger = ad.logging.get_child(self.name)
         self.error = ad.logging.get_error()
         self.diag = ad.logging.get_diag()

@@ -18,7 +18,9 @@ from aiohttp import web
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.exc import SQLAlchemyError
 
+from appdaemon.authorization import ADMINISTRATOR, AuthenticationRequired, AuthorizationDenied, Policy, authorize, external_authorization_handled
 from appdaemon.version import __version__
 
 if TYPE_CHECKING:
@@ -86,6 +88,7 @@ class PendingHTTPRoute:
     handler: Callable[..., Awaitable[web.StreamResponse]]
     auth: Literal["appdaemon", "none"]
     name: str | None = None
+    authorization: Policy | None = None
 
 
 class ExtensionContext:
@@ -120,16 +123,27 @@ class ExtensionContext:
         *,
         auth: Literal["appdaemon", "none"] | None = None,
         name: str | None = None,
+        authorization: Policy | None = None,
     ) -> None:
         """Queue an executable endpoint for all-or-nothing route commit."""
         if auth not in ("appdaemon", "none"):
             raise ValueError("Executable extension endpoints require auth='appdaemon' or auth='none'")
+        if authorization is not None and not isinstance(authorization, Policy):
+            raise TypeError("Endpoint authorization policy must be a Policy")
         method = method.upper()
         if not re.fullmatch(r"[A-Z]+", method):
             raise ValueError(f"Invalid HTTP method: {method}")
         if not path.startswith("/") or "*" in path:
             raise ValueError("Extension HTTP paths must start with '/' and cannot contain '*'")
-        self._pending_routes.append(PendingHTTPRoute(method, path, handler, auth, name))
+        self._pending_routes.append(PendingHTTPRoute(method, path, handler, auth, name, authorization))
+
+    def register_external_event(self, namespace: str, event: str):
+        """Register a trusted producer for an externally visible general event."""
+        return self._ad.events.register_external_event(namespace, event)
+
+    def set_external_service_policy(self, namespace: str, domain: str, service: str, policy: Policy) -> None:
+        """Set an external policy on a registered service."""
+        self._ad.services.set_external_service_policy(namespace, domain, service, policy)
 
     def create_task(self, coroutine: Awaitable[Any], *, name: str | None = None) -> asyncio.Task[Any]:
         """Schedule an extension-owned asyncio task."""
@@ -715,6 +729,7 @@ class ExtensionManager:
         if http is None:
             if static_routes or executable_routes:
                 raise RuntimeError("Extension HTTP routes require AppDaemon HTTP to be enabled")
+            return
 
         try:
             for index, route in enumerate(static_routes + executable_routes):
@@ -730,18 +745,36 @@ class ExtensionManager:
                     return await _handler(request)
 
                 handler = active_only
-                if route.auth == "appdaemon" and executable_routes:
+                if index >= len(static_routes):
                     gated_handler = handler
 
                     async def authenticated(
                         request: web.Request,
                         _handler: Callable[..., Awaitable[web.StreamResponse]] = gated_handler,
+                        _auth: str = route.auth,
+                        _policy: Policy = route.authorization or ADMINISTRATOR,
                     ) -> web.StreamResponse:
-                        if not await http.is_authorized(request):
+                        from .http import AUTH_CONTEXT_KEY, MANAGED_AUTH_KEY
+
+                        if _auth == "appdaemon" and not await http.is_authorized(request):
                             return web.Response(status=401)
+                        if request.get(MANAGED_AUTH_KEY, False):
+                            try:
+                                await authorize(
+                                    self.ad.auth, request.get(AUTH_CONTEXT_KEY), _policy,
+                                    operation="extension.endpoint", source=request.remote, legacy_allowed=True,
+                                )
+                            except AuthenticationRequired:
+                                return web.Response(status=401)
+                            except AuthorizationDenied:
+                                return web.Response(status=403)
+                            except SQLAlchemyError as error:
+                                self.logger.error("Extension authorization failed: %s", type(error).__name__)
+                                return web.Response(status=503)
                         return await _handler(request)
 
                     handler = authenticated
+                handler = external_authorization_handled(handler)
                 method_add = getattr(http.app.router, f"add_{route.method.lower()}", None)
                 if method_add is None:
                     raise ValueError(f"Unsupported HTTP method {route.method}")

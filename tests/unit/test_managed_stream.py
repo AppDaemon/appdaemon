@@ -1,0 +1,1085 @@
+import asyncio
+import json
+import logging
+import os
+import sys
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, MagicMock
+
+import appdaemon.auth as auth_module
+import pytest
+from aiohttp import WSServerHandshakeError, web
+from aiohttp.test_utils import TestClient, TestServer
+from appdaemon.auth import AuthManager
+from appdaemon.http_auth import SESSION_COOKIE, ManagedHTTPAuth
+from appdaemon.models.config.appdaemon import AuthConfig
+from appdaemon.storage import Storage
+from appdaemon.stream.managed import ManagedADStream
+from appdaemon.stream_client import AuthenticationError, StreamClient
+from sqlalchemy import event as sqlalchemy_event
+
+pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
+
+
+@asynccontextmanager
+async def managed_server(tmp_path, *, legacy=False, config=None, logger=None, **stream_options):
+    ad = MagicMock()
+    ad.storage = Storage(tmp_path)
+    await ad.storage.initialize()
+    ad.auth = AuthManager(ad, config=config)
+    await ad.auth.initialize()
+    if legacy:
+        ad.auth.configure_legacy("legacy-secret", 4)
+    ad.events.process_event = AsyncMock()
+    ad.services.list_services.return_value = []
+    ad.state.get_entity.return_value = {"sensor.example": {"state": "on"}}
+    if logger is not None:
+        ad.logging.get_child.return_value = logger
+        ad.logging.get_access.return_value = logger
+        ad.logging.get_audit.return_value = logger
+    app = web.Application()
+    http = ManagedHTTPAuth(ad.auth, allow_legacy_password=legacy)
+    app.router.add_get("/api/appdaemon/auth/csrf", http.csrf)
+    app.router.add_post("/api/appdaemon/auth/login", http.login)
+    stream = ManagedADStream(ad, app, "ws", allow_legacy_password=legacy, **stream_options)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            yield ad.auth, stream, client
+    finally:
+        await ad.auth.dispose()
+        await ad.storage.dispose()
+
+
+def origin(client):
+    return str(client.make_url("/")).rstrip("/")
+
+
+async def http_login(client):
+    csrf = await client.get("/api/appdaemon/auth/csrf")
+    headers = {"Origin": origin(client), "X-CSRF-Token": (await csrf.json())["csrf_token"]}
+    response = await client.post(
+        "/api/appdaemon/auth/login",
+        headers=headers,
+        json={"username": "user", "password": "a long test password"},
+    )
+    assert response.status == 200
+    return response.cookies[SESSION_COOKIE].value
+
+
+async def message(socket, kind, data=None, request_id="1"):
+    await socket.send_json({"request_type": kind, "request_id": request_id, "data": data or {}})
+    return await socket.receive_json(timeout=5)
+
+
+async def test_unauthenticated_connections_are_bounded_and_expire(tmp_path):
+    async with managed_server(tmp_path, max_connections=1, handshake_timeout=0.2) as (_, stream, client):
+        async with client.ws_connect("/stream") as first:
+            with pytest.raises(WSServerHandshakeError) as error:
+                await client.ws_connect("/stream")
+            assert error.value.status == 503
+            assert (await first.receive(timeout=3)).type == web.WSMsgType.CLOSE
+        async with asyncio.timeout(3):
+            while stream.handlers:
+                await asyncio.sleep(0)
+        async with client.ws_connect("/stream") as second:
+            assert (await second.receive(timeout=3)).type == web.WSMsgType.CLOSE
+
+
+async def test_concurrent_managed_connection_burst_respects_limit(tmp_path):
+    async with managed_server(tmp_path, max_connections=1) as (_, _, client):
+        async def connect():
+            return await client.ws_connect("/stream")
+
+        results = await asyncio.gather(*(connect() for _ in range(16)), return_exceptions=True)
+        sockets = [result for result in results if not isinstance(result, BaseException)]
+        failures = [result for result in results if isinstance(result, WSServerHandshakeError)]
+        try:
+            assert len(sockets) == 1
+            assert len(failures) == 15 and all(error.status == 503 for error in failures)
+        finally:
+            for socket in sockets:
+                await socket.close()
+
+
+async def test_oversized_managed_response_closes_instead_of_silent_drop(tmp_path):
+    async with managed_server(tmp_path, max_outbound_bytes=4096) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("reader", "readers")
+        _, token = await auth.create_access_token("reader", "test", capabilities={"state.read"})
+        stream.AD.state.get_entity.return_value = {"sensor.large": {"state": "x" * 8192}}
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "reader", "token": token}))["response_success"]
+            await socket.send_json({"request_type": "get_state", "request_id": "large", "data": {"namespace": "default"}})
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+async def test_real_http_session_websocket_identity_and_subscriptions(tmp_path, caplog):
+    logger = logging.getLogger("test-managed-stream-session")
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        async with managed_server(tmp_path, logger=logger) as (auth, stream, client):
+            await auth.create_user("user", "User", password="a long test password")
+            await auth.create_group("listeners", "Listeners")
+            await auth.assign_group_capability("listeners", "event.listen")
+            credential = await http_login(client)
+            async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+                before = await message(socket, "get_services")
+                assert not before["response_success"]
+                hello = await message(socket, "hello", {"client_name": "browser"})
+                assert hello["response_success"]
+                identity = hello["data"]["auth"]
+                assert (identity["username"], identity["auth_method"]) == ("user", "session")
+                assert identity["capabilities"] == []
+                assert credential not in json.dumps(hello)
+                handler = next(iter(stream.handlers.values()))
+                assert handler.auth_context.principal == "user:user"
+                await auth.add_user_to_group("user", "listeners")
+                assert handler._invalidated
+                assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+                hello = await message(socket, "hello", {"client_name": "browser"})
+                assert hello["response_success"]
+                handler = next(handler for handler in stream.handlers.values() if handler.authed)
+                subscription = await message(socket, "listen_event", {"namespace": "default", "event": "test", "handle": "sub"})
+                assert subscription["response_success"]
+                assert "sub" in handler.subscriptions["event"]
+                again = await message(socket, "hello", {"client_name": "other", "token": "invalid"})
+                assert not again["response_success"]
+                assert handler.auth_context.principal == "user:user"
+                assert "sub" in handler.subscriptions["event"]
+                current = await message(socket, "get_auth_context")
+                identity["capabilities"] = ["event.listen"]
+                assert current["data"] == identity
+    assert credential not in caplog.text
+
+
+@pytest.mark.parametrize("change", ["revoke", "permission", "cancel", "unavailable"])
+async def test_queued_state_delivery_rechecks_authorization(tmp_path, change):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            assert (await message(socket, "listen_state", {
+                "namespace": "default", "entity_id": "*", "handle": "sub"
+            }))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            reached_send = asyncio.Event()
+            original_send = handler.stream.sendclient
+            send_str = AsyncMock(wraps=handler.stream.ws.send_str)
+            handler.stream.ws.send_str = send_str
+
+            async def observed_send(*args, **kwargs):
+                reached_send.set()
+                await original_send(*args, **kwargs)
+
+            handler.stream.sendclient = observed_send
+            await handler.stream.lock.acquire()
+            delivery = asyncio.create_task(handler._event({
+                "namespace": "default", "event_type": "state_changed",
+                "data": {"entity_id": "sensor.example", "new_state": "on"},
+            }))
+            try:
+                await asyncio.wait_for(reached_send.wait(), timeout=5)
+                if change == "revoke":
+                    await auth.revoke_access_token(token.id)
+                elif change == "permission":
+                    await auth.remove_group_capability("readers", "state.read")
+                    assert handler._invalidated
+                    await auth.assign_group_capability("readers", "state.read")
+                    assert handler._invalidated
+                elif change == "cancel":
+                    del handler.subscriptions["state"]["sub"]
+                else:
+                    runtime = auth._runtime
+                    auth._runtime = None
+            finally:
+                handler.stream.lock.release()
+            await asyncio.wait_for(delivery, timeout=5)
+            send_str.assert_not_awaited()
+            if change == "unavailable":
+                auth._runtime = runtime
+                assert (await message(socket, "get_state"))["response_success"]
+
+
+async def test_queued_response_rechecks_permission(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        _, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            reached_send = asyncio.Event()
+            original_send = handler.stream.sendclient
+            send_str = AsyncMock(wraps=handler.stream.ws.send_str)
+            handler.stream.ws.send_str = send_str
+
+            async def observed_send(*args, **kwargs):
+                reached_send.set()
+                await original_send(*args, **kwargs)
+
+            handler.stream.sendclient = observed_send
+            await handler.stream.lock.acquire()
+            response = asyncio.create_task(handler._request({"request_type": "get_state", "request_id": "pending"}))
+            try:
+                await asyncio.wait_for(reached_send.wait(), timeout=5)
+                await auth.remove_group_capability("readers", "state.read")
+            finally:
+                handler.stream.lock.release()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(response, timeout=5)
+            send_str.assert_not_awaited()
+
+
+async def test_transport_delivery_authorization_uses_no_sql(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_group("listeners", "Listeners")
+        capabilities = {"state.read", "event.listen", "logs.read"}
+        for capability in capabilities:
+            await auth.assign_group_capability("listeners", capability)
+        await auth.add_user_to_group("user", "listeners")
+        _, credential = await auth.create_access_token("user", "token", capabilities=capabilities)
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            assert (await message(socket, "listen_state", {"namespace": "*", "entity_id": "*"}))["response_success"]
+            assert (await message(socket, "listen_event", {"namespace": "*", "event": "*"}))["response_success"]
+            stream.AD.events.is_classified_producer.return_value = True
+            statements = []
+
+            def count_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+                statements.append(statement)
+
+            engine = stream.AD.storage.engine.sync_engine
+            sqlalchemy_event.listen(engine, "before_cursor_execute", count_sql)
+            try:
+                await stream.process_event({
+                    "namespace": "default", "event_type": "state_changed",
+                    "data": {"entity_id": "sensor.example"},
+                })
+                state = await socket.receive_json(timeout=5)
+                await stream.process_event({"namespace": "default", "event_type": "test", "data": {}}, object())
+                general = await socket.receive_json(timeout=5)
+                await stream.process_event({"namespace": "admin", "event_type": "__AD_LOG_EVENT", "data": {}})
+                log = await socket.receive_json(timeout=5)
+            finally:
+                sqlalchemy_event.remove(engine, "before_cursor_execute", count_sql)
+            assert statements == []
+            assert [state["response_type"], general["response_type"], log["response_type"]] == [
+                "state_changed", "event", "event",
+            ]
+
+
+@pytest.mark.parametrize("change", ["revoke", "disable_enable", "delete"])
+async def test_active_token_invalidation_is_targeted(tmp_path, change):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_user("other", "Other")
+        token, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, other_credential = await auth.create_access_token("other", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket, client.ws_connect("/stream") as other:
+            assert (await message(socket, "hello", {"client_name": "user", "token": credential}))["response_success"]
+            assert (await message(other, "hello", {"client_name": "other", "token": other_credential}))["response_success"]
+            handler = next(h for h in stream.handlers.values() if h.client_name == "user")
+            other_handler = next(h for h in stream.handlers.values() if h.client_name == "other")
+            await auth.create_user("unrelated", "Unrelated")
+            assert not handler._invalidated and not other_handler._invalidated
+            if change == "revoke":
+                await auth.revoke_access_token(token.id)
+            elif change == "disable_enable":
+                await auth.disable_user("user")
+                assert handler._invalidated
+                await auth.enable_user("user")
+            else:
+                await auth.delete_user("user")
+            assert handler._invalidated
+            assert not handler.authed
+            assert not handler.subscriptions["state"] and not handler.subscriptions["event"]
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            assert (await message(other, "get_auth_context"))["response_success"]
+            assert not other_handler._invalidated
+
+
+@pytest.mark.parametrize("change", ["revoke", "password", "reset"])
+async def test_session_invalidation_preserves_independent_token(tmp_path, change):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        cookie = await http_login(client)
+        context = await auth.validate_session(cookie)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as session_socket:
+            assert (await message(session_socket, "hello", {"client_name": "browser"}))["response_success"]
+            async with client.ws_connect("/stream") as token_socket:
+                assert (await message(token_socket, "hello", {"client_name": "token", "token": token}))["response_success"]
+                session_handler = next(h for h in stream.handlers.values() if h.client_name == "browser")
+                token_handler = next(h for h in stream.handlers.values() if h.client_name == "token")
+                await auth.login("user", "a long test password")
+                assert not session_handler._invalidated and not token_handler._invalidated
+                if change == "revoke":
+                    await auth.revoke_session(context.credential_id)
+                else:
+                    await auth.set_password("user", "another long test password", recovery=change == "reset")
+                assert session_handler._invalidated and not token_handler._invalidated
+                assert (await session_socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+                assert (await message(token_socket, "get_auth_context"))["response_success"]
+
+
+async def test_idle_deadlines_are_refreshed_and_obsolete_entries_ignored(tmp_path, monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    config = AuthConfig(session_idle_timeout=60, session_max_lifetime=200)
+    async with managed_server(tmp_path, config=config) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        await http_login(client)
+        _, token = await auth.create_access_token("user", "expires", capabilities=set(), expires_at=now + timedelta(seconds=60))
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as session_socket:
+            assert (await message(session_socket, "hello", {"client_name": "session"}))["response_success"]
+            async with client.ws_connect("/stream") as token_socket:
+                assert (await message(token_socket, "hello", {"client_name": "token", "token": token}))["response_success"]
+                session_handler = next(h for h in stream.handlers.values() if h.client_name == "session")
+                token_handler = next(h for h in stream.handlers.values() if h.client_name == "token")
+                now += timedelta(seconds=30)
+                assert (await message(session_socket, "get_auth_context"))["response_success"]
+                for _ in range(150):
+                    stream._schedule_deadline(session_handler)
+                assert len(stream._deadline_heap) <= 2 * len(stream._deadlines) + 64
+                now += timedelta(seconds=30)
+                stream._expire_due()
+                assert token_handler._invalidated and not session_handler._invalidated
+                assert (await token_socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+                now += timedelta(seconds=30)
+                stream._expire_due()
+                assert session_handler._invalidated
+                assert (await session_socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+@pytest.mark.parametrize("max_lifetime", [0, 40])
+async def test_absolute_or_infinite_session_deadline(tmp_path, monkeypatch, max_lifetime):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    config = AuthConfig(session_idle_timeout=0, session_max_lifetime=max_lifetime)
+    async with managed_server(tmp_path, config=config) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        await http_login(client)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "session"}))["response_success"]
+            handler = next(h for h in stream.handlers.values() if h.client_name == "session")
+            now += timedelta(seconds=40)
+            stream._expire_due()
+            if max_lifetime:
+                assert handler._invalidated
+                assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            else:
+                assert not handler._invalidated
+                assert not stream._deadlines
+                assert (await message(socket, "get_auth_context"))["response_success"]
+
+
+async def test_slow_consumer_is_bounded_and_other_connection_continues(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        _, token = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as slow, client.ws_connect("/stream") as other:
+            assert (await message(slow, "hello", {"client_name": "slow", "token": token}))["response_success"]
+            assert (await message(other, "hello", {"client_name": "other", "token": token}))["response_success"]
+            assert (await message(slow, "listen_state", {"namespace": "*", "entity_id": "*"}))["response_success"]
+            handler = next(h for h in stream.handlers.values() if h.client_name == "slow")
+            started = asyncio.Event()
+            original_send = handler.stream.sendclient
+
+            async def block_delivery(*args, **kwargs):
+                started.set()
+                await original_send(*args, **kwargs)
+
+            handler.stream.sendclient = block_delivery
+            payload = {"namespace": "default", "event_type": "state_changed", "data": {"entity_id": "sensor.x"}}
+            await handler.stream.lock.acquire()
+            try:
+                for _ in range(stream.MAX_PENDING_DELIVERIES):
+                    await stream.process_event(payload)
+                await asyncio.wait_for(started.wait(), timeout=5)
+                assert len(handler._pending_deliveries) == stream.MAX_PENDING_DELIVERIES
+                await stream.process_event(payload)
+            finally:
+                handler.stream.lock.release()
+            assert handler._invalidated
+            assert (await slow.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            assert (await message(other, "get_auth_context"))["response_success"]
+
+
+async def test_revocation_does_not_wait_for_slow_transport(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_user("other", "Other")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        _, other_credential = await auth.create_access_token("other", "token", capabilities=set())
+        async with client.ws_connect("/stream") as slow, client.ws_connect("/stream") as other:
+            assert (await message(slow, "hello", {"client_name": "slow", "token": credential}))["response_success"]
+            assert (await message(other, "hello", {"client_name": "other", "token": other_credential}))["response_success"]
+            assert (await message(slow, "listen_state", {"namespace": "*", "entity_id": "*"}))["response_success"]
+            handler = next(h for h in stream.handlers.values() if h.client_name == "slow")
+            committed, release = asyncio.Event(), asyncio.Event()
+            send_str = handler.stream.ws.send_str
+
+            async def slow_send(payload):
+                await send_str(payload)
+                committed.set()
+                await release.wait()
+
+            handler.stream.ws.send_str = slow_send
+            await stream.process_event({
+                "namespace": "default", "event_type": "state_changed", "data": {"entity_id": "sensor.x"}
+            })
+            await asyncio.wait_for(committed.wait(), timeout=5)
+            await asyncio.wait_for(auth.revoke_access_token(token.id), timeout=5)
+            assert handler._invalidated
+            assert (await slow.receive_json(timeout=5))["response_type"] == "state_changed"
+            assert (await slow.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            assert (await message(other, "get_auth_context"))["response_success"]
+
+
+async def test_revocation_cancels_inflight_stream_request(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            entered, cancelled = asyncio.Event(), asyncio.Event()
+
+            async def blocked_request(_data, _request_id):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+            handler.get_state = blocked_request
+            await socket.send_json({"request_type": "get_state", "request_id": "blocked", "data": {}})
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await asyncio.wait_for(auth.revoke_access_token(token.id), timeout=5)
+            await asyncio.wait_for(cancelled.wait(), timeout=5)
+            assert handler._invalidated
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+async def test_failed_runtime_recovery_closes_connections(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            publish = auth._publish_runtime_state
+
+            async def fail_publication():
+                raise RuntimeError("publication failed")
+
+            monkeypatch.setattr(auth, "_publish_runtime_state", fail_publication)
+            with pytest.raises(RuntimeError, match="publication failed"):
+                await auth.create_user("other", "Other")
+            await auth._recovery_task
+            assert not auth.runtime_available and handler._invalidated
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            monkeypatch.setattr(auth, "_publish_runtime_state", publish)
+            await auth.reload_runtime_state()
+
+
+async def test_cancelled_committed_mutation_recovers_and_invalidates(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_user("other", "Other")
+        token, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, other_credential = await auth.create_access_token("other", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket, client.ws_connect("/stream") as other:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            assert (await message(other, "hello", {"client_name": "other", "token": other_credential}))["response_success"]
+            handler = next(h for h in stream.handlers.values() if h.client_name == "client")
+            other_handler = next(h for h in stream.handlers.values() if h.client_name == "other")
+            entered = asyncio.Event()
+            never = asyncio.Event()
+            publish = auth._publish_runtime_state
+            calls = 0
+
+            async def pause_first_publication():
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    entered.set()
+                    await never.wait()
+                await publish()
+
+            monkeypatch.setattr(auth, "_publish_runtime_state", pause_first_publication)
+            mutation = asyncio.create_task(auth.revoke_access_token(token.id))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not auth.runtime_available and not handler._invalidated
+            mutation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await mutation
+            await auth._recovery_task
+            assert auth.runtime_available and handler._invalidated
+            assert not other_handler._invalidated
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            assert (await message(other, "get_auth_context"))["response_success"]
+
+
+async def test_cancelled_rolled_back_mutation_recovers_without_disconnect(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            entered, never = asyncio.Event(), asyncio.Event()
+            audit = auth._audit
+
+            async def pause_before_commit(session, action, **kwargs):
+                if action == auth_module._AuditAction.USER_DISABLED:
+                    entered.set()
+                    await never.wait()
+                await audit(session, action, **kwargs)
+
+            monkeypatch.setattr(auth, "_audit", pause_before_commit)
+            mutation = asyncio.create_task(auth.disable_user("user"))
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not auth.runtime_available and not handler._invalidated
+            mutation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await mutation
+            await auth._recovery_task
+            assert auth.runtime_available and not handler._invalidated
+            assert (await message(socket, "get_auth_context"))["response_success"]
+
+
+async def test_transient_publication_failure_recovers_committed_state(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            publish, calls = auth._publish_runtime_state, 0
+
+            async def fail_twice():
+                nonlocal calls
+                calls += 1
+                if calls <= 2:
+                    raise RuntimeError("temporary publication failure")
+                await publish()
+
+            monkeypatch.setattr(auth, "_publish_runtime_state", fail_twice)
+            with pytest.raises(RuntimeError, match="temporary publication failure"):
+                await auth.create_user("other", "Other")
+            await auth._recovery_task
+            assert auth.runtime_available and calls == 3 and not handler._invalidated
+            assert (await message(socket, "get_auth_context"))["response_success"]
+
+
+async def test_rolled_back_mutation_does_not_invalidate_connection(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            begin = auth.storage.begin
+
+            @asynccontextmanager
+            async def failed_commit():
+                async with begin() as session:
+                    def reject_commit(_session):
+                        raise RuntimeError("commit rejected")
+
+                    sqlalchemy_event.listen(session.sync_session, "before_commit", reject_commit, once=True)
+                    yield session
+
+            monkeypatch.setattr(auth.storage, "begin", failed_commit)
+            with pytest.raises(RuntimeError, match="commit rejected"):
+                await auth.disable_user("user")
+            monkeypatch.setattr(auth.storage, "begin", begin)
+            assert auth.runtime_available and not handler._invalidated
+            assert (await message(socket, "get_auth_context"))["response_success"]
+
+
+async def test_expiring_token_closes_idle_socket_without_polling(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token(
+            "user", "token", capabilities=set(), expires_at=datetime.now(UTC) + timedelta(seconds=1)
+        )
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            assert handler._invalidated and not stream._deadlines
+
+
+async def test_unrelated_permission_change_does_not_close_scoped_token(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.bootstrap_administrator("admin", "x" * 15)
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("admin", "readers")
+        _, credential = await auth.create_access_token("admin", "token", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "client", "token": credential})
+            assert hello["response_success"] and not hello["data"]["auth"]["is_administrator"]
+            handler = next(iter(stream.handlers.values()))
+            await auth.assign_group_capability("readers", "event.listen")
+            assert not handler._invalidated
+            assert (await message(socket, "get_state"))["response_success"]
+
+
+async def test_passive_event_delivery_does_not_extend_idle_deadline(tmp_path, monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    config = AuthConfig(session_idle_timeout=60, session_max_lifetime=0)
+    async with managed_server(tmp_path, config=config) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        await auth.create_group("listeners", "Listeners")
+        await auth.assign_group_capability("listeners", "event.listen")
+        await auth.add_user_to_group("user", "listeners")
+        await http_login(client)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "session"}))["response_success"]
+            assert (await message(socket, "listen_event", {"namespace": "*", "event": "*"}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            stream.AD.events.is_classified_producer.return_value = True
+            now += timedelta(seconds=30)
+            await stream.process_event({"namespace": "default", "event_type": "test", "data": {}}, object())
+            assert (await socket.receive_json(timeout=5))["response_type"] == "event"
+            now += timedelta(seconds=30)
+            stream._expire_due()
+            assert handler._invalidated
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+async def test_temporary_unavailability_preserves_session_deadline(tmp_path, monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    config = AuthConfig(session_idle_timeout=60, session_max_lifetime=0)
+    async with managed_server(tmp_path, config=config) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        await http_login(client)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "session"}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            deadline = stream._deadlines[handler.handle]
+            activity = AsyncMock(wraps=auth.record_session_activity_by_id)
+            monkeypatch.setattr(auth, "record_session_activity_by_id", activity)
+            runtime = auth._runtime
+            auth._runtime = None
+            try:
+                await handler._request({"request_type": "get_auth_context", "request_id": "unavailable"})
+                stream._schedule_deadline(handler)
+                assert stream._deadlines[handler.handle] == deadline
+                assert not handler._invalidated
+                activity.assert_not_awaited()
+            finally:
+                auth._runtime = runtime
+            now += timedelta(seconds=60)
+            stream._expire_due()
+            assert handler._invalidated
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+async def test_session_activity_waiting_for_mutation_fails_closed(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        await http_login(client)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "session"}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            deadline = stream._deadlines[handler.handle]
+            started = asyncio.Event()
+            activity = auth.record_session_activity_by_id
+
+            async def waiting_activity(session_id):
+                started.set()
+                return await activity(session_id)
+
+            monkeypatch.setattr(auth, "record_session_activity_by_id", waiting_activity)
+            await auth._security_lock.acquire()
+            request = asyncio.create_task(handler._request({"request_type": "get_auth_context", "request_id": "waiting"}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                runtime = auth._runtime
+                auth._runtime = None
+            finally:
+                auth._security_lock.release()
+            try:
+                await asyncio.wait_for(request, timeout=5)
+                assert not handler._invalidated
+                assert stream._deadlines[handler.handle] == deadline
+            finally:
+                auth._runtime = runtime
+            assert (await message(socket, "get_auth_context"))["response_success"]
+
+
+async def test_token_permission_change_closes_connection(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            await auth.set_token_capabilities(token.id, set())
+            assert handler._invalidated
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+async def test_invalidation_is_idempotent_and_shutdown_cleans_timers(tmp_path, monkeypatch):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token(
+            "user", "token", capabilities=set(), expires_at=datetime.now(UTC) + timedelta(hours=1)
+        )
+        audit = AsyncMock(wraps=auth.audit_stream_invalidation)
+        monkeypatch.setattr(auth, "audit_stream_invalidation", audit)
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            handler._invalidate("credential_invalid")
+            handler._invalidate("credential_invalid")
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            await stream._shutdown(stream.app)
+            audit.assert_awaited_once()
+            assert not stream._deadlines and not stream._deadline_heap and stream._deadline_timer is None
+            assert not stream._by_user and not stream._by_credential and not stream._close_tasks
+
+
+async def test_auth_disposal_invalidates_active_connection(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("user", "User")
+        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            await auth.dispose()
+            assert handler._invalidated and not stream.handlers
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+
+async def test_failed_authentication_disconnect_cleans_registry(tmp_path):
+    async with managed_server(tmp_path) as (_auth, stream, client):
+        disconnected = asyncio.Event()
+
+        async def event_processed(_namespace, data):
+            if data.get("event_type") == "stream_disconnected":
+                disconnected.set()
+
+        stream.AD.events.process_event.side_effect = event_processed
+        async with client.ws_connect("/stream") as socket:
+            assert not (await message(socket, "hello", {"client_name": "client", "token": "invalid"}))["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            assert not handler.authed
+        await asyncio.wait_for(disconnected.wait(), timeout=5)
+        assert handler._disconnected
+        assert not stream.handlers and not stream._by_user and not stream._by_credential
+
+
+async def test_security_closure_is_audited_without_credentials(tmp_path, caplog):
+    logger = logging.getLogger("test-lifecycle-audit")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        async with managed_server(tmp_path, logger=logger) as (auth, _, client):
+            await auth.create_user("user", "User")
+            token, credential = await auth.create_access_token("user", "token", capabilities=set())
+            async with client.ws_connect("/stream") as socket:
+                assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+                await auth.revoke_access_token(token.id)
+                assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+    assert "auth.token.revoked" in caplog.text
+    assert "auth.stream.invalidated" in caplog.text
+    assert "credential_invalid" in caplog.text
+    assert credential not in caplog.text
+
+
+async def test_expiry_discovered_during_publication_is_audited(tmp_path, monkeypatch, caplog):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    logger = logging.getLogger("test-expiry-audit")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        async with managed_server(tmp_path, logger=logger) as (auth, _, client):
+            await auth.create_user("user", "User")
+            _, credential = await auth.create_access_token(
+                "user", "token", capabilities=set(), expires_at=now + timedelta(seconds=10)
+            )
+            async with client.ws_connect("/stream") as socket:
+                assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
+                now += timedelta(seconds=10)
+                await auth.create_user("other", "Other")
+                assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+    assert "auth.stream.invalidated" in caplog.text
+    assert "credential_expired" in caplog.text
+    assert credential not in caplog.text
+
+
+@pytest.mark.parametrize("bad_origin", [None, "null", "https://evil.example", "http://", "http://other/path"])
+async def test_cookie_auth_requires_valid_origin(tmp_path, bad_origin):
+    async with managed_server(tmp_path, legacy=True) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        credential = await http_login(client)
+        headers = {} if bad_origin is None else {"Origin": bad_origin}
+        async with client.ws_connect("/stream", headers=headers) as socket:
+            hello = await message(socket, "hello", {"client_name": "browser", "password": "legacy-secret"})
+            assert not hello["response_success"]
+            handler = next(iter(stream.handlers.values()))
+            assert not handler.authed and handler.auth_context is None
+            assert credential not in json.dumps(hello)
+
+
+async def test_bearer_precedence_and_no_downgrade(tmp_path):
+    async with managed_server(tmp_path, legacy=True) as (auth, _, client):
+        await auth.create_user("user", "User", password="a long test password")
+        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        await http_login(client)
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "cli", "token": token})
+            assert hello["data"]["auth"]["auth_method"] == "access_token"
+            assert token not in json.dumps(hello)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            hello = await message(socket, "hello", {"client_name": "cli", "token": "invalid", "password": "legacy-secret"})
+            assert not hello["response_success"]
+        client.session.cookie_jar.clear()
+        client.session.cookie_jar.update_cookies({SESSION_COOKIE: "invalid"}, response_url=client.make_url("/"))
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "cli", "password": "legacy-secret"})
+            assert not hello["response_success"]
+        client.session.cookie_jar.clear()
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "legacy", "password": "legacy-secret"})
+            assert hello["data"]["auth"]["principal"] == "legacy.authenticated"
+
+
+@pytest.mark.parametrize("change", ["expired", "revoke", "disable", "delete"])
+async def test_token_revocation_expiration_and_owner(tmp_path, change):
+    async with managed_server(tmp_path) as (auth, _, client):
+        await auth.create_user("user", "User")
+        expiry = datetime.now(UTC) - timedelta(seconds=1) if change == "expired" else None
+        token, credential = await auth.create_access_token("user", "token", capabilities=set(), expires_at=expiry)
+        if change == "revoke":
+            await auth.revoke_access_token(token.id)
+        elif change == "disable":
+            await auth.disable_user("user")
+        elif change == "delete":
+            await auth.delete_user("user")
+        async with client.ws_connect("/stream") as socket:
+            response = await message(socket, "hello", {"client_name": "cli", "token": credential})
+            assert not response["response_success"]
+
+
+@pytest.mark.parametrize("change", ["invalid", "expired", "revoke", "disable"])
+async def test_invalid_session_cannot_authenticate(tmp_path, monkeypatch, change):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    async with managed_server(tmp_path, config=AuthConfig(session_idle_timeout=60, session_max_lifetime=0)) as (auth, _, client):
+        await auth.create_user("user", "User", password="a long test password")
+        credential = await http_login(client)
+        context = await auth.validate_session(credential)
+        if change == "invalid":
+            client.session.cookie_jar.clear()
+            client.session.cookie_jar.update_cookies({SESSION_COOKIE: "invalid"}, response_url=client.make_url("/"))
+        else:
+            if change == "expired":
+                now += timedelta(seconds=60)
+            elif change == "revoke":
+                await auth.revoke_session(context.credential_id)
+            else:
+                await auth.disable_user("user")
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert not (await message(socket, "hello", {"client_name": "browser"}))["response_success"]
+
+
+async def test_admin_owned_token_metadata_is_restricted(tmp_path):
+    async with managed_server(tmp_path) as (auth, _, client):
+        await auth.bootstrap_administrator("admin", "x" * 15)
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("admin", "readers")
+        _, token = await auth.create_access_token("admin", "limited", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            result = await message(socket, "hello", {"client_name": "cli", "token": token})
+            assert result["data"]["auth"]["capabilities"] == ["state.read"]
+            assert not result["data"]["auth"]["is_administrator"]
+
+
+async def test_session_activity_only_for_inbound_requests(tmp_path, monkeypatch):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(auth_module, "utcnow", lambda: now)
+    async with managed_server(tmp_path, config=AuthConfig(session_idle_timeout=60, session_max_lifetime=200)) as (auth, stream, client):
+        await auth.create_user("user", "User", password="a long test password")
+        await auth.create_group("listeners", "Listeners")
+        await auth.assign_group_capability("listeners", "event.listen")
+        await auth.add_user_to_group("user", "listeners")
+        credential = await http_login(client)
+        context = await auth.validate_session(credential)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "browser"}))["response_success"]
+            assert (await message(socket, "listen_event", {"namespace": "default", "event": "test", "handle": "s"}))["response_success"]
+            now += timedelta(seconds=30)
+            stream.AD.events.is_classified_producer.return_value = True
+            await stream.process_event({"namespace": "default", "event_type": "test", "data": {}}, producer=object())
+            await socket.receive_json(timeout=5)
+            stored = await auth.inspect_session(context.credential_id)
+            assert stored["last_activity_at"].replace(tzinfo=UTC) == now - timedelta(seconds=30)
+            now += timedelta(seconds=10)
+            assert (await message(socket, "get_auth_context"))["response_success"]
+            stored = await auth.inspect_session(context.credential_id)
+            assert stored["last_activity_at"].replace(tzinfo=UTC) == now
+            now += timedelta(seconds=160)
+            assert not await auth.record_session_activity(credential)
+
+
+async def test_malformed_rate_limited_and_unsupported_transport(tmp_path):
+    async with managed_server(tmp_path) as (auth, _, client):
+        await auth.create_user("user", "User")
+        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        with pytest.raises(ValueError, match="WebSocket"):
+            ManagedADStream(MagicMock(auth=auth), web.Application(), "sockjs")
+        async with client.ws_connect("/stream") as socket:
+            oversized = await message(socket, "hello", {"client_name": "client", "token": "x" * 9000})
+            assert not oversized["response_success"]
+            for _ in range(30):
+                result = await message(socket, "hello", {"client_name": "client", "token": "invalid"})
+                assert not result["response_success"]
+            assert not (await message(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
+            assert auth.rate_limiter.inflight == 0
+
+
+async def test_python_client_token_metadata_reconnect_and_capabilities(tmp_path):
+    async with managed_server(tmp_path) as (auth, _, server):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        _, token = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        client = StreamClient(str(server.make_url("/")), token=token)
+        assert client.has_capability("state.read") is None
+        await client.connect()
+        assert client.auth_context["username"] == "user"
+        assert client.has_capability("state.read") is True
+        assert client.has_capability("service.call") is False
+        assert (await client.get_auth_context())["auth_method"] == "access_token"
+        await client.close()
+        assert client.auth_context is None
+        await auth.remove_user_from_group("user", "readers")
+        await client.connect()
+        assert client.has_capability("state.read") is False
+        await client.close()
+        invalid = StreamClient(str(server.make_url("/")), token="not-a-valid-token")
+        with pytest.raises(AuthenticationError):
+            await invalid.connect()
+        assert invalid.auth_context is None
+
+
+async def test_malformed_request_type_does_not_close_managed_connection(tmp_path):
+    async with managed_server(tmp_path) as (auth, _, server):
+        await auth.create_user("user", "User")
+        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        async with server.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
+            await socket.send_json({"request_type": "", "request_id": "bad"})
+            response = await socket.receive_json()
+            assert not response["response_success"] and response["response_error"] == "invalid request"
+            assert (await message(socket, "get_auth_context", {}))["response_success"]
+
+
+async def test_auth_failure_does_not_downgrade_or_log_credentials(tmp_path, caplog):
+    logger = logging.getLogger("test-managed-stream-errors")
+    async with managed_server(tmp_path, legacy=True, logger=logger) as (auth, stream, server):
+        await auth.create_user("user", "User")
+        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        auth.validate_access_token = AsyncMock(side_effect=RuntimeError(f"sensitive {token}"))
+        with caplog.at_level(logging.DEBUG, logger=logger.name):
+            async with server.ws_connect("/stream") as socket:
+                response = await message(socket, "hello", {"client_name": "client", "token": token, "password": "legacy-secret"})
+                assert not response["response_success"]
+                assert response["response_error"] == "Unknown authentication error"
+                handler = next(iter(stream.handlers.values()))
+                assert not handler.authed and handler.auth_context is None
+                assert token not in json.dumps(response) and "legacy-secret" not in json.dumps(response)
+        assert token not in caplog.text and "legacy-secret" not in caplog.text
+
+
+async def test_stream_authentication_audit_records(tmp_path, caplog):
+    logger = logging.getLogger("test-managed-stream-audit")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        async with managed_server(tmp_path, logger=logger) as (auth, _, server):
+            await auth.create_user("user", "User", password="a long test password")
+            _, token = await auth.create_access_token("user", "token", capabilities=set())
+            session = await http_login(server)
+            async with server.ws_connect("/stream") as socket:
+                assert (await message(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
+            async with server.ws_connect("/stream", headers={"Origin": "https://evil.example"}) as socket:
+                assert not (await message(socket, "hello", {"client_name": "browser"}))["response_success"]
+            assert "'authentication_method': 'access_token'" in caplog.text
+            assert "'failure_category': 'invalid_origin'" in caplog.text
+            assert token not in caplog.text and session not in caplog.text
+
+
+async def test_adctl_token_whoami_and_state_without_secret_output(tmp_path):
+    async with managed_server(tmp_path, legacy=True) as (auth, _, server):
+        await auth.create_user("user", "User")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.add_user_to_group("user", "readers")
+        _, token = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        env = os.environ.copy()
+        for key in ("ADCTL_URL", "ADCTL_PROFILE", "ADCTL_COOKIE"):
+            env.pop(key, None)
+        env["ADCTL_TOKEN"] = token
+        env["ADCTL_PASSWORD"] = "legacy-secret"
+
+        async def run(*arguments):
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "appdaemon.adctl",
+                "--url",
+                str(server.make_url("/")),
+                "--client-config-dir",
+                str(tmp_path / "profiles"),
+                *arguments,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=20)
+            output = (stdout + stderr).decode()
+            assert token not in output and "legacy-secret" not in output
+            return process.returncode, stdout.decode(), stderr.decode()
+
+        code, stdout, stderr = await run("auth", "whoami", "--json")
+        assert code == 0, stderr
+        assert json.loads(stdout)["auth_method"] == "access_token"
+        code, stdout, stderr = await run("state", "list", "--json")
+        assert code == 0, stderr
+        assert json.loads(stdout)["sensor.example"]["state"] == "on"
+        _, empty_token = await auth.create_access_token("user", "empty", capabilities=set())
+        env["ADCTL_TOKEN"] = empty_token
+        code, stdout, stderr = await run("state", "list", "--json")
+        assert code == 5 and stdout == "" and empty_token not in stderr
+        env["ADCTL_TOKEN"] = "invalid-managed-token"
+        code, stdout, stderr = await run("auth", "whoami", "--json")
+        assert code == 4 and stdout == "" and "invalid-managed-token" not in stderr
+        assert not (tmp_path / "profiles" / "adctl.toml").exists()

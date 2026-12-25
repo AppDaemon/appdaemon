@@ -4,6 +4,7 @@ import asyncio
 import functools
 import hmac
 import json
+import logging
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
@@ -16,11 +17,13 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from appdaemon import health, utility_loop
 from appdaemon.app_management import INITIALIZING, AppManagement
-from appdaemon.http import HTTP, route_secure, secure, securedata
+from appdaemon.auth import AuthManager
+from appdaemon.http import AUTH_CONTEXT_KEY, HTTP, CredentialSafeAccessLogger, route_secure, secure, securedata
 from appdaemon.models.config import MainConfig
 from appdaemon.models.config.plugin import PluginConfig
 from appdaemon.plugin_management import PluginManagement
 from appdaemon.plugins.hass.hassplugin import PluginBase
+from appdaemon.storage import Storage
 from appdaemon.utility_loop import Utility
 
 pytestmark = [
@@ -74,12 +77,22 @@ def _make_ad(
 
 
 def _make_http(ad: MagicMock, password: str | None = None) -> HTTP:
+    ad.auth = AuthManager(ad)
     http_cfg = {"url": "http://127.0.0.1:5050"} | ({"password": password} if password else {})
     ad_cfg = {"latitude": 0, "longitude": 0, "elevation": 0, "time_zone": "UTC", "config_dir": ".", "config_file": "appdaemon.yaml"}
     http = HTTP(ad, MainConfig.model_validate({"appdaemon": ad_cfg, "http": http_cfg}))
     http.work_factor = 4  # keeps the test cookies cheap
+    ad.auth.configure_legacy(password, 4)
     ad.http = http
     return http
+
+
+async def test_app_management_update_locks_do_not_block_other_instances():
+    first = AppManagement(MagicMock())
+    second = AppManagement(MagicMock())
+    async with first.check_updates_lock:
+        await asyncio.wait_for(second.check_updates_lock.acquire(), timeout=0.5)
+        second.check_updates_lock.release()
 
 
 async def _get(http: HTTP, path: str, **kwargs) -> tuple[int, dict, str]:
@@ -509,7 +522,7 @@ async def test_header_and_query_secrets_use_constant_time_comparison(monkeypatch
         compared.append((a, b))
         return real(a, b)
 
-    monkeypatch.setattr("appdaemon.http.hmac.compare_digest", spy)
+    monkeypatch.setattr("appdaemon.auth.hmac.compare_digest", spy)
     http = _make_http(_make_ad(), password="secret")
     await _get(http, "/readyz", headers={"x-ad-access": "secret"})
     await _get(http, "/readyz", params={"api_password": "secret"})
@@ -519,8 +532,9 @@ async def test_header_and_query_secrets_use_constant_time_comparison(monkeypatch
 async def test_high_cost_cookie_is_rejected_without_running_bcrypt(monkeypatch):
     http = _make_http(_make_ad(), password="secret")
     http.work_factor = 12
+    http.AD.auth.configure_legacy("secret", 12)
     checkpw = MagicMock(side_effect=AssertionError("bcrypt must not run"))
-    monkeypatch.setattr("appdaemon.http.bcrypt.checkpw", checkpw)
+    monkeypatch.setattr("appdaemon.auth.bcrypt.checkpw", checkpw)
     request = MagicMock(cookies={"adcreds": "$2b$31$" + "a" * 53})
     assert await http.is_authorized(request) is False
     checkpw.assert_not_called()
@@ -569,6 +583,88 @@ async def test_decorators_keep_their_other_credentials():
     assert (await _get(http, "/route_secure", params={"token": "nope"}))[0] == 401
     # The dashboard decorator has only ever honoured the login cookie
     assert (await _get(http, "/secure", headers={"x-ad-access": "secret"}))[0] == 401
+
+
+async def test_http_cookie_precedence_and_synthetic_context():
+    http = _http_with_decorated_handlers()
+    authenticate = AsyncMock(wraps=http.AD.auth.authenticate_legacy_http)
+    http.AD.auth.authenticate_legacy_http = authenticate
+
+    @securedata
+    async def identity(self, request):
+        context = request[AUTH_CONTEXT_KEY]
+        return web.json_response({"principal": context.principal, "method": context.method})
+
+    http.app.router.add_get("/identity", functools.partial(identity, http))
+    status, _, text = await _get(
+        http, "/identity", headers={"x-ad-access": "secret"}, cookies={"adcreds": "invalid"}
+    )
+    assert status == 401
+    status, _, text = await _get(
+        http, "/identity", headers={"x-ad-access": "wrong"}, params={"api_password": "secret"}
+    )
+    assert status == 200
+    assert json.loads(text) == {"principal": "legacy.authenticated", "method": "legacy.password"}
+    assert authenticate.await_count == 2
+
+
+async def test_browser_login_creates_legacy_cookie_without_logging_credentials(caplog):
+    http = _make_http(_make_ad(), password="secret")
+    http._list_dash = AsyncMock(return_value=web.Response(text="dashboard"))
+    async with TestClient(TestServer(http.app)) as client:
+        response = await client.post("/logon_response", data={"password": "secret"})
+        cookie = response.cookies["adcreds"].value
+        assert response.status == 200
+        assert bcrypt.checkpw(b"secret", cookie.encode())
+        assert int(cookie[4:6]) == 4
+        failed = await client.post("/logon_response", data={"password": "wrong-secret"})
+        assert "adcreds" not in failed.cookies
+    assert cookie not in caplog.text
+    assert "wrong-secret" not in caplog.text
+
+
+async def test_access_log_omits_query_and_referer_credentials(caplog):
+    http = _make_http(_make_ad(), password="secret")
+    logger = logging.getLogger("test-safe-http-access")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        server = TestServer(http.app)
+        await server.start_server(access_log=logger, access_log_class=CredentialSafeAccessLogger)
+        async with TestClient(server) as client:
+            response = await client.get(
+                "/readyz?api_password=secret",
+                headers={"Referer": "http://example.test/?api_password=referer-secret"},
+            )
+            await response.read()
+    assert "/readyz" in caplog.text
+    assert "secret" not in caplog.text
+    assert "api_password" not in caplog.text
+
+
+async def test_http_does_not_accept_managed_credentials(tmp_path):
+    ad = _make_ad()
+    ad.storage = Storage(tmp_path)
+    await ad.storage.initialize()
+    http = _http_with_decorated_handlers()
+    http.AD.storage = ad.storage
+    http.AD.auth.storage = ad.storage
+    await http.AD.auth.initialize()
+    await http.AD.auth.create_user("user", "User", password="a long test password")
+    _, session = await http.AD.auth.login("user", "a long test password")
+    _, token = await http.AD.auth.create_access_token("user", "token", capabilities=set())
+    for credential in (session, token):
+        assert (await _get(http, "/securedata", params={"api_password": credential}))[0] == 401
+        assert (await _get(http, "/securedata", headers={"Authorization": f"Bearer {credential}"}))[0] == 401
+        assert (await _get(http, "/securedata", cookies={"adcreds": credential}))[0] == 401
+    await http.AD.auth.dispose()
+    await ad.storage.dispose()
+
+
+async def test_managed_http_handlers_are_not_mounted_in_production():
+    http = _make_http(_make_ad(), password="secret")
+    async with TestClient(TestServer(http.app)) as client:
+        assert (await client.get("/api/appdaemon/auth/me")).status == 404
+        assert (await client.post("/api/appdaemon/auth/login")).status == 404
+        assert (await client.post("/api/appdaemon/auth/logout")).status == 404
 
 
 async def test_health_routes_win_over_dashboard_catch_all():

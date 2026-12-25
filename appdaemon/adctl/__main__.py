@@ -6,6 +6,7 @@ from appdaemon.stream_client import (
     AuthenticationError,
     ConnectionError,
     InvalidArgumentError,
+    PermissionDeniedError,
     StreamClientError,
     TimeoutError,
 )
@@ -32,7 +33,7 @@ def main(args: list[str] | None = None) -> int:
         return getattr(error, "exit_code", 1)
     except StreamClientError as error:
         typer.echo(f"Error: {safe_text(error).plain}", err=True)
-        codes = {InvalidArgumentError: 2, ConnectionError: 3, AuthenticationError: 4, TimeoutError: 8}
+        codes = {InvalidArgumentError: 2, ConnectionError: 3, AuthenticationError: 4, PermissionDeniedError: 5, TimeoutError: 8}
         return next((code for error_type, code in codes.items() if isinstance(error, error_type)), 1)
     except KeyboardInterrupt:
         typer.echo("Error: Operation interrupted", err=True)
