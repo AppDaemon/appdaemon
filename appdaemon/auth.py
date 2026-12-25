@@ -529,7 +529,16 @@ class AuthManager:
                 administrators.add(user_id)
             elif capability in self._capability_registry:
                 user_caps.setdefault(user_id, set()).add(capability)
-        users = {user_id: _RuntimeUser(username, display_name, enabled, user_id in administrators, frozenset(user_caps.get(user_id, ()))) for user_id, username, display_name, enabled in user_rows}
+        users = {
+            user_id: _RuntimeUser(
+                username,
+                display_name,
+                enabled,
+                user_id in administrators,
+                self._effective_user_capabilities(enabled, user_id in administrators, user_caps.get(user_id, set())),
+            )
+            for user_id, username, display_name, enabled in user_rows
+        }
         assigned: dict[str, set[str]] = {}
         for token_id, capability in token_caps:
             if capability in self._capability_registry:
@@ -668,9 +677,9 @@ class AuthManager:
                 return None
             if self._session_idle_timeout and _as_utc(interactive.last_activity_at) + timedelta(seconds=self._session_idle_timeout) <= now:
                 return None
-            effective = frozenset(self._capability_registry) if user.administrator else user.capabilities
+            effective = user.capabilities
         elif method == "password":
-            effective = frozenset(self._capability_registry) if user.administrator else user.capabilities
+            effective = user.capabilities
         else:
             return None
 
@@ -1180,24 +1189,29 @@ class AuthManager:
             raise AuthenticationError("Invalid username or password")
         return context
 
+    def _effective_user_capabilities(self, enabled: bool, administrator: bool, group_capabilities: set[str]) -> frozenset[str]:
+        if not enabled:
+            return frozenset()
+        if administrator:
+            return frozenset(self._capability_registry)
+        return frozenset(group_capabilities & self._capability_registry.keys())
+
+    async def _user_capabilities(self, session: AsyncSession, user: AuthUser) -> frozenset[str]:
+        rows = (
+            await session.execute(
+                select(user_group.c.group_id, group_capability.c.capability_id)
+                .select_from(user_group.outerjoin(group_capability, user_group.c.group_id == group_capability.c.group_id))
+                .where(user_group.c.user_id == user.id)
+            )
+        ).all()
+        administrator = any(group_id == ADMINISTRATORS_GROUP_ID for group_id, _ in rows)
+        capabilities = {capability for _, capability in rows if capability is not None}
+        return self._effective_user_capabilities(user.enabled, administrator, capabilities)
+
     async def get_user_capabilities(self, user_id: str) -> set[str]:
         async with self.storage.session() as session:
             user = await session.get(AuthUser, user_id)
-            if user is None or not user.enabled:
-                return set()
-            await session.refresh(user)
-            admin = await session.get(AuthCapabilityGroup, ADMINISTRATORS_GROUP_ID)
-            if admin is not None:
-                await session.refresh(admin, attribute_names=["users"])
-                if user in admin.users:
-                    return set(self._capability_registry)
-            result = await session.execute(
-                select(AuthCapability.id)
-                .join(group_capability, AuthCapability.id == group_capability.c.capability_id)
-                .join(user_group, group_capability.c.group_id == user_group.c.group_id)
-                .where(user_group.c.user_id == user_id)
-            )
-            return set(result.scalars().all())
+            return set(await self._user_capabilities(session, user)) if user is not None else set()
 
     async def list_users(self) -> list[dict[str, Any]]:
         async with self.storage.session() as session:
@@ -1228,11 +1242,7 @@ class AuthManager:
                 )
             ).all()
         )
-        capabilities.intersection_update(self._capability_registry)
-        if not user.enabled:
-            capabilities.clear()
-        elif administrator:
-            capabilities = set(self._capability_registry)
+        capabilities = self._effective_user_capabilities(user.enabled, administrator, capabilities)
         return {
             "id": user.id,
             "username": user.username,
@@ -1457,12 +1467,7 @@ class AuthManager:
                 raise AuthorizationError("Resource is not available")
             if actor is not None and expires_at is not None and _as_utc(expires_at) <= utcnow():
                 raise CredentialSafetyError("Expiration must be in the future")
-            owner_caps = await self.get_user_capabilities(user.id)
-            admin = await session.get(AuthCapabilityGroup, ADMINISTRATORS_GROUP_ID)
-            if admin is not None:
-                await session.refresh(admin, attribute_names=["users"])
-                if user in admin.users:
-                    owner_caps = await self._non_administrator_owner_capabilities(session, user.id)
+            owner_caps = await self._user_capabilities(session, user)
             assigned = set(capabilities or ())
             unknown = assigned - set(self._capability_registry)
             if unknown:
@@ -1496,16 +1501,6 @@ class AuthManager:
                 metadata={"owner": username, "name": name, "expires": expires_at.isoformat() if expires_at else None},
             )
             return token, credential
-
-    async def _non_administrator_owner_capabilities(self, session, user_id: str) -> set[str]:
-        result = await session.execute(
-            select(AuthCapability.id)
-            .join(group_capability, AuthCapability.id == group_capability.c.capability_id)
-            .join(user_group, group_capability.c.group_id == user_group.c.group_id)
-            .where(user_group.c.user_id == user_id)
-            .where(user_group.c.group_id != ADMINISTRATORS_GROUP_ID)
-        )
-        return set(result.scalars().all())
 
     async def validate_access_token(self, credential: str) -> AuthContext | None:
         credential_hash = hashlib.sha256(credential.encode("utf-8")).hexdigest()
@@ -1640,12 +1635,7 @@ class AuthManager:
             unknown = assigned - set(self._capability_registry)
             if unknown:
                 raise AuthError("Unrecognized capabilities cannot be assigned")
-            owner_caps = await self.get_user_capabilities(user.id)
-            admin = await session.get(AuthCapabilityGroup, ADMINISTRATORS_GROUP_ID)
-            if admin is not None:
-                await session.refresh(admin, attribute_names=["users"])
-                if user in admin.users:
-                    owner_caps = await self._non_administrator_owner_capabilities(session, user.id)
+            owner_caps = await self._user_capabilities(session, user)
             exceeding = assigned - owner_caps
             if exceeding:
                 raise AuthError("Token capabilities cannot exceed the owner's current effective capabilities")
@@ -1751,7 +1741,7 @@ class AuthManager:
             now = utcnow()
             for token, owner in rows:
                 assigned = set((await session.scalars(select(token_capability.c.capability_id).where(token_capability.c.token_id == token.id))).all())
-                owner_caps = await self._non_administrator_owner_capabilities(session, owner.id)
+                owner_caps = await self._user_capabilities(session, owner)
                 expired = token.expires_at is not None and _as_utc(token.expires_at) <= now
                 valid = owner.enabled and not expired and token.revoked_at is None
                 results.append(

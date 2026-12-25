@@ -208,8 +208,15 @@ snapshot owned by ``AuthManager``. SQLite remains the durable source of users,
 memberships, capabilities, tokens and sessions; the snapshot contains identity,
 effective group permissions, credential IDs and expiry information, but no
 passwords, raw tokens or raw session credentials. Token permissions are the
-intersection of assigned capabilities and the owner's non-administrator-group
-capabilities. Interactive administrator sessions retain unrestricted access.
+intersection of assigned capabilities and the owner's current effective
+capabilities, including those provided by the built-in Administrators group.
+Tokens never acquire administrator status or interactive-only management
+access. Interactive administrator sessions retain unrestricted access.
+
+Existing tokens need no migration or recreation. After upgrading, an
+administrator-owned token may gain effectiveness for capabilities already
+assigned to it that were previously masked by the exclusion of the built-in
+group. Review and remove unwanted token assignments before upgrading.
 
 The snapshot is loaded at initialization and replaced after each managed
 security mutation. Mutations are serialized and managed authorization is

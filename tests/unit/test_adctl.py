@@ -311,6 +311,373 @@ def test_profile_cli_is_local(tmp_path: Path):
     assert '"default": "home"' in listed.stdout
 
 
+def test_profile_token_cli_and_authentication_precedence(tmp_path, monkeypatch):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    for name in ("ADCTL_URL", "ADCTL_PROFILE", "ADCTL_TOKEN", "ADCTL_PASSWORD", "ADCTL_COOKIE"):
+        monkeypatch.delenv(name, raising=False)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    store.add("other", "http://other.example")
+    runner = CliRunner()
+    common = ["--client-config-dir", str(tmp_path)]
+    default_token = "ad_at_" + "a" * 43
+    other_token = "ad_at_" + "b" * 43
+    monkeypatch.setenv("ADCTL_TOKEN", default_token)
+    result = runner.invoke(app, common + ["profile", "token", "set", "--from-env", "--no-validate"])
+    assert result.exit_code == 0, result.exception
+    assert "private local file" in result.stderr
+    assert default_token not in result.output
+    monkeypatch.setenv("ADCTL_TOKEN", other_token)
+    result = runner.invoke(app, common + ["--profile", "other", "profile", "token", "set", "--from-env", "--no-validate"])
+    assert result.exit_code == 0, result.exception
+
+    class Context:
+        def __init__(self, profile=None, interactive=False):
+            self.obj = {
+                "offline": False, "client_config_dir": str(tmp_path), "verbose": False,
+                "url": None, "profile": profile, "interactive": interactive,
+            }
+
+        def find_root(self):
+            return self
+
+    monkeypatch.delenv("ADCTL_TOKEN")
+    url, password, cookie, options = cli.run_online(Context())
+    assert (url, password, cookie, options["token"], options["stored_token"]) == (
+        "http://default.example", None, None, default_token, True,
+    )
+    assert cli.run_online(Context("other"))[3]["token"] == other_token
+    monkeypatch.setenv("ADCTL_TOKEN", "environment-secret")
+    assert cli.run_online(Context())[3]["token"] == "environment-secret"
+    interactive = cli.run_online(Context(interactive=True))
+    assert interactive[3]["token"] is None and not interactive[3]["stored_token"]
+    monkeypatch.delenv("ADCTL_TOKEN")
+    result = runner.invoke(app, common + ["--json", "profile", "list"])
+    assert result.exit_code == 0
+    assert "secret" not in result.output
+    result = runner.invoke(app, common + ["profile", "token", "remove"])
+    assert result.exit_code == 0
+    assert store.token("default") is None
+    assert store.token("other") == other_token
+    monkeypatch.setenv("ADCTL_PASSWORD", "legacy-password")
+    _, password, _, options = cli.run_online(Context())
+    assert password == "legacy-password" and options["token"] is None
+
+
+def test_token_set_requires_explicit_noninteractive_input(tmp_path, monkeypatch):
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    monkeypatch.delenv("ADCTL_TOKEN", raising=False)
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set"])
+    assert isinstance(result.exception, InvalidArgumentError)
+    assert "requires a terminal" in str(result.exception)
+    assert "Token:" not in result.output
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env"])
+    assert isinstance(result.exception, InvalidArgumentError)
+    assert "ADCTL_TOKEN must be set" in str(result.exception)
+
+
+def test_offline_token_set_requires_explicit_unverified_override(tmp_path, monkeypatch):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    candidate = "ad_at_" + "a" * 43
+    monkeypatch.setenv("ADCTL_TOKEN", candidate)
+    args = ["--client-config-dir", str(tmp_path), "--offline", "--json", "profile", "token", "set", "--from-env"]
+    result = CliRunner().invoke(app, args)
+    assert isinstance(result.exception, InvalidArgumentError)
+    assert "--no-validate" in str(result.exception)
+    result = CliRunner().invoke(app, [*args, "--no-validate"])
+    assert result.exit_code == 0, result.exception
+    assert json.loads(result.stdout)["verified"] is False
+    assert "not verified" in result.stderr
+    assert candidate not in result.output
+    assert store.token("default") == candidate
+
+
+def test_token_set_uses_hidden_terminal_prompt(tmp_path, monkeypatch, capsys):
+    from appdaemon.adctl import profiles
+
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    calls = []
+
+    def prompt(label, **kwargs):
+        calls.append((label, kwargs))
+        return "ad_at_" + "a" * 43
+
+    class Context:
+        def __init__(self):
+            self.obj = {
+                "client_config_dir": str(tmp_path), "profile": None, "json": False,
+                "quiet": False, "color": "never", "no_color": True, "offline": False,
+            }
+
+        def find_root(self):
+            return self
+
+    monkeypatch.setattr(cli.typer, "prompt", prompt)
+    cli.profile_token_set(Context(), storage="auto", from_env=False, no_validate=True)
+    assert calls == [("Token", {"hide_input": True, "confirmation_prompt": False, "err": True})]
+    captured = capsys.readouterr()
+    assert "ad_at_" + "a" * 43 not in captured.out + captured.err
+    assert store.token("default") == "ad_at_" + "a" * 43
+
+
+def test_token_set_validates_entered_credential_before_replacement(tmp_path, monkeypatch, capsys):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    store.add("other", "http://other.example")
+    old = "ad_at_" + "a" * 43
+    new = "ad_at_" + "b" * 43
+    store.set_token("other", old, "file")
+    monkeypatch.setenv("ADCTL_TOKEN", "ad_at_" + "c" * 43)
+    monkeypatch.setenv("ADCTL_URL", "http://wrong.example")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli, "secure_password_prompt", lambda *args, **kwargs: new)
+    calls = []
+
+    class Client:
+        async def get_auth_context(self):
+            return {"username": "alice", "auth_method": "access_token", "capabilities": []}
+
+    @asynccontextmanager
+    async def connection(url, password, cookie, options):
+        calls.append((url, password, cookie, options["token"], options["interactive"]))
+        assert store.token("other") == old
+        yield Client()
+
+    monkeypatch.setattr(cli, "stream_connection", connection)
+
+    class Context:
+        def find_root(self):
+            return self
+
+        obj = None
+
+    context = Context()
+    context.obj = {
+        "client_config_dir": str(tmp_path), "profile": "other", "json": True, "quiet": False,
+        "color": "never", "no_color": True, "timeout": 1, "interactive": True, "offline": False, "verbose": False,
+    }
+    cli.profile_token_set(context, storage="file", from_env=False, no_validate=False)
+    assert calls == [("http://other.example", None, None, new, False)]
+    assert store.token("other") == new
+    result = json.loads(capsys.readouterr().out)
+    assert result["verified"] is True
+    assert result["identity"] == {"username": "alice", "auth_method": "access_token", "capabilities": []}
+
+
+@pytest.mark.parametrize("token", ["", "abc", "ad_at_" + "x" * 42, "ad_at_" + "x" * 44, "ad_at_" + "x" * 42 + "!"])
+@pytest.mark.parametrize("no_validate", [False, True])
+def test_token_set_rejects_malformed_credentials_even_offline(tmp_path, monkeypatch, token, no_validate):
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    old = "ad_at_" + "a" * 43
+    store.set_token("default", old, "file")
+    monkeypatch.setenv("ADCTL_TOKEN", token)
+    def unexpected_connection(*args, **kwargs):
+        pytest.fail("Malformed credentials must not be sent")
+
+    monkeypatch.setattr(cli, "StreamClient", unexpected_connection)
+    args = ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env"]
+    result = CliRunner().invoke(app, args + (["--no-validate"] if no_validate else []))
+    assert isinstance(result.exception, InvalidArgumentError)
+    assert "format" in str(result.exception).lower()
+    if token:
+        assert token not in str(result.exception)
+    assert store.token("default") == old
+
+
+@pytest.mark.parametrize("error_type", [cli.AuthenticationError, cli.ConnectionError, cli.StreamTimeoutError])
+def test_token_set_connection_failure_preserves_previous_token(tmp_path, monkeypatch, error_type):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    old, candidate = "ad_at_" + "a" * 43, "ad_at_" + "b" * 43
+    store.set_token("default", old, "file")
+    monkeypatch.setenv("ADCTL_TOKEN", candidate)
+
+    class Client:
+        async def connect(self):
+            raise error_type(f"failure {candidate}")
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "StreamClient", lambda *args, **kwargs: Client())
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env"])
+    assert isinstance(result.exception, error_type)
+    assert candidate not in str(result.exception) + result.output
+    assert "Stored local token" not in result.output
+    assert store.token("default") == old
+
+
+def test_token_set_redacts_cleanup_failure_and_preserves_previous_token(tmp_path, monkeypatch):
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    old, candidate = "ad_at_" + "a" * 43, "ad_at_" + "b" * 43
+    store.set_token("default", old, "file")
+    monkeypatch.setenv("ADCTL_TOKEN", candidate)
+
+    class Client:
+        async def connect(self):
+            pass
+
+        async def get_auth_context(self):
+            return {"username": "alice", "auth_method": "access_token", "capabilities": []}
+
+        async def close(self):
+            raise cli.ConnectionError(f"cleanup failed {candidate}")
+
+    monkeypatch.setattr(cli, "StreamClient", lambda *args, **kwargs: Client())
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env"])
+    assert isinstance(result.exception, cli.ConnectionError)
+    assert candidate not in str(result.exception) + result.output
+    assert store.token("default") == old
+
+
+def test_token_set_rejects_identity_that_contains_credential(tmp_path, monkeypatch):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    candidate = "ad_at_" + "b" * 43
+    monkeypatch.setenv("ADCTL_TOKEN", candidate)
+
+    class Client:
+        async def get_auth_context(self):
+            return {"username": candidate, "auth_method": "access_token", "capabilities": []}
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env"])
+    assert isinstance(result.exception, cli.ProtocolError)
+    assert candidate not in str(result.exception) + result.output
+    assert store.token("default") is None
+
+
+def test_token_set_shows_verified_human_identity(tmp_path, monkeypatch):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    candidate = "ad_at_" + "b" * 43
+    monkeypatch.setenv("ADCTL_TOKEN", candidate)
+
+    class Client:
+        async def get_auth_context(self):
+            return {"username": "alice", "auth_method": "access_token", "capabilities": ["state.read"]}
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "--no-color", "profile", "token", "set", "--from-env"])
+    assert result.exit_code == 0, result.exception
+    assert "alice" in result.stdout
+    assert "access_token" in result.stdout
+    assert "state.read" in result.stdout
+    assert candidate not in result.output
+    assert store.token("default") == candidate
+
+
+def test_token_set_storage_failure_is_not_reported_as_success(tmp_path, monkeypatch):
+    from appdaemon.adctl import profiles
+    from appdaemon.adctl.exceptions import PermissionDeniedError
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    old, candidate = "ad_at_" + "a" * 43, "ad_at_" + "b" * 43
+    store.set_token("default", old, "file")
+    monkeypatch.setenv("ADCTL_TOKEN", candidate)
+
+    class Client:
+        async def get_auth_context(self):
+            return {"username": "alice", "auth_method": "access_token", "capabilities": ["state.read"]}
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    def fail(*args):
+        raise PermissionDeniedError("Cannot write the client credential file")
+
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    monkeypatch.setattr(ProfileStore, "_save_private_file", fail)
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env", "--json"])
+    assert isinstance(result.exception, PermissionDeniedError)
+    assert not result.stdout
+    assert candidate not in str(result.exception) + result.output
+    assert store.token("default") == old
+
+
+def test_token_set_rejects_profile_url_change_during_validation(tmp_path, monkeypatch):
+    from appdaemon.adctl import profiles
+
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://original.example")
+    monkeypatch.setenv("ADCTL_TOKEN", "ad_at_" + "b" * 43)
+
+    class Client:
+        async def get_auth_context(self):
+            store.add("default", "http://different.example")
+            return {"username": "alice", "auth_method": "access_token", "capabilities": []}
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    result = CliRunner().invoke(app, ["--client-config-dir", str(tmp_path), "profile", "token", "set", "--from-env"])
+    assert isinstance(result.exception, InvalidArgumentError)
+    assert "URL changed" in str(result.exception)
+    assert store.token("default") is None
+
+
+def test_rejected_stored_token_does_not_retry_or_leak(monkeypatch):
+    attempts = []
+
+    class Client:
+        async def connect(self):
+            attempts.append("connect")
+            raise cli.AuthenticationError("rejected secret-token")
+
+        async def close(self):
+            attempts.append("close")
+
+    monkeypatch.setattr(cli, "StreamClient", lambda *args, **kwargs: Client())
+
+    async def exercise():
+        options = {"interactive": False, "stored_token": True, "timeout": 1, "token": "secret-token", "verbose": False}
+        with pytest.raises(cli.AuthenticationError, match="Stored profile token was rejected") as error:
+            async with cli.stream_connection("http://localhost:5050", None, None, options):
+                pytest.fail("Rejected token must not connect")
+        assert "secret-token" not in str(error.value)
+
+    asyncio.run(exercise())
+    assert attempts == ["connect", "close"]
+
+
 def test_auth_status_accepts_json_after_subcommand(tmp_path: Path):
     runner = CliRunner()
     result = runner.invoke(

@@ -58,7 +58,7 @@ async def test_hello_version_and_subsequent_requests(authentication):
             "response_type": "hello",
             "response_id": "hello-1",
             "response_success": True,
-            "data": {"version": utils.__version__, "stream_version": 1},
+            "data": {"version": utils.__version__, "stream_version": 1, "features": ["ui_contributions"]},
             "request": {"request_type": "hello", "request_id": "hello-1"},
         }
         assert type(response["data"]["stream_version"]) is int
@@ -133,7 +133,7 @@ async def test_hello_without_request_id_still_returns_data():
         assert await socket.receive_json(timeout=5) == {
             "response_type": "hello",
             "response_success": True,
-            "data": {"version": utils.__version__, "stream_version": 1},
+            "data": {"version": utils.__version__, "stream_version": 1, "features": ["ui_contributions"]},
             "request": {"request_type": "hello"},
         }
 

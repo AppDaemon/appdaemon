@@ -12,5 +12,14 @@ entrypoint = "index.html"
 spa = false
 auth = "public"
 
+[[ui.navigation]]
+id = "example"
+label = "Example"
+icon = "box"
+path = "/"
+group = "Extensions"
+order = 20
+capabilities = ["state.read"]
+
 [metadata]
 documentation = "https://appdaemon.readthedocs.io/"

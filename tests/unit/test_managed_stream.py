@@ -72,6 +72,58 @@ async def message(socket, kind, data=None, request_id="1"):
     return await socket.receive_json(timeout=5)
 
 
+async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp_path):
+    from appdaemon.extensions import ExtensionManager, ExtensionManifest, ExtensionRecord, WebManifest
+
+    async with managed_server(tmp_path) as (auth, stream, client):
+        manager = ExtensionManager.__new__(ExtensionManager)
+        manager.ad = stream.AD
+        web_manifest = WebManifest("/example", "dist")
+        navigation = manager._parse_navigation({"navigation": [
+            {"id": "public", "label": "Public", "group": "Tools", "path": "/", "order": 10},
+            {"id": "state", "label": "State", "group": "Tools", "path": "/state", "order": 20, "capabilities": ["state.read"]},
+            {"id": "both", "label": "Both", "group": "Tools", "path": "/both", "order": 30, "capabilities": ["state.read", "logs.read"]},
+        ]}, "example", web_manifest)
+        manifest = ExtensionManifest(id="example", manifest_version=1, web=web_manifest, navigation=navigation)
+        manager.records = {"example": ExtensionRecord(id="example", name="Example", version="1", status="active", manifest=manifest)}
+        stream.AD.extensions = manager
+
+        await auth.bootstrap_administrator("user", "a long test password")
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability("readers", "state.read")
+        await auth.assign_group_capability("readers", "logs.read")
+        await auth.add_user_to_group("reader", "readers")
+        _, reader_token = await auth.create_access_token("reader", "read", capabilities={"state.read", "logs.read"})
+        _, admin_token = await auth.create_access_token("user", "limited", capabilities={"state.read"})
+
+        async with client.ws_connect("/stream") as socket:
+            denied = await message(socket, "get_ui_contributions")
+            assert not denied["response_success"] and denied["error_code"] == "unauthorized"
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "reader", "token": reader_token})
+            assert "ui_contributions" in hello["data"]["features"]
+            result = await message(socket, "get_ui_contributions")
+            assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state", "example:both"]
+            await auth.remove_group_capability("readers", "logs.read")
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "reader", "token": reader_token}))["response_success"]
+            result = await message(socket, "get_ui_contributions")
+            assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state"]
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "scoped administrator", "token": admin_token}))["response_success"]
+            result = await message(socket, "get_ui_contributions")
+            assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state"]
+        await http_login(client)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "administrator"}))["response_success"]
+            result = await message(socket, "get_ui_contributions")
+            assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state", "example:both"]
+            manager.records["example"].status = "disabled"
+            assert (await message(socket, "get_ui_contributions"))["data"] == {"navigation": []}
+
+
 async def test_unauthenticated_connections_are_bounded_and_expire(tmp_path):
     async with managed_server(tmp_path, max_connections=1, handshake_timeout=0.2) as (_, stream, client):
         async with client.ws_connect("/stream") as first:

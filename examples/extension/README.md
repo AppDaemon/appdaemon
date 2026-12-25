@@ -20,6 +20,9 @@ extensions:
 ```
 
 Open `/example` and use the JSON endpoint at `/example/api/status`.
+The manifest also contributes an Example navigation link, discoverable through
+the stream by authenticated users with `state.read`. The link's visibility does
+not restrict access to the public example page or its endpoints.
 
 ## Development
 

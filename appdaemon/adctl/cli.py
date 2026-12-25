@@ -33,6 +33,7 @@ from appdaemon.stream_client import (
 )
 from appdaemon.version import __version__
 from appdaemon.auth import AuthConfigurationError, AuthManager, CredentialSafetyError, PasswordPolicyError
+from appdaemon.http_auth import _TOKEN_PATTERN
 from appdaemon.models.config.appdaemon import AuthConfig
 from appdaemon.models.config import MainConfig
 from appdaemon.models.config.misc import StorageConfig
@@ -140,6 +141,13 @@ profile_app = typer.Typer(
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
+profile_token_app = typer.Typer(
+    name="token",
+    help="Store or remove a local profile token; server tokens are not revoked.",
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
+profile_app.add_typer(profile_token_app)
 state_app = typer.Typer(
     name="state",
     help="Inspect AppDaemon state.",
@@ -178,7 +186,7 @@ def global_options(
     color: str = typer.Option("auto", "--color", help="Color mode: auto, always, or never."),
     no_color: bool = typer.Option(False, "--no-color", help="Disable ANSI color output."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Confirm destructive operations."),
-    interactive: bool = typer.Option(False, "--interactive", help="Prompt for a managed username and password."),
+    interactive: bool = typer.Option(False, "--interactive", help="Use a temporary managed login instead of any token."),
     version: bool = typer.Option(False, "--version", callback=_show_version, is_eager=True, help="Show the local version and exit."),
 ) -> None:
     if color not in {"auto", "always", "never"}:
@@ -264,9 +272,13 @@ def run_online(ctx: typer.Context) -> tuple[str, str | None, str | None, dict]:
     store = profile_store(options)
     diagnostic(options, "Resolving online connection settings")
     server_url, selected_profile = store.resolve(url=options["url"], profile=options["profile"])
-    token = os.getenv("ADCTL_TOKEN")
-    if options["interactive"] and token is not None:
-        raise InvalidArgumentError("--interactive cannot be combined with ADCTL_TOKEN")
+    token = None
+    options["stored_token"] = False
+    if not options["interactive"]:
+        token = os.getenv("ADCTL_TOKEN")
+        if token is None:
+            token = store.token(selected_profile)
+            options["stored_token"] = token is not None
     options["token"] = token
     password = store.password(selected_profile) if token is None and not options["interactive"] else None
     cookie = os.getenv("ADCTL_COOKIE") if token is None and not options["interactive"] else None
@@ -410,7 +422,12 @@ async def stream_connection(
     )
     diagnostic(options, "Connecting to AppDaemon Stream API")
     try:
-        await client.connect()
+        try:
+            await client.connect()
+        except AuthenticationError:
+            if options.get("stored_token"):
+                raise AuthenticationError("Stored profile token was rejected; replace or remove it, or use --interactive") from None
+            raise
         diagnostic(options, "Connected to AppDaemon Stream API")
         yield client
     except StreamClientError as error:
@@ -552,7 +569,7 @@ def profile_use(ctx: typer.Context, name: str) -> None:
 
 @profile_app.command("remove")
 def profile_remove(ctx: typer.Context, name: str) -> None:
-    """Remove a local connection profile."""
+    """Remove a profile and its local credentials, without revoking server tokens."""
     options = ctx.find_root().obj
     profile_store(options).remove(name)
     if options["json"]:
@@ -560,6 +577,113 @@ def profile_remove(ctx: typer.Context, name: str) -> None:
     elif not options["quiet"]:
         output = console(options["color"], options["no_color"])
         output.print(Text("Removed profile ", style="green") + safe_text(name, style="cyan"))
+
+
+def selected_credential_profile(options: dict, store: ProfileStore) -> tuple[str, str]:
+    data = store.load()
+    name = options["profile"] or os.getenv("ADCTL_PROFILE") or data["default"]
+    if name is None:
+        raise InvalidArgumentError("No profile selected; create a profile or pass --profile")
+    if name not in data["profiles"]:
+        raise ResourceNotFoundError("Connection profile does not exist")
+    return name, data["profiles"][name]["url"]
+
+
+async def validate_profile_token(server_url: str, token: str, options: dict) -> dict:
+    validation_options = {**options, "token": token, "interactive": False, "stored_token": False}
+    try:
+        async with stream_connection(server_url, None, None, validation_options) as client:
+            identity = await client.get_auth_context()
+    except AuthenticationError:
+        raise AuthenticationError("Token authentication failed: the credential was rejected or expired") from None
+    except StreamClientError as error:
+        redacted = redact_stream_error(error, token)
+        if redacted is error:
+            raise
+        raise redacted from None
+    username = identity.get("username")
+    method = identity.get("auth_method")
+    capabilities = identity.get("capabilities")
+    if (
+        not isinstance(username, str)
+        or not username
+        or method != "access_token"
+        or not isinstance(capabilities, list)
+        or not all(isinstance(capability, str) for capability in capabilities)
+        or any(token in value for value in [username, *capabilities])
+    ):
+        raise ProtocolError("Server returned invalid token identity information")
+    return {"username": username, "auth_method": method, "capabilities": capabilities}
+
+
+@profile_token_app.command("set")
+def profile_token_set(
+    ctx: typer.Context,
+    storage: str = typer.Option("auto", "--storage", help="Storage backend: auto, keyring, or file."),
+    from_env: bool = typer.Option(False, "--from-env", help="Read ADCTL_TOKEN instead of prompting (for scripts)."),
+    no_validate: bool = typer.Option(False, "--no-validate", help="Skip server authentication; still check token format."),
+) -> None:
+    """Store or replace the selected profile's token; input is never echoed.
+
+    With no --profile, uses ADCTL_PROFILE or the configured default profile.
+    Auto prefers a supported OS keyring; otherwise it uses a private local file.
+    Use --storage file if an installed keyring is unavailable or locked.
+    By default, authenticate the new token at the profile URL and show its
+    username, authentication method, and effective capabilities. URL and
+    credential overrides do not affect this check. --no-validate stores an
+    unverified token for offline provisioning, but still checks its format.
+    A failed validation leaves any previous token unchanged.
+    This command never creates or revokes a server token.
+    """
+    options = ctx.find_root().obj
+    store = profile_store(options)
+    name, server_url = selected_credential_profile(options, store)
+    if storage not in {"auto", "file", "keyring"}:
+        raise InvalidArgumentError("Token storage must be auto, file, or keyring")
+    if options["offline"] and not no_validate:
+        raise InvalidArgumentError("Token validation requires an online connection; use --no-validate to store it unverified")
+    if from_env:
+        token = os.getenv("ADCTL_TOKEN")
+        if token is None:
+            raise InvalidArgumentError("ADCTL_TOKEN must be set when using --from-env")
+    else:
+        if not sys.stdin.isatty():
+            raise InvalidArgumentError("Token entry requires a terminal; use --from-env for non-interactive execution")
+        token = secure_password_prompt("Token")
+    if _TOKEN_PATTERN.fullmatch(token) is None:
+        raise InvalidArgumentError("Invalid access token format")
+    identity = None if no_validate else asyncio.run(validate_profile_token(server_url, token, options))
+    backend = store.set_token(name, token, storage, expected_url=server_url)
+    if backend == "file":
+        typer.echo("Token stored in a private local file, not the OS keyring.", err=True)
+    if no_validate:
+        typer.echo("Warning: token was not verified against the server.", err=True)
+    if options["json"]:
+        result = {"profile": name, "storage": backend, "verified": identity is not None}
+        if identity is not None:
+            result["identity"] = identity
+        print_json(result)
+    elif not options["quiet"]:
+        output = console(options["color"], options["no_color"])
+        output.print(Text("Stored local token for ", style="green") + safe_text(name, style="cyan"))
+        if identity is not None:
+            _print_label_value(options, "Username: ", identity["username"])
+            _print_label_value(options, "Authentication: ", identity["auth_method"])
+            _print_label_value(options, "Capabilities: ", ", ".join(identity["capabilities"]))
+
+
+@profile_token_app.command("remove")
+def profile_token_remove(ctx: typer.Context) -> None:
+    """Remove the selected profile's local token without revoking it on the server."""
+    options = ctx.find_root().obj
+    store = profile_store(options)
+    name, _ = selected_credential_profile(options, store)
+    removed = store.remove_token(name)
+    if options["json"]:
+        print_json({"profile": name, "removed": removed})
+    elif not options["quiet"]:
+        message = "Removed local token for " if removed else "No local token for "
+        console(options["color"], options["no_color"]).print(Text(message, style="green") + safe_text(name, style="cyan"))
 
 
 @state_app.command("list")

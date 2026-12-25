@@ -180,3 +180,176 @@ def test_credential_file_must_be_private_and_is_not_silently_ignored(tmp_path: P
     store.secrets_file.write_text("password = [\n", encoding="utf-8")
     with pytest.raises(InvalidArgumentError, match="Malformed client credential file"):
         store.password()
+
+
+def test_profile_tokens_are_persistent_isolated_and_cleaned_up(tmp_path, monkeypatch):
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://default.example")
+    store.add("password", "http://other.example")
+    store.secrets_file.write_text('password = "legacy"\n[default]\npassword = "profile-password"\n')
+    store.secrets_file.chmod(0o600)
+    assert store.set_token("default", "first") == "file"
+    assert store.set_token("password", "other") == "file"
+    assert stat.S_IMODE(store.tokens_file.stat().st_mode) == 0o600
+    assert ProfileStore(tmp_path).token("default") == "first"
+    assert store.token("password") == "other"
+    store.add("default", "http://default.example")
+    with pytest.raises(InvalidArgumentError, match="Remove the local token"):
+        store.add("default", "http://different.example")
+    assert store.resolve() == ("http://default.example", "default")
+    assert store.password("default") == "profile-password"
+    assert store.set_token("default", "replacement") == "file"
+    assert store.token("default") == "replacement"
+    assert store.remove_token("default") is True
+    assert store.remove_token("default") is False
+    assert store.token("default") is None
+    assert store.password("default") == "profile-password"
+    store.set_token("default", "again")
+    store.remove("default")
+    assert store.token("default") is None
+    assert store.password() == "legacy"
+    assert store.token("password") == "other"
+    assert "profile-password" not in store.secrets_file.read_text()
+
+
+def test_token_file_rejects_insecure_permissions_and_symlinks(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits and symlinks are required")
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    store.set_token("default", "secret")
+    store.tokens_file.chmod(0o644)
+    with pytest.raises(PermissionDeniedError):
+        store.token("default")
+    store.tokens_file.unlink()
+    store.tokens_file.symlink_to(store.config_file)
+    with pytest.raises(InvalidArgumentError):
+        store.token("default")
+
+
+def test_token_storage_rejects_writable_directory(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX permission bits are required")
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    tmp_path.chmod(0o777)
+    with pytest.raises(PermissionDeniedError, match="directory"):
+        store.set_token("default", "secret")
+    assert not store.tokens_file.exists()
+
+
+def test_concurrent_profile_token_updates(tmp_path, monkeypatch):
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    store = ProfileStore(tmp_path)
+    for name in ("one", "two", "three"):
+        store.add(name, f"http://{name}.example")
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        list(executor.map(lambda name: ProfileStore(tmp_path).set_token(name, name), ("one", "two", "three")))
+    assert [store.token(name) for name in ("one", "two", "three")] == ["one", "two", "three"]
+
+
+def test_keyring_storage_and_unavailability_fail_closed(tmp_path, monkeypatch):
+    class KeyringError(Exception):
+        pass
+
+    values = {}
+    fake = types.SimpleNamespace(
+        errors=types.SimpleNamespace(KeyringError=KeyringError),
+        get_password=lambda service, name: values.get((service, name)),
+        set_password=lambda service, name, token: values.__setitem__((service, name), token),
+        delete_password=lambda service, name: values.pop((service, name)),
+    )
+    monkeypatch.setattr(profiles, "_keyring", lambda: fake)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    assert store.set_token("default", "keyring-secret") == "keyring"
+    assert "keyring-secret" not in store.tokens_file.read_text()
+    assert store.token("default") == "keyring-secret"
+    store.set_token("default", "replacement")
+    assert store.token("default") == "replacement"
+    with pytest.raises(InvalidArgumentError, match="Remove the local token"):
+        store.set_token("default", "replacement", "file")
+    monkeypatch.setattr(profiles, "_keyring", lambda: None)
+    with pytest.raises(InvalidArgumentError, match="keyring is unavailable"):
+        store.token("default")
+    with pytest.raises(InvalidArgumentError, match="keyring is unavailable"):
+        store.remove("default")
+    assert "default" in store.load()["profiles"]
+    monkeypatch.setattr(profiles, "_keyring", lambda: fake)
+    store.remove("default")
+    assert not values
+
+
+def test_missing_keyring_entry_does_not_fall_back(tmp_path, monkeypatch):
+    fake = types.SimpleNamespace(
+        errors=types.SimpleNamespace(KeyringError=Exception),
+        get_password=lambda service, name: None,
+    )
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    store.tokens_file.write_text('[default]\nbackend = "keyring"\n')
+    store.tokens_file.chmod(0o600)
+    monkeypatch.setattr(profiles, "_keyring", lambda: fake)
+    with pytest.raises(InvalidArgumentError, match="missing from the OS keyring"):
+        store.token("default")
+    assert store.remove_token("default")
+    assert store.token("default") is None
+
+
+def test_keyring_entry_is_removed_if_metadata_save_fails(tmp_path, monkeypatch):
+    class KeyringError(Exception):
+        pass
+
+    values = {}
+    fake = types.SimpleNamespace(
+        errors=types.SimpleNamespace(KeyringError=KeyringError),
+        set_password=lambda service, name, token: values.__setitem__((service, name), token),
+        delete_password=lambda service, name: values.pop((service, name)),
+    )
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    monkeypatch.setattr(profiles, "_keyring", lambda: fake)
+
+    def fail(*args):
+        raise PermissionDeniedError("Cannot write")
+
+    monkeypatch.setattr(store, "_save_private_file", fail)
+    with pytest.raises(PermissionDeniedError):
+        store.set_token("default", "secret")
+    assert not values
+
+
+def test_keyring_failure_does_not_fall_back_or_expose_error(tmp_path, monkeypatch):
+    class KeyringError(Exception):
+        pass
+
+    def fail(*args):
+        raise KeyringError("secret-in-backend-error")
+
+    fake = types.SimpleNamespace(errors=types.SimpleNamespace(KeyringError=KeyringError), set_password=fail)
+    monkeypatch.setattr(profiles, "_keyring", lambda: fake)
+    store = ProfileStore(tmp_path)
+    store.add("default", "http://localhost:5050")
+    with pytest.raises(InvalidArgumentError) as error:
+        store.set_token("default", "secret-in-backend-error")
+    assert "secret-in-backend-error" not in str(error.value)
+    assert not store.tokens_file.exists()
+
+
+def test_keyring_selection_rejects_non_os_backends(monkeypatch):
+    class KeyringError(Exception):
+        pass
+
+    backend_type = type("Backend", (), {"priority": 1, "__module__": "keyring.backends.SecretService"})
+    backend = backend_type()
+    fake = types.SimpleNamespace(
+        errors=types.SimpleNamespace(KeyringError=KeyringError),
+        get_keyring=lambda: backend,
+    )
+    monkeypatch.setattr(profiles.importlib, "import_module", lambda name: fake)
+    assert profiles._keyring() is fake
+    backend_type.__module__ = "keyrings.alt.file"
+    assert profiles._keyring() is None

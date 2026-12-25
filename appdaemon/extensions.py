@@ -46,6 +46,17 @@ class WebManifest:
     auth: Literal["public", "appdaemon"] = "public"
 
 
+@dataclass(frozen=True)
+class NavigationContribution:
+    id: str
+    label: str
+    path: str
+    group: str
+    order: int
+    icon: str | None = None
+    capabilities: frozenset[str] = frozenset()
+
+
 @dataclass
 class ExtensionManifest:
     id: str
@@ -55,6 +66,7 @@ class ExtensionManifest:
     compatible_appdaemon: str | None = None
     web: WebManifest | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    navigation: tuple[NavigationContribution, ...] = ()
 
 
 @dataclass
@@ -308,6 +320,7 @@ class ExtensionManager:
             compatible_appdaemon=extension.get("compatible_appdaemon"),
             web=web_manifest,
             metadata=raw.get("metadata", {}) if isinstance(raw.get("metadata", {}), dict) else {},
+            navigation=self._parse_navigation(raw.get("ui"), extension_id, web_manifest),
         )
 
         record = ExtensionRecord(
@@ -341,6 +354,81 @@ class ExtensionManager:
         else:
             self.logger.debug("Validated manifest for AppDaemon extension %s", extension_id)
         return record
+
+    def _parse_navigation(
+        self, ui: Any, extension_id: str, web: WebManifest | None
+    ) -> tuple[NavigationContribution, ...]:
+        if ui is None:
+            return ()
+        if not isinstance(ui, dict) or set(ui) - {"navigation"}:
+            raise ValueError("Manifest [ui] contains unsupported contribution types")
+        entries = ui.get("navigation", [])
+        if not isinstance(entries, list):
+            raise ValueError("Manifest ui.navigation must be an array of tables")
+        if not entries:
+            return ()
+        if web is None or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", extension_id):
+            raise ValueError("Navigation requires a web root and a valid extension id")
+        if not self._safe_navigation_path(web.path, absolute=True):
+            raise ValueError("Navigation web root contains unsafe path segments")
+        registered = {item["id"] for item in self.ad.auth.list_capabilities()}
+        result: list[NavigationContribution] = []
+        seen: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) - {"id", "label", "icon", "path", "group", "order", "capabilities"}:
+                raise ValueError("Invalid navigation contribution fields")
+            item_id, label, icon = entry.get("id"), entry.get("label"), entry.get("icon")
+            path, group, order = entry.get("path"), entry.get("group"), entry.get("order", 0)
+            required = entry.get("capabilities", [])
+            if not isinstance(item_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", item_id) or item_id in seen:
+                raise ValueError("Invalid or duplicate navigation id")
+            if not all(
+                isinstance(value, str) and 0 < len(value) <= 80 and value.strip() == value
+                and not any(ord(ch) < 32 or ord(ch) == 127 or ch in "<>&" for ch in value)
+                for value in (label, group)
+            ):
+                raise ValueError("Invalid navigation label or group")
+            if icon is not None and (not isinstance(icon, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", icon)):
+                raise ValueError("Invalid navigation icon")
+            if not isinstance(path, str) or not self._safe_navigation_path(path):
+                raise ValueError("Invalid navigation destination")
+            if isinstance(order, bool) or not isinstance(order, int) or not -100000 <= order <= 100000:
+                raise ValueError("Invalid navigation order")
+            if not isinstance(required, list) or not all(isinstance(cap, str) and cap in registered for cap in required) or len(set(required)) != len(required):
+                raise ValueError("Invalid navigation capabilities")
+            seen.add(item_id)
+            result.append(NavigationContribution(item_id, label, path, group, order, icon, frozenset(required)))
+        return tuple(result)
+
+    @staticmethod
+    def _safe_navigation_path(path: str, *, absolute: bool = False) -> bool:
+        if not path or (absolute and not path.startswith("/")) or "//" in path:
+            return False
+        parts = path.strip("/").split("/")
+        if path == "/":
+            return not absolute
+        return all(part not in ("", ".", "..") and re.fullmatch(r"[A-Za-z0-9._~-]+", part) for part in parts)
+
+    def ui_navigation(self, capabilities: frozenset[str]) -> list[dict[str, Any]]:
+        contributions: list[dict[str, Any]] = []
+        for record in self.records.values():
+            manifest = record.manifest
+            if record.status != "active" or manifest is None or manifest.web is None:
+                continue
+            for item in manifest.navigation:
+                if not item.capabilities <= capabilities:
+                    continue
+                contribution = {
+                    "id": f"{record.id}:{item.id}",
+                    "label": item.label,
+                    "path": f"{manifest.web.path.rstrip('/')}/{item.path.lstrip('/')}",
+                    "group": item.group,
+                    "order": item.order,
+                }
+                if item.icon is not None:
+                    contribution["icon"] = item.icon
+                contributions.append(contribution)
+        return sorted(contributions, key=lambda item: (item["group"], item["order"], item["id"]))
 
     def _locate_manifest(self, ep: EntryPoint) -> Path | None:
         module_name = ep.module if getattr(ep, "module", None) else ep.value.split(":", 1)[0]
@@ -745,6 +833,8 @@ class ExtensionManager:
                     return await _handler(request)
 
                 handler = active_only
+                if index < len(static_routes) and record.manifest and record.manifest.web and record.manifest.web.auth == "public":
+                    setattr(handler, "__public_static_route__", True)
                 if index >= len(static_routes):
                     gated_handler = handler
 

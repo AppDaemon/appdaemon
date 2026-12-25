@@ -83,13 +83,16 @@ class ManagedHTTPAuth:
         if getattr(handler, "__managed_auth_flow__", False):
             return await handler(request)
         if request.path != "/stream":
-            context = await self.authenticate(request)
-            if context is None and ("Authorization" in request.headers or SESSION_COOKIE in request.cookies):
-                return self._response({"error": "Unauthorized"}, 401)
             route = request.match_info.route
             resource = getattr(route, "resource", None)
             public_static = isinstance(resource, StaticResource) and resource.canonical in self.public_static_paths
-            if not (getattr(handler, "__external_authorization_handled__", False) or isinstance(route, SystemRoute) or public_static):
+            if public_static or getattr(handler, "__public_static_route__", False):
+                request[MANAGED_AUTH_KEY] = True
+                return await handler(request)
+            context = await self.authenticate(request)
+            if context is None and ("Authorization" in request.headers or SESSION_COOKIE in request.cookies):
+                return self._response({"error": "Unauthorized"}, 401)
+            if not (getattr(handler, "__external_authorization_handled__", False) or isinstance(route, SystemRoute)):
                 try:
                     await authorize(
                         self.auth,

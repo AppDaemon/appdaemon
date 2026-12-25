@@ -326,6 +326,161 @@ def test_manifest_validation_rejects_directory_traversal(tmp_path):
         manager._validate_manifest(record)
 
 
+def test_navigation_validation_and_active_filtering(tmp_path):
+    from types import SimpleNamespace
+
+    from appdaemon.extensions import ExtensionManifest, WebManifest
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=lambda: [{"id": "state.read"}, {"id": "logs.read"}])
+    manager = make_manager(ad, [])
+    web_manifest = WebManifest("/example", "dist")
+    ui = {"navigation": [
+        {"id": "second", "label": "Second", "group": "Tools", "path": "/deep", "order": 20, "capabilities": ["state.read", "logs.read"]},
+        {"id": "first", "label": "First", "group": "Tools", "path": "/", "order": 10, "icon": "box"},
+    ]}
+    navigation = manager._parse_navigation(ui, "example", web_manifest)
+    manifest = ExtensionManifest(id="example", manifest_version=1, web=web_manifest, navigation=navigation)
+    manager.records = {
+        "example": ExtensionRecord(id="example", name="Example", version="1", status="active", manifest=manifest),
+        "disabled": ExtensionRecord(id="disabled", name="Disabled", version="1", status="disabled", manifest=manifest),
+        "failed": ExtensionRecord(id="failed", name="Failed", version="1", status="failed", manifest=manifest),
+        "discovered": ExtensionRecord(id="discovered", name="Pending", version="1", status="discovered", manifest=manifest),
+    }
+    assert manager._parse_navigation(None, "example", web_manifest) == ()
+    assert manager.ui_navigation(frozenset({"state.read"})) == [
+        {"id": "example:first", "label": "First", "group": "Tools", "path": "/example/", "order": 10, "icon": "box"}
+    ]
+    assert [item["id"] for item in manager.ui_navigation(frozenset({"state.read", "logs.read"}))] == [
+        "example:first", "example:second"
+    ]
+    manager.records["example"].status = "disabled"
+    assert manager.ui_navigation(frozenset({"state.read", "logs.read"})) == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"path": "../elsewhere"}, {"path": "/../elsewhere"}, {"path": "//other.example/"},
+    {"path": "https://other.example/"}, {"path": "/%2e%2e/secret"}, {"path": "/a?b=c"},
+    {"path": "/a//b"}, {"id": "../bad"}, {"label": "<script>"}, {"group": "bad\nname"},
+    {"icon": "<svg>"}, {"order": True}, {"capabilities": ["unknown"]},
+    {"capabilities": ["state.read", "state.read"]}, {"html": "<script>"},
+])
+def test_navigation_rejects_invalid_metadata(tmp_path, changes):
+    from types import SimpleNamespace
+
+    from appdaemon.extensions import WebManifest
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=lambda: [{"id": "state.read"}])
+    manager = make_manager(ad, [])
+    item = {"id": "view", "label": "View", "group": "Tools", "path": "/"}
+    item.update(changes)
+    with pytest.raises(ValueError):
+        manager._parse_navigation({"navigation": [item]}, "example", WebManifest("/example", "dist"))
+
+
+def test_navigation_requires_web_root_and_unique_ids(tmp_path):
+    from types import SimpleNamespace
+
+    from appdaemon.extensions import WebManifest
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=list)
+    manager = make_manager(ad, [])
+    item = {"id": "view", "label": "View", "group": "Tools", "path": "/"}
+    with pytest.raises(ValueError):
+        manager._parse_navigation({"navigation": [item]}, "example", None)
+    with pytest.raises(ValueError):
+        manager._parse_navigation({"navigation": [item, item]}, "example", WebManifest("/example", "dist"))
+    with pytest.raises(ValueError):
+        manager._parse_navigation({"navigation": [item]}, "example", WebManifest("/example/../other", "dist"))
+
+
+@pytest.mark.asyncio
+async def test_public_static_routes_ignore_invalid_credentials_but_protected_routes_do_not(tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    from appdaemon.auth import AuthManager, AuthSession
+    from appdaemon.extensions import ExtensionManifest, WebManifest
+    from appdaemon.http import AUTH_CONTEXT_KEY
+    from appdaemon.http_auth import ManagedHTTPAuth
+    from appdaemon.storage import Storage
+    from sqlalchemy import update
+
+    ad = fake_ad(tmp_path)
+    ad.storage = Storage(tmp_path)
+    await ad.storage.initialize()
+    ad.auth = AuthManager(ad.storage)
+    await ad.auth.initialize()
+    await ad.auth.bootstrap_administrator("admin", "first long password")
+    _, valid = await ad.auth.login("admin", "first long password")
+    _, revoked = await ad.auth.login("admin", "first long password")
+    expired_context, expired = await ad.auth.login("admin", "first long password")
+    await ad.auth.revoke_session_credential(revoked)
+    async with ad.storage.session() as session:
+        await session.execute(update(AuthSession).where(AuthSession.id == expired_context.credential_id).values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        await session.commit()
+    _, token = await ad.auth.create_access_token("admin", "scoped", capabilities={"state.read"})
+
+    auth = ManagedHTTPAuth(ad.auth)
+    ad.http.app = web.Application(middlewares=[auth.middleware])
+    ad.http.is_authorized = lambda request: __import__("asyncio").sleep(0, result=request.get(AUTH_CONTEXT_KEY) is not None)
+    ad.http.app.router.add_get("/api/appdaemon/auth/csrf", auth.csrf)
+    ad.http.app.router.add_post("/api/appdaemon/auth/login", auth.login)
+    ad.http.app.router.add_get("/api/appdaemon/auth/me", auth.identity)
+    ad.http.app.router.add_get("/core", lambda request: web.Response(text="protected"))
+    assets = tmp_path / "dist"
+    assets.mkdir()
+    (assets / "index.html").write_text("public shell", encoding="utf-8")
+    record = ExtensionRecord(
+        id="example", name="Example", version="1", status="active", package_root=tmp_path,
+        manifest=ExtensionManifest(id="example", manifest_version=1, web=WebManifest("/example", "dist", auth="public")),
+    )
+    private = ExtensionRecord(
+        id="private", name="Private", version="1", status="active", package_root=tmp_path,
+        manifest=ExtensionManifest(id="private", manifest_version=1, web=WebManifest("/private", "dist", auth="appdaemon")),
+    )
+    manager = make_manager(ad, [])
+
+    async def endpoint(request):
+        return web.Response(text="protected extension")
+
+    manager._commit_static_and_http_routes(
+        record, manager._validate_static_route(record),
+        [PendingHTTPRoute("GET", "/example/api/status", endpoint, "appdaemon")],
+    )
+    manager._commit_static_and_http_routes(private, manager._validate_static_route(private), [])
+    async with TestClient(TestServer(ad.http.app)) as client:
+        for headers, expected in [
+            ({}, 401),
+            ({"Cookie": f"ad_session={valid}"}, 200),
+            ({"Cookie": f"ad_session={expired}"}, 401),
+            ({"Cookie": f"ad_session={revoked}"}, 401),
+            ({"Cookie": "ad_session=malformed"}, 401),
+            ({"Cookie": f"ad_session={valid}", "Authorization": "Bearer malformed"}, 401),
+            ({"Cookie": "ad_session=malformed", "Authorization": f"Bearer {token}"}, 403),
+        ]:
+            assert (await client.get("/example/", headers=headers)).status == 200
+            assert (await client.get("/example/api/status", headers=headers)).status == expected
+            assert (await client.get("/private/", headers=headers)).status == (200 if expected in (200, 403) else 401)
+
+        assert (await client.get("/core", headers={"Cookie": "ad_session=malformed"})).status == 401
+        csrf = await client.get("/api/appdaemon/auth/csrf", headers={"Cookie": "ad_session=malformed"})
+        csrf_token = (await csrf.json())["csrf_token"]
+        assert csrf.status == 200
+        origin = str(client.make_url("/")).rstrip("/")
+        login = await client.post(
+            "/api/appdaemon/auth/login",
+            headers={"Origin": origin, "Cookie": f"ad_session=malformed; ad_csrf={csrf_token}", "X-CSRF-Token": csrf_token},
+            json={"username": "admin", "password": "first long password"},
+        )
+        assert login.status == 200
+        assert (await client.get("/api/appdaemon/auth/me", cookies={"ad_session": login.cookies["ad_session"].value})).status == 200
+        assert (await client.post("/api/appdaemon/auth/login", headers={"Cookie": "ad_session=malformed"}, json={"username": "admin", "password": "first long password"})).status == 403
+    await ad.auth.dispose()
+    await ad.storage.dispose()
+
+
 def test_extension_context_requires_explicit_endpoint_auth(tmp_path):
     ad = fake_ad(tmp_path)
     ad.loop = __import__("asyncio").new_event_loop()

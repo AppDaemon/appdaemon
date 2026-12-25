@@ -419,9 +419,11 @@ async def test_runtime_reloads_persisted_capabilities_after_restart(tmp_path: Pa
     await auth.assign_group_capability("readers", "state.read")
     await auth.add_user_to_group("admin", "readers")
     _, credential = await auth.create_access_token("admin", "token", capabilities={"state.read"})
+    await auth.remove_user_from_group("admin", "readers")
     before = await auth.validate_access_token(credential)
     session, session_credential = await auth.login("admin", "x" * 15)
     assert before is not None and before.current_validator is not None
+    assert before.effective_capabilities == {"state.read"}
     await auth.dispose()
     assert await before.current_validator() is None
 

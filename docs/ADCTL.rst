@@ -34,8 +34,8 @@ Each invocation uses the normal HTTP login and same-origin WebSocket session,
 then logs out; credentials are not stored. Use HTTPS on untrusted networks and
 configure trusted proxies as described in :doc:`CONFIGURE`. Normal login rate
 limits apply, including successful attempts; frequent scripted invocations can
-receive HTTP 429. Existing legacy credentials and ``ADCTL_TOKEN`` continue to
-work for operations they authorize, but neither grants management access.
+receive HTTP 429. Existing legacy credentials and managed access tokens continue
+to work for operations they authorize, but neither grants management access.
 The client checks the managed login endpoint before prompting. When discovery
 identifies an older server without identity discovery or an AppDaemon 5
 server using legacy mode, it reports that management is unavailable and
@@ -99,7 +99,8 @@ securely. ``--json`` makes the result suitable for deliberate capture and
 ``--quiet`` is rejected for creation. Inspection never reveals the
 credential. If the creation response is lost, inspect the token list, revoke
 the unknown token and create a replacement. Credentials are not saved to
-configuration. A server error can also occur after a mutation commits; treat
+configuration automatically. Store it explicitly with ``profile token set`` if
+desired. A server error can also occur after a mutation commits; treat
 an unsuccessful creation response as potentially ambiguous and inspect
 before attempting another creation.
 
@@ -197,9 +198,97 @@ AppDaemon configuration directory. Use ``--client-config-dir`` to override
 that location. This is separate from ``--config-dir``, which selects the local
 AppDaemon server configuration directory for future offline operations.
 
-Profile files contain URLs and profile metadata, not credentials. The optional
-``adctl-secrets.toml`` file in the same client configuration directory can
-contain a default password and profile-specific passwords:
+For a fresh-shell setup, install a release containing ``adctl`` with pipx and
+ensure its executable directory is on your shell's PATH (restart the shell
+after ``pipx ensurepath`` if requested):
+
+.. code-block:: console
+
+   pipx install appdaemon
+   pipx ensurepath
+   adctl profile add default --url https://appdaemon.example
+   adctl profile use default
+   adctl --interactive auth token create adctl
+   adctl profile token set
+   # Paste the token at the hidden prompt; it is not saved in shell history.
+   adctl auth whoami
+
+The token is shown only once by the creation command. Assign capabilities with
+``--capability`` at creation as needed, subject to the server's authorization
+rules. Without capabilities, the token can authenticate for ``auth whoami``
+but cannot perform capability-protected operations.
+``adctl auth user list`` and other management commands require an
+interactive administrator session; the server deliberately rejects access
+tokens for these operations, even tokens with ``auth.manage``:
+
+.. code-block:: console
+
+   adctl --interactive auth user list
+
+The first profile added is automatically selected as the default. ``profile
+use`` can select another existing profile, and ``--profile NAME`` overrides
+that selection. Manage each profile's local token independently:
+
+.. code-block:: console
+
+   adctl --profile other profile token set
+   adctl profile token set                 # replace the default profile's token
+   adctl profile token remove              # remove only the local copy
+   adctl --profile other profile token remove
+
+By default, ``profile token set`` checks the token's format, connects to the
+selected profile's URL and authenticates the new token before storing it.
+It displays the verified username, authentication method and effective
+capabilities. No operational capabilities are needed for validation, so an
+identity-only token is accepted. Validation uses the entered token, not an
+existing profile credential, ``ADCTL_TOKEN`` override, or ``--interactive``
+session. It uses the profile URL even if ``--url`` or ``ADCTL_URL`` is set.
+If validation fails, the existing local token is unchanged.
+
+When the server is unavailable, explicitly skip the online check:
+
+.. code-block:: console
+
+   adctl profile token set --no-validate
+   adctl --profile other profile token set --from-env --no-validate
+
+The token's format is still checked, and the command warns that the stored
+token has not been verified. JSON output includes ``verified`` and, when
+verified, an ``identity`` object. As with all token provisioning, use HTTPS
+on untrusted networks; online validation sends the token to the profile URL.
+
+``profile token set`` prefers a supported OS keyring when the optional Python
+``keyring`` package and a working OS backend are available. For a pipx
+installation, install it with ``pipx inject appdaemon keyring``. Supported
+backends are Secret Service, KWallet, macOS Keychain and Windows Credential
+Locker. If none is detected, the command explicitly reports that it uses a
+local plaintext file protected by owner-only permissions (not encryption).
+For headless Linux with a locked or unusable keyring, explicitly choose
+``adctl profile token set --storage file``; ``--storage keyring`` instead
+requires the keyring. Keyring errors never cause silent fallback. To change
+backends, remove the local token first, then set it again.
+Remove the local token before changing a profile's URL; this prevents
+accidentally sending the credential to a different server.
+
+The token file ``adctl-tokens.toml`` is separate from the profile file, is
+created with at most mode 0600 on POSIX, and requires a user-owned directory
+that is not writable by other users. Treat backups of it as secrets. Local
+plaintext storage is unavailable on Windows; use a supported keyring.
+Keyring-backed profiles store only backend metadata in the token file. If the
+keyring becomes unavailable, restore it rather than expecting fallback.
+Removing a profile removes its local credentials; neither that operation nor
+``profile token remove`` revokes a server token. Use ``auth token revoke`` to
+revoke it on the server.
+
+For non-interactive provisioning, ``adctl profile token set --from-env``
+reads ``ADCTL_TOKEN`` rather than prompting; protect the environment and do
+not put token values in shell history. Without that option, token entry
+requires a terminal. Tokens are never accepted as command-line arguments.
+
+Profile files contain URLs and profile metadata, not credentials. Existing
+profiles need no migration. The optional legacy ``adctl-secrets.toml`` file
+in the same client configuration directory can contain a default password and
+profile-specific passwords:
 
 .. code-block:: toml
 
@@ -211,11 +300,12 @@ contain a default password and profile-specific passwords:
 On POSIX systems, restrict this file so only its owner can read or write it.
 Alternatively, supply legacy credentials through ``ADCTL_PASSWORD`` or
 ``ADCTL_COOKIE``. ``ADCTL_PASSWORD`` takes precedence over file passwords.
-For managed servers, ``ADCTL_TOKEN`` supplies a managed access token
-for online commands and takes precedence over both legacy credentials without
-fallback. It is not stored in profiles or accepted as a command argument; use
-an appropriately protected environment and avoid putting secrets in shell
-history. Managed authentication must be explicitly configured.
+For managed servers, authentication precedence is: ``--interactive``, then
+``ADCTL_TOKEN``, then the selected profile's stored token, then the existing
+legacy password/cookie behavior. A rejected token never falls back to another
+method. Explicit ``--url`` or ``ADCTL_URL`` bypasses profile selection and
+thus does not inherit a profile token. Managed authentication must be
+explicitly configured on the server.
 Server URLs may use ``http``, ``https``, ``ws``, or ``wss`` and may include a
 reverse-proxy path. They must not include user information, query strings,
 fragments, or semicolon path parameters (including percent-encoded forms).
@@ -295,6 +385,7 @@ Current commands
 * ``adctl auth status|password-policy|bootstrap|validate|reset-password`` — offline
   authentication inspection, provisioning and recovery
 * ``adctl profile add|list|show|use|remove`` — local connection profiles
+* ``adctl profile token set|remove`` — store or remove local profile tokens
 
 Use ``-h``, ``--help``, or a trailing ``help`` token at every command level
 for detailed usage. For example, ``adctl state get help`` displays the

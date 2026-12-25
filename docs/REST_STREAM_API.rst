@@ -414,6 +414,11 @@ null removes a future deadline. Expired and revoked tokens cannot be revived.
 Capabilities must be an explicit array and cannot exceed the owner's
 permissions; a token's effective capabilities are always intersected with
 the owner's current permissions, including for administrator-owned tokens.
+An empty capability array creates an identity-only token: it can authenticate
+and request ``get_auth_context``, but cannot perform capability-protected or
+interactive-only operations. Capabilities already assigned to an existing
+administrator-owned token may become effective after upgrading; review token
+assignments before upgrading.
 Creation alone returns the raw credential. If that response is lost, inspect
 the tokens, revoke the unknown credential and create a replacement.
 

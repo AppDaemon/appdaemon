@@ -190,6 +190,42 @@ def test_production_management_and_interactive_cli(tmp_path, logging_obj, caplog
                     )
                     assert result.returncode == 5
                     assert token not in result.stdout + result.stderr
+
+                    stored, stored_token = await ad.auth.create_access_token("admin", "stored-cli")
+                    env = os.environ.copy()
+                    for name in ("ADCTL_URL", "ADCTL_PROFILE", "ADCTL_TOKEN", "ADCTL_PASSWORD", "ADCTL_COOKIE"):
+                        env.pop(name, None)
+                    env["XDG_CONFIG_HOME"] = str(tmp_path / "client-config")
+
+                    async def local_cli(*args, environment=env):
+                        return await asyncio.to_thread(
+                            subprocess.run,
+                            [sys.executable, "-m", "appdaemon.adctl", *args],
+                            env=environment,
+                            text=True,
+                            capture_output=True,
+                            timeout=30,
+                        )
+
+                    result = await local_cli("profile", "add", "default", "--url", base)
+                    assert result.returncode == 0, result.stderr
+                    result = await local_cli(
+                        "profile", "token", "set", "--storage", "file", "--from-env",
+                        environment={**env, "ADCTL_TOKEN": stored_token},
+                    )
+                    assert result.returncode == 0, result.stderr
+                    result = await local_cli("--json", "auth", "whoami")
+                    assert result.returncode == 0, result.stderr
+                    assert json.loads(result.stdout)["auth_method"] == "access_token"
+                    assert stored_token not in result.stdout + result.stderr
+                    result = await local_cli("auth", "user", "list")
+                    assert result.returncode == 5
+                    assert stored_token not in result.stdout + result.stderr
+                    await ad.auth.revoke_access_token(stored.id)
+                    result = await local_cli("auth", "whoami")
+                    assert result.returncode == 4
+                    assert "Stored profile token was rejected" in result.stderr
+                    assert stored_token not in result.stdout + result.stderr
                     async with ad.storage.session() as storage_session:
                         sessions_after = await storage_session.scalar(select(func.count()).select_from(AuthSession).where(AuthSession.revoked_at.is_(None)))
                     assert sessions_after == sessions_before

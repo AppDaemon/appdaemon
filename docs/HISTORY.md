@@ -9,6 +9,8 @@
 - Added versioning to the admin stream
 - Added database-backed core storage with SQLite, Alembic migrations and configuration-directory portability
 - Added the `adctl` command-line client for Stream API status, version, state, and local connection profile management
+- Added persistent per-profile `adctl` access tokens with OS keyring or protected local file storage
+- Validate `adctl profile token set` credentials against the selected server by default, with an explicit offline override
 - Added a reusable asynchronous Python Stream client at `appdaemon.stream_client`
 - Unified legacy HTTP and stream authentication in `AuthManager`, with synthetic
   legacy principals and authentication audit events.
@@ -23,6 +25,8 @@
 
 **Fixes**
 
+- Allow access tokens to delegate assigned capabilities from their owner's
+  built-in administrator group without granting administrator status.
 - Added local `adctl --version`, password prompt retries and clearer offline
   authentication errors. Managed stream authentication timeouts identify the
   peer and, when available, the client.

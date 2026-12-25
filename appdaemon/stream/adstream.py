@@ -33,6 +33,7 @@ STREAM_PROTOCOL_VERSION = 1
 STREAM_POLICIES = {
     "hello": PUBLIC,
     "get_auth_context": AUTHENTICATED,
+    "get_ui_contributions": AUTHENTICATED,
     "auth_manage": ADMINISTRATOR,
     "get_services": ADMINISTRATOR,
     "list_dashes": ADMINISTRATOR,
@@ -392,7 +393,7 @@ class RequestHandler:
         self.stream.set_client_name(self.client_name)
 
         self.access.info("New Stream client connected")
-        response_data = {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION}
+        response_data = {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions"]}
 
         event_data = {
             "event_type": "stream_connected",
@@ -415,6 +416,16 @@ class RequestHandler:
         if identity is None:
             raise RequestHandlerException("unauthorized")
         return identity
+
+    async def get_ui_contributions(self, data, request_id):
+        context = self.auth_context
+        if context is None or context.principal == "legacy.anonymous":
+            raise AuthenticationRequired
+        if context.current_validator is not None:
+            context = await context.current_validator()
+        if context is None:
+            raise AuthenticationRequired
+        return {"navigation": self.AD.extensions.ui_navigation(context.effective_capabilities)}
 
     async def get_services(self, data, request_id):
         if not self.authed:
