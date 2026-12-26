@@ -12,11 +12,9 @@ suitable for wall mounted tablets.
 
 For full instructions on installation and usage check out the [AppDaemon Project Documentation](http://appdaemon.readthedocs.io).
 
-## Release Cycle Frequency
+## Discord #[#492](https://github.com/AppDaemon/appdaemon/issues/492)
 
-AppDaemon has reached a very stable point, works reliably and is fairly feature rich at this point
-in its development. For that reason, releases have been slow in recent months. This does not mean that AppDaemon has been abandoned -
- it is used every day by the core developers and has an active discord server [here](https://discord.gg/sgSr79jW5x) - please join us for tips
+AppDaemon has an active discord server [here](https://discord.gg/sgSr79jW5x) - please join us for tips
 and tricks, AppDaemon discussions and general home automation.
 
 ## Contributing
