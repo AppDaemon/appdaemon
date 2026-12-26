@@ -5,6 +5,7 @@ import heapq
 import itertools
 import json
 import re
+import uuid
 from contextvars import ContextVar
 from typing import Callable
 
@@ -13,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from appdaemon import auth as auth_module
 from appdaemon.exceptions import RequestHandlerException
-from appdaemon.authorization import AUTHENTICATED, PUBLIC, authorize_runtime
+from appdaemon.authorization import AUTHENTICATED, PUBLIC, STATE_READ, authorize_runtime
 from appdaemon.auth import RuntimeAuthorizationChange
 from appdaemon.stream.auth_management import audit_denial
 from appdaemon.http_auth import SESSION_COOKIE, ManagedHTTPAuth, _SESSION_PATTERN, _TOKEN_PATTERN
@@ -237,6 +238,7 @@ class ManagedRequestHandler(RequestHandler):
         self._pending_deliveries = set()
         self._active_requests = set()
         self._identity_refresh_pending = False
+        self._state_feeds = {}
         self.stream.compress = False
         self.stream.max_outbound_bytes = adstream.max_outbound_bytes
         self._handshake_timer = asyncio.get_running_loop().call_later(adstream.handshake_timeout, self._authentication_timeout)
@@ -317,6 +319,7 @@ class ManagedRequestHandler(RequestHandler):
         self.authed = False
         self.subscriptions["state"].clear()
         self.subscriptions["event"].clear()
+        self._clear_state_feeds()
         self.adstream._unregister(self)
         for task in tuple(self._pending_deliveries):
             task.cancel()
@@ -334,7 +337,8 @@ class ManagedRequestHandler(RequestHandler):
             if self.stream.ws is not None:
                 try:
                     async with asyncio.timeout(2):
-                        await self.stream.ws.close(code=1001 if reason == "shutdown" else 1008)
+                        code = 1001 if reason == "shutdown" else 1013 if reason == "state_feed_resync" else 1008
+                        await self.stream.ws.close(code=code, message=b"state_feed_resync" if code == 1013 else b"")
                 except TimeoutError:
                     self.logger.warning("Timed out closing stream connection")
                     transport = getattr(self.stream.request, "transport", None)
@@ -343,9 +347,86 @@ class ManagedRequestHandler(RequestHandler):
 
     async def _on_disconnect(self):
         self.adstream._unregister(self)
+        self._clear_state_feeds()
         for task in tuple(self._pending_deliveries):
             task.cancel()
         await super()._on_disconnect()
+
+    def _clear_state_feeds(self):
+        for handle in tuple(self._state_feeds):
+            self._remove_state_feed(handle)
+
+    def _remove_state_feed(self, handle):
+        entry = self._state_feeds.pop(handle, None)
+        if entry is not None:
+            subscription, task = entry
+            self.AD.state._state_feed.unsubscribe(subscription)
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+
+    async def listen_state_feed(self, data, request_id):
+        if not isinstance(data, dict) or data or not isinstance(request_id, str) or not request_id:
+            raise RequestHandlerException("state feed requires a request_id and empty data")
+        if len(self._state_feeds) >= 16:
+            raise RequestHandlerException("state feed subscription limit reached")
+        handle = uuid.uuid4().hex
+        subscription, snapshot = self.AD.state._state_feed.subscribe(self.AD.state.state, self._invalidate)
+        self._state_feeds[handle] = (subscription, None)
+        return {"handle": handle, **snapshot}
+
+    async def cancel_state_feed(self, data, request_id):
+        if not isinstance(data, dict) or not isinstance(data.get("handle"), str):
+            raise RequestHandlerException("invalid state feed handle")
+        if data["handle"] not in self._state_feeds:
+            raise RequestHandlerException("unknown state feed handle")
+        self._remove_state_feed(data["handle"])
+        return True
+
+    async def _response_success(self, msg, data=None):
+        if msg["request_type"] != "listen_state_feed":
+            return await super()._response_success(msg, data)
+        handle = data["handle"]
+        try:
+            await self.stream.sendclient(
+                {"response_type": "listen_state_feed", "response_id": msg["request_id"],
+                 "response_success": True, "data": data, "request": self._response_request(msg)},
+                guard=lambda: not self._invalidated and authorize_runtime(self.AD.auth, self.auth_context, STATE_READ, legacy_allowed=True),
+                strict=True,
+            )
+        except Exception as error:
+            self.logger.error("State feed snapshot delivery failed: %s", type(error).__name__)
+            self._remove_state_feed(handle)
+            self._invalidate("state_feed_resync")
+            return
+        if not authorize_runtime(self.AD.auth, self.auth_context, STATE_READ, legacy_allowed=True):
+            self._invalidate("credential_invalid")
+            return
+        if handle in self._state_feeds and not self._invalidated:
+            subscription, _ = self._state_feeds[handle]
+            task = asyncio.create_task(self._deliver_state_feed(handle, subscription, msg["request_id"]))
+            self._state_feeds[handle] = (subscription, task)
+            self._pending_deliveries.add(task)
+            task.add_done_callback(self._delivery_finished)
+
+    async def _deliver_state_feed(self, handle, subscription, request_id):
+        try:
+            while True:
+                change = await subscription.get()
+                await self.stream.sendclient(
+                    {"response_type": "state_feed_update", "response_id": request_id,
+                     "data": {"handle": handle, **change}},
+                    guard=lambda: not self._invalidated and handle in self._state_feeds
+                    and authorize_runtime(self.AD.auth, self.auth_context, STATE_READ, legacy_allowed=True),
+                    strict=True,
+                )
+                if not authorize_runtime(self.AD.auth, self.auth_context, STATE_READ, legacy_allowed=True):
+                    self._invalidate("credential_invalid")
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.logger.error("State feed delivery failed: %s", type(error).__name__)
+            self._invalidate("state_feed_resync")
 
     async def _event(self, data, producer=None):
         policy = PUBLIC
@@ -465,6 +546,6 @@ class ManagedRequestHandler(RequestHandler):
             self._authorization = (context.effective_capabilities, identity["is_administrator"])
             self.adstream._register(self)
             self.access.info("New Stream client connected")
-            return {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions", "auth_management_uuid_v1"], "auth": identity}
+            return {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1"], "auth": identity}
         finally:
             self.AD.auth.rate_limiter.release()

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, overload
 
 from . import exceptions as ade
+from .state_feed import StateFeed
 from .types import TimeDeltaLike
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
@@ -64,6 +65,7 @@ class State:
         self._state_revision = 0
         self.logger = ad.logging.get_child(self.name)
         self.error = ad.logging.get_error()
+        self._state_feed = StateFeed(self.logger)
         self.app_added_namespaces = set()
 
         # Initialize User Defined Namespaces
@@ -139,6 +141,7 @@ class State:
         else:
             nspath_file = None
             self.state[namespace] = {}
+            self._publish_state_feed("namespace", namespace, value={})
 
         if name is not None:
             self.app_added_namespaces.add(namespace)
@@ -169,8 +172,10 @@ class State:
 
         match state := self.state.pop(namespace, False):
             case PersistentDict():
+                self._publish_state_feed("namespace_removed", namespace)
                 nspath_file = await self.remove_persistent_namespace(namespace, state)
             case dict():
+                self._publish_state_feed("namespace_removed", namespace)
                 nspath_file = None
             case False | _:
                 self.logger.warning("Cannot delete namespace '%s', because it doesn't exist", namespace)
@@ -223,6 +228,7 @@ class State:
         except Exception as exc:
             raise ade.PersistentNamespaceFailed(namespace, ns_db_path) from exc
         else:
+            self._publish_state_feed("namespace", namespace, value=self.state[namespace])
             current_thread = threading.current_thread().name
             self.logger.info("Persistent namespace '%s' initialized from %s", namespace, current_thread)
             return ns_db_path
@@ -606,12 +612,16 @@ class State:
         Fires the ``__AD_ENTITY_REMOVED`` event in a new task
         """
 
+        existed = self.state.get(namespace) is not None and entity_id in self.state[namespace]
         if self.state.get(namespace) is not None and self.state[namespace].pop(entity_id, False):
             self._record_state_revision(namespace, entity_id)
+            self._publish_state_feed("removed", namespace, entity_id=entity_id)
             data = {"event_type": "__AD_ENTITY_REMOVED", "data": {"entity_id": entity_id}}
             self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
         elif self.state.get(namespace) is not None:
             self._record_state_revision(namespace, entity_id)
+            if existed:
+                self._publish_state_feed("removed", namespace, entity_id=entity_id)
 
     async def add_entity(
         self,
@@ -636,6 +646,7 @@ class State:
 
         self.state[namespace][entity] = state
         self._record_state_revision(namespace, entity)
+        self._publish_state_feed("upsert", namespace, entity_id=entity, value=state)
 
         data = {
             "event_type": "__AD_ENTITY_ADDED",
@@ -886,14 +897,17 @@ class State:
             self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
 
         self._record_state_revision(namespace, entity)
+        self._publish_state_feed("upsert", namespace, entity_id=entity, value=self.state[namespace][entity])
         return new_state
 
     def set_state_simple(self, namespace: str, entity_id: str, state: Any):
         """Set state without triggering events, including newly recreated entities."""
         if self.state.get(namespace) is None:
             self.state[namespace] = {}
+            self._publish_state_feed("namespace", namespace, value={})
         self.state[namespace][entity_id] = state
         self._record_state_revision(namespace, entity_id)
+        self._publish_state_feed("upsert", namespace, entity_id=entity_id, value=state)
 
     async def set_namespace_state(self, namespace: str, state: dict[str, Any] | None, persist: bool = False):
         if state is None:
@@ -902,13 +916,17 @@ class State:
 
         if persist:
             await self.add_persistent_namespace(namespace, writeback=ADWritebackType.safe)
-            self.state[namespace].update(state)
+            try:
+                self.state[namespace].update(state)
+            finally:
+                self._publish_state_feed("namespace", namespace, value=self.state[namespace])
         else:
             # first in case it had been created before, it should be deleted
             match self.state.get(namespace):
                 case PersistentDict() as ns:
                     await self.remove_persistent_namespace(namespace, ns)
             self.state[namespace] = state
+            self._publish_state_feed("namespace", namespace, value=self.state[namespace])
         if hasattr(self, "_state_revisions"):
             self._state_revisions.pop(namespace, None)
 
@@ -919,6 +937,11 @@ class State:
             self._state_revision = 0
         self._state_revision += 1
         self._state_revisions.setdefault(namespace, {})[entity_id] = self._state_revision
+
+    def _publish_state_feed(self, kind, namespace, **kwargs):
+        feed = getattr(self, "_state_feed", None)
+        if feed is not None:
+            feed.publish(kind, namespace, **kwargs)
 
     def get_namespace_state_revisions(self, namespace: str) -> dict[str, int]:
         if not hasattr(self, "_state_revisions"):
@@ -961,6 +984,7 @@ class State:
     ) -> None:
         if self.state.get(namespace) is None:
             self.state[namespace] = {}
+            self._publish_state_feed("namespace", namespace, value={})
 
         if not hasattr(self, "_state_revisions"):
             self._state_revisions = {}
@@ -972,6 +996,7 @@ class State:
                 if current != baseline:
                     continue
             self.state[namespace][entity_id] = entity_state
+            self._publish_state_feed("upsert", namespace, entity_id=entity_id, value=entity_state)
 
     async def save_namespace(self, namespace: str) -> bool:
         match self.state.get(namespace):

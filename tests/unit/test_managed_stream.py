@@ -15,6 +15,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from appdaemon.auth import AuthManager
 from appdaemon.http_auth import SESSION_COOKIE, ManagedHTTPAuth
 from appdaemon.models.config.appdaemon import AuthConfig
+from appdaemon.state import State
+from appdaemon.state_feed import StateFeed
 from appdaemon.storage import Storage
 from appdaemon.stream.managed import ManagedADStream
 from appdaemon.stream_client import AuthenticationError, StreamClient
@@ -35,6 +37,8 @@ async def managed_server(tmp_path, *, legacy=False, config=None, logger=None, **
     ad.events.process_event = AsyncMock()
     ad.services.list_services.return_value = []
     ad.state.get_entity.return_value = {"sensor.example": {"state": "on"}}
+    ad.state.state = {"default": {"sensor.example": {"state": "on"}}}
+    ad.state._state_feed = StateFeed(logging.getLogger("test-managed-state-feed"))
     if logger is not None:
         ad.logging.get_child.return_value = logger
         ad.logging.get_access.return_value = logger
@@ -71,6 +75,224 @@ async def http_login(client):
 async def message(socket, kind, data=None, request_id="1"):
     await socket.send_json({"request_type": kind, "request_id": request_id, "data": data or {}})
     return await socket.receive_json(timeout=5)
+
+
+async def test_ordered_state_feed_authorization_delivery_and_cleanup(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        await auth.create_user("other", "Other")
+        _, denied_token = await auth.create_access_token((await auth.get_user("other"))["id"], "other", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "denied", "token": denied_token})
+            denied = await message(socket, "listen_state_feed", request_id="denied")
+            assert denied["error_code"] == "forbidden"
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "reader", "token": token})
+            assert "ordered_state_feed_v1" in hello["data"]["features"]
+            snapshot = await message(socket, "listen_state_feed", request_id="feed")
+            assert snapshot["data"]["state"]["default"]["sensor.example"]["state"] == "on"
+            handle = snapshot["data"]["handle"]
+            stream.AD.state._state_feed.publish("upsert", "default", entity_id="sensor.example", value={"state": "off"})
+            update = await socket.receive_json(timeout=5)
+            assert update["response_type"] == "state_feed_update"
+            assert update["response_id"] == "feed"
+            assert update["data"]["revision"] == snapshot["data"]["revision"] + 1
+            assert update["data"]["handle"] == handle
+            assert (await message(socket, "cancel_state_feed", {"handle": handle}, request_id="cancel"))["data"] is True
+            assert not stream.AD.state._state_feed._subscriptions
+            await message(socket, "listen_state_feed", request_id="second")
+            assert len(stream.AD.state._state_feed._subscriptions) == 1
+        async with asyncio.timeout(5):
+            while stream.AD.state._state_feed._subscriptions:
+                await asyncio.sleep(0)
+
+
+async def test_ordered_state_feed_overflow_closes_connection(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            await message(socket, "listen_state_feed", request_id="feed")
+            for number in range(129):
+                stream.AD.state._state_feed.publish("upsert", "default", entity_id="sensor.example", value={"state": number})
+            closed = await socket.receive(timeout=5)
+            assert closed.type == web.WSMsgType.CLOSE
+            assert closed.data == 1013
+            assert closed.extra == "state_feed_resync"
+
+
+async def test_ordered_state_feed_oversized_snapshot_closes_and_cleans_up(tmp_path):
+    async with managed_server(tmp_path, max_outbound_bytes=4096) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        stream.AD.state.state = {"default": {"sensor.large": {"state": "x" * 8192}}}
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            await socket.send_json({"request_type": "listen_state_feed", "request_id": "feed", "data": {}})
+            closed = await socket.receive(timeout=5)
+            assert closed.type == web.WSMsgType.CLOSE
+            assert closed.data == 1013
+            assert not stream.AD.state._state_feed._subscriptions
+
+
+async def test_slow_state_feed_does_not_block_another_connection(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as slow, client.ws_connect("/stream") as fast:
+            await message(slow, "hello", {"client_name": "slow", "token": token})
+            await message(fast, "hello", {"client_name": "fast", "token": token})
+            await message(slow, "listen_state_feed", request_id="slow")
+            snapshot = await message(fast, "listen_state_feed", request_id="fast")
+            handler = next(item for item in stream.handlers.values() if item.client_name == "slow")
+            await handler.stream.lock.acquire()
+            try:
+                for number in range(130):
+                    stream.AD.state._state_feed.publish("upsert", "default", entity_id="sensor.example", value={"state": number})
+                    update = await fast.receive_json(timeout=5)
+                    assert update["data"]["revision"] == snapshot["data"]["revision"] + number + 1
+                assert handler._invalidated
+            finally:
+                handler.stream.lock.release()
+            assert (await slow.receive(timeout=5)).data == 1013
+            assert len(stream.AD.state._state_feed._subscriptions) == 1
+
+
+async def test_ordered_state_feed_snapshot_before_buffered_updates(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            handler = next(iter(stream.handlers.values()))
+            await handler.stream.lock.acquire()
+            try:
+                await socket.send_json({"request_type": "listen_state_feed", "request_id": "feed", "data": {}})
+                async with asyncio.timeout(5):
+                    while not stream.AD.state._state_feed._subscriptions:
+                        await asyncio.sleep(0)
+                stream.AD.state._state_feed.publish("upsert", "default", entity_id="sensor.example", value={"state": "changed"})
+            finally:
+                handler.stream.lock.release()
+            snapshot = await socket.receive_json(timeout=5)
+            update = await socket.receive_json(timeout=5)
+            assert snapshot["response_type"] == "listen_state_feed"
+            assert snapshot["data"]["state"]["default"]["sensor.example"]["state"] == "on"
+            assert update["data"]["revision"] == snapshot["data"]["revision"] + 1
+            assert update["data"]["value"]["state"] == "changed"
+
+
+async def test_ordered_state_feed_rechecks_authorization_before_delivery(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            await message(socket, "listen_state_feed", request_id="feed")
+            handler = next(iter(stream.handlers.values()))
+            send_str = AsyncMock(wraps=handler.stream.ws.send_str)
+            handler.stream.ws.send_str = send_str
+            await handler.stream.lock.acquire()
+            try:
+                stream.AD.state._state_feed.publish("upsert", "default", entity_id="sensor.example", value={"state": "secret"})
+                await asyncio.sleep(0)
+                await auth.remove_group_capability(group_id, "state.read")
+                assert handler._invalidated
+            finally:
+                handler.stream.lock.release()
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            send_str.assert_not_awaited()
+
+
+async def test_ordered_state_feed_multiple_connections_and_subscriptions(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as first, client.ws_connect("/stream") as second:
+            await message(first, "hello", {"client_name": "first", "token": token})
+            await message(second, "hello", {"client_name": "second", "token": token})
+            first_snapshot = await message(first, "listen_state_feed", request_id="first")
+            overlapping = await message(first, "listen_state_feed", request_id="overlap")
+            second_snapshot = await message(second, "listen_state_feed", request_id="second")
+            assert len(stream.AD.state._state_feed._subscriptions) == 3
+            stream.AD.state._state_feed.publish("upsert", "default", entity_id="sensor.example", value={"state": "off"})
+            first_updates = [await first.receive_json(timeout=5), await first.receive_json(timeout=5)]
+            assert {item["response_id"] for item in first_updates} == {"first", "overlap"}
+            assert all(item["data"]["revision"] == first_snapshot["data"]["revision"] + 1 for item in first_updates)
+            assert overlapping["data"]["epoch"] == second_snapshot["data"]["epoch"]
+            second_update = await second.receive_json(timeout=5)
+            assert second_update["data"]["revision"] == second_snapshot["data"]["revision"] + 1
+
+
+async def test_ordered_state_feed_tracks_real_state_mutations_over_websocket(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        state = object.__new__(State)
+        state.AD = stream.AD
+        state.AD.loop = asyncio.get_running_loop()
+        state.logger = logging.getLogger("test-live-feed")
+        state.state = {"default": {}, "admin": {}, "rules": {}}
+        state._state_revision = 0
+        state._state_revisions = {}
+        state._state_feed = StateFeed(state.logger)
+        state.app_added_namespaces = set()
+        state.AD.config.namespaces = {}
+        stream.AD.state = state
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            snapshot = await message(socket, "listen_state_feed", request_id="feed")
+            await state.add_namespace("test", "safe", False, name="example")
+            await state.add_entity("test", "sensor.example", "on", {"level": 1})
+            state.set_state_simple("test", "sensor.example", {"state": "off", "attributes": {"level": 2}})
+            await state.remove_entity_simple("test", "sensor.example")
+            await state.remove_namespace("test")
+            updates = [await socket.receive_json(timeout=5) for _ in range(5)]
+            assert [item["data"]["kind"] for item in updates] == ["namespace", "upsert", "upsert", "removed", "namespace_removed"]
+            assert [item["data"]["revision"] for item in updates] == list(range(snapshot["data"]["revision"] + 1, snapshot["data"]["revision"] + 6))
+            assert updates[2]["data"]["value"]["attributes"]["level"] == 2
 
 
 async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp_path):

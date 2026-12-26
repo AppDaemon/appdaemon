@@ -292,6 +292,7 @@ REST ``/api/appdaemon``         Authenticated
 REST state and namespace reads  ``state.read``
 Stream ``get_state``            ``state.read``
 Stream ``listen_state``         ``state.read``; delivery also requires it
+Stream ordered state feed       ``state.read``; delivery also requires it
 Stream ``listen_event``         ``event.listen``; explicit log event: ``logs.read``
 Stream cancel subscriptions     Authenticated
 REST/stream log retrieval       ``logs.read``
@@ -574,6 +575,84 @@ listen_state
 
 Requires a namespace key. * wildcard supported at the end of the string
 Requires an entity_id key. * wildcard supported at the end of the string
+
+Ordered state feed
+------------------
+
+Managed WebSocket servers advertise ``ordered_state_feed_v1`` in the
+``hello`` feature array. It is not available on legacy WebSocket, Socket.IO,
+or SockJS streams. Clients must check the feature before using these requests;
+older servers and existing operations are unchanged. The feed requires
+``state.read`` for subscription, cancellation, and delivery; it does not
+require ``event.listen`` or administrator privileges.
+
+Send ``listen_state_feed`` with a nonempty string ``request_id`` and empty
+``data``. The success response contains ``data.handle``, ``data.epoch``,
+``data.revision``, and ``data.state``. The state is a mapping of namespace to
+entity ID to the complete entity state. It is a point-in-time snapshot. The
+opaque epoch identifies the running state registry; revisions are nonnegative,
+monotonically increasing integers within that epoch. Clients must support the
+integer range they receive and discard an epoch's cursor on server restart.
+
+For example, the request and response can be:
+
+.. code-block:: json
+
+    {"request_type": "listen_state_feed", "request_id": "feed-1", "data": {}}
+
+    {"response_type": "listen_state_feed", "response_id": "feed-1",
+     "response_success": true,
+     "data": {"handle": "handle-1", "epoch": "epoch-1", "revision": 42,
+              "state": {"default": {"sensor.example": {"state": "on"}}}},
+     "request": {"request_type": "listen_state_feed", "request_id": "feed-1", "data": {}}}
+
+Each later change is delivered after the snapshot response, with
+``response_type: "state_feed_update"`` and the subscription's original
+``response_id``. Its ``data`` contains ``handle``, ``epoch``, ``revision``,
+``kind``, and ``namespace``. Kinds are:
+
+* ``namespace``: ``value`` replaces the complete namespace contents, including
+  when the namespace is first created.
+* ``namespace_removed``: remove the namespace and all its entities.
+* ``upsert``: replace ``entity_id`` in the namespace with ``value``.
+* ``removed``: remove ``entity_id`` from the namespace.
+
+An example change:
+
+.. code-block:: json
+
+    {"response_type": "state_feed_update", "response_id": "feed-1",
+     "data": {"handle": "handle-1", "epoch": "epoch-1", "revision": 43,
+              "kind": "upsert", "namespace": "default",
+              "entity_id": "sensor.example", "value": {"state": "off"}}}
+
+Apply changes in revision order. Each subscription receives every change after
+its snapshot, so the first revision must equal the snapshot revision plus one
+and each subsequent revision must increase by exactly one. A different epoch,
+duplicate, unexpected revision, unknown kind, or invalid message requires the
+client to discard the feed and establish a new snapshot. Never infer
+consistency from timestamps or from the older ``listen_state`` operations.
+The feed covers changes through supported state mutation paths, including
+plugin initialization, replacement and refresh. As documented for
+``get_state(copy=False)``, live internal references are read-only; unsupported
+direct mutation of them is outside these guarantees.
+
+Subscriptions are independent, including overlapping subscriptions on the
+same connection. A connection is limited to 16 subscriptions. Each has a
+queue limited to 128 changes and 4 MiB of serialized change payload; a single
+larger change also exceeds the limit. The regular managed stream outbound
+message limit applies to snapshots and changes. Overflow, serialization
+failure or inability to deliver a feed closes the connection with WebSocket
+code 1013 and reason ``state_feed_resync`` when possible. A transport failure
+may instead appear as an ordinary disconnect. In either case discard all
+connection subscriptions and resubscribe for a new snapshot; the server does
+not retain history or resume a cursor across connections.
+
+Send ``cancel_state_feed`` with ``data: {"handle": "<handle>"}`` to cancel
+one subscription. A change already being sent may arrive before the
+cancellation acknowledgement. Disconnect, authorization loss, expiration and
+shutdown remove subscriptions. The server checks authorization again before
+delivery. State producers do not wait for client network delivery.
 
 listen_event
 ------------

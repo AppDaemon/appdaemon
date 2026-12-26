@@ -82,7 +82,7 @@ class WSStream:
                 self.logger.debug("Done")
         return self.ws
 
-    async def sendclient(self, data, *, guard=None):
+    async def sendclient(self, data, *, guard=None, strict=False):
         if self.ws is None:
             raise RuntimeError("WebSocket is not initialized")
         try:
@@ -101,11 +101,15 @@ class WSStream:
         except OutboundMessageTooLarge:
             raise
         except TypeError:
+            if strict:
+                raise
             self.logger.debug("-" * 60)
             self.logger.warning("Unexpected error in JSON conversion when writing to stream")
             self.logger.debug("-" * 60)
 
         except Exception as error:
+            if strict:
+                raise
             self.logger.debug("-" * 60)
             self.logger.debug("Client disconnected unexpectedly: %s", type(error).__name__)
             self.access.info("Client disconnected unexpectedly")

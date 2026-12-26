@@ -42,6 +42,8 @@ STREAM_POLICIES = {
     "call_service": SERVICE_CALL,
     "get_state": STATE_READ,
     "listen_state": STATE_READ,
+    "listen_state_feed": STATE_READ,
+    "cancel_state_feed": STATE_READ,
     "cancel_listen_state": AUTHENTICATED,
     "listen_event": EVENT_LISTEN,
     "cancel_listen_event": AUTHENTICATED,
