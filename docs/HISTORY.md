@@ -10,6 +10,7 @@
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
 - Streamlined annoying thread count messages
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
+- Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 
 **Breaking Changes**
 

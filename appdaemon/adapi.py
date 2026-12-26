@@ -3447,7 +3447,8 @@ class ADAPI:
         sunset = await self.AD.sched.todays_sunset()
         offset_td = parse.parse_timedelta(offset)
         if sunset + offset_td < now:
-            sunset = await self.AD.sched.next_sunset()
+            # With a negative offset the next sunset can still be the one of today
+            sunset = await self.AD.sched.todays_sunset(days_offset=1)
 
         self.logger.debug(f"Registering run_at_sunset at {sunset + offset_td} with {args}, {kwargs}")
         return await self.AD.sched.insert_schedule(
@@ -3525,7 +3526,8 @@ class ADAPI:
         sunrise = await self.AD.sched.todays_sunrise()
         offset_td = parse.parse_timedelta(offset)
         if sunrise + offset_td < now:
-            sunrise = await self.AD.sched.next_sunrise()
+            # With a negative offset the next sunrise can still be the one of today
+            sunrise = await self.AD.sched.todays_sunrise(days_offset=1)
         self.logger.debug(f"Registering run_at_sunrise at {sunrise + offset_td} with {args}, {kwargs}")
         return await self.AD.sched.insert_schedule(
             name=self.name,

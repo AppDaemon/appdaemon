@@ -66,7 +66,7 @@ class TestRunDaily:
                                 today_sunrise = await ad.sched.todays_sunrise()
                                 expected = today_sunrise + offset
                                 if expected < now:
-                                    expected = await ad.sched.next_sunrise() + offset
+                                    expected = await ad.sched.todays_sunrise(days_offset=1) + offset
                                 assert timestamp.astimezone(ad.tz) == expected.astimezone(ad.tz)
                                 break
                     else:
