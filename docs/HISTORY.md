@@ -9,6 +9,7 @@
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
 - Streamlined annoying thread count messages
+- Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 
 **Breaking Changes**
 
