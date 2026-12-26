@@ -2990,7 +2990,7 @@ class ADAPI:
                 callback_only = {key: kwargs.pop(key) for key in ("offset", "repeat") if key in kwargs}
                 if callback_only:
                     callback = functools.partial(callback, **callback_only)
-                func = functools.partial(func, callback, *args, repeat=True, offset=offset)
+                func = functools.partial(func, callback, *args, repeat=False, offset=offset)
                 return await func(
                     random_start=random_start_td,
                     random_end=random_end_td,
