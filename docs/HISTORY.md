@@ -32,6 +32,8 @@
   peer and, when available, the client.
 - Deliver stream updates independently to every matching subscription, while keeping state changes separate from general events.
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
+- Streamlined annoying thread count messages
+- Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 
 **Breaking Changes**
 
