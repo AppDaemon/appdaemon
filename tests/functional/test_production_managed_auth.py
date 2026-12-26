@@ -199,10 +199,14 @@ def test_managed_production_startup_http_stream_and_shutdown(tmp_path, monkeypat
                             delivered = await socket.receive_json(timeout=5)
                             assert delivered["data"]["event_type"] == "probe"
                             assert delivered["data"]["data"]["message"] == "allowed"
-                        _, updated_token = await ad.auth.create_access_token("admin", "updated", capabilities={"logs.read"})
+                        await ad.auth.create_user("reader", "Reader")
+                        await ad.auth.add_user_to_group("reader", "readers")
+                        _, updated_token = await ad.auth.create_access_token("reader", "updated", capabilities={"logs.read"})
                         async with client.ws_connect(f"{base}/stream") as socket:
                             await socket.send_json({"request_type": "hello", "request_id": "updated", "data": {"client_name": "updated", "token": updated_token}})
-                            assert (await socket.receive_json(timeout=5))["response_success"]
+                            hello = await socket.receive_json(timeout=5)
+                            assert hello["response_success"]
+                            assert hello["data"]["auth"]["capabilities"] == ["logs.read"]
                             await ad.auth.remove_group_capability("readers", "logs.read")
                             assert (await socket.receive(timeout=5)).type == WSMsgType.CLOSE
                         assert (await client.post(f"{base}/api/appdaemon/auth/logout", headers=headers)).status == 200
