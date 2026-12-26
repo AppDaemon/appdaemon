@@ -70,8 +70,9 @@ class AuthConfig(BaseModel):
     password_policy: PasswordPolicyConfig = Field(default_factory=PasswordPolicyConfig)
     session_idle_timeout: int = 1800
     session_max_lifetime: int = 86400
+    session_retention: int = 604800
 
-    @field_validator("session_idle_timeout", "session_max_lifetime", mode="before")
+    @field_validator("session_idle_timeout", "session_max_lifetime", "session_retention", mode="before")
     @classmethod
     def validate_timeout_integer(cls, value: Any) -> int:
         if isinstance(value, bool) or not isinstance(value, int):
@@ -80,7 +81,7 @@ class AuthConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_timeouts(self) -> "AuthConfig":
-        for name in ("session_idle_timeout", "session_max_lifetime"):
+        for name in ("session_idle_timeout", "session_max_lifetime", "session_retention"):
             value = getattr(self, name)
             if isinstance(value, bool) or value < 0:
                 raise ValueError(f"auth.{name} must be a non-negative integer")

@@ -19,7 +19,7 @@ from uuid import uuid4
 import bcrypt
 from argon2 import PasswordHasher
 from argon2.exceptions import Argon2Error, VerificationError, VerifyMismatchError
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Table, Text, Column, or_, select, text, update
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Table, Text, Column, and_, delete, or_, select, text, update
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.engine import CursorResult, Result
 from sqlalchemy.exc import IntegrityError
@@ -208,6 +208,8 @@ Session = AuthSession
 Index("ix_auth_users_enabled_username", AuthUser.enabled, AuthUser.username)
 Index("ix_auth_tokens_expiration", AuthAccessToken.expires_at, AuthAccessToken.revoked_at)
 Index("ix_auth_sessions_expiration", AuthSession.expires_at, AuthSession.revoked_at)
+Index("ix_auth_sessions_revoked_at", AuthSession.revoked_at)
+Index("ix_auth_sessions_last_activity_at", AuthSession.last_activity_at)
 
 
 INITIAL_CAPABILITIES = {
@@ -360,6 +362,7 @@ class AuthManager:
         self._password_policy = self._read_password_policy(config)
         self._session_idle_timeout = self._read_timeout(config, "session_idle_timeout", 1800)
         self._session_max_lifetime = self._read_timeout(config, "session_max_lifetime", 86400)
+        self._session_retention = self._read_timeout(config, "session_retention", 604800)
         self._allow_legacy_password = bool(getattr(config, "allow_legacy_password", False) if config is not None else False)
         self._capability_registry: dict[str, tuple[str, str]] = dict(INITIAL_CAPABILITIES)
         self._common_passwords = {
@@ -2136,20 +2139,30 @@ class AuthManager:
 
     async def cleanup_expired_sessions(self) -> int:
         now = utcnow()
-        async with self._security_transaction() as session:
-            candidates = (await session.execute(select(AuthSession))).scalars().all()
-            expired = []
-            idle_cutoff = now - timedelta(seconds=self._session_idle_timeout) if self._session_idle_timeout else None
-            for interactive in candidates:
-                absolute_expired = interactive.expires_at is not None and (interactive.expires_at if interactive.expires_at.tzinfo is not None else interactive.expires_at.replace(tzinfo=UTC)) <= now
-                idle_expired = (
-                    idle_cutoff is not None and (interactive.last_activity_at if interactive.last_activity_at.tzinfo is not None else interactive.last_activity_at.replace(tzinfo=UTC)) <= idle_cutoff
-                )
-                if absolute_expired or idle_expired or interactive.revoked_at is not None:
-                    expired.append(interactive)
-            for interactive in expired:
-                await session.delete(interactive)
-            return len(expired)
+        def cutoff(seconds: int) -> datetime | None:
+            try:
+                return now - timedelta(seconds=seconds)
+            except OverflowError:
+                return None
+
+        retained_until = cutoff(self._session_retention)
+        if retained_until is None:
+            return 0
+        expired = [AuthSession.expires_at <= retained_until]
+        if self._session_idle_timeout:
+            idle_cutoff = cutoff(self._session_retention + self._session_idle_timeout)
+            if idle_cutoff is not None:
+                expired.append(AuthSession.last_activity_at <= idle_cutoff)
+        eligible = or_(
+            AuthSession.revoked_at <= retained_until,
+            and_(AuthSession.revoked_at.is_(None), or_(*expired)),
+        )
+        async with self._security_lock:
+            async with self.storage.begin() as session:
+                result = await session.execute(delete(AuthSession).where(eligible))
+                if not isinstance(result, CursorResult):
+                    raise AuthError("Session cleanup did not return a cursor result")
+                return result.rowcount
 
     async def _audit(
         self,

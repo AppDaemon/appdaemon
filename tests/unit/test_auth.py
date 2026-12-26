@@ -844,7 +844,7 @@ async def test_session_activity_never_revives_expired_credentials(tmp_path: Path
     monkeypatch.setattr(auth_module, "utcnow", lambda: now)
     storage = Storage(tmp_path)
     await storage.initialize()
-    auth = AuthManager(storage, config=AuthConfig(session_idle_timeout=60, session_max_lifetime=max_lifetime))
+    auth = AuthManager(storage, config=AuthConfig(session_idle_timeout=60, session_max_lifetime=max_lifetime, session_retention=0))
     await auth.initialize()
     await auth.create_user("user", "User", password="a long test password")
     interactive, credential = await auth.login("user", "a long test password")

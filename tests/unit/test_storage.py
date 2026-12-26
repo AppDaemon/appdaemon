@@ -203,7 +203,7 @@ def downgrade():
             "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'auth_%' ORDER BY name"
         ).fetchall()
     assert names == [("preserved",)]
-    assert revision == "0002_authentication"
+    assert revision == "0003_session_indexes"
     assert len(auth_tables) == 8
     await upgraded.dispose()
 
@@ -214,7 +214,7 @@ async def test_initial_revision_is_recorded(tmp_path: Path):
     await storage.initialize()
     with sqlite3.connect(storage.database_path) as connection:
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert revision == "0002_authentication"
+    assert revision == "0003_session_indexes"
     await storage.dispose()
 
 
@@ -466,7 +466,7 @@ def test_separate_processes_initialize_fresh_database_without_conflicts(tmp_path
     assert all(returncode == 0 for returncode, _, _ in results), results
     with sqlite3.connect(tmp_path / ".storage" / "appdaemon.db") as connection:
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert revision == "0002_authentication"
+    assert revision == "0003_session_indexes"
 
 
 def test_separate_processes_upgrade_existing_database_once(tmp_path: Path):
@@ -576,4 +576,4 @@ def test_absolute_database_path_is_locked_across_config_directories(tmp_path: Pa
     assert all(returncode == 0 for returncode, _, _ in results), results
     with sqlite3.connect(database) as connection:
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-    assert revision == "0002_authentication"
+    assert revision == "0003_session_indexes"

@@ -15,6 +15,27 @@ from tests.conftest import ConfiguredAppDaemonFunc
 @pytest.mark.ci
 @pytest.mark.functional
 @pytest.mark.asyncio(loop_scope="session")
+async def test_housekeeping_runs_after_storage_initialization_and_stops(configured_appdaemon, tmp_path):
+    app_dir = tmp_path / "apps"
+    app_dir.mkdir()
+    config = {"config_dir": tmp_path, "config_file": tmp_path / "appdaemon.yaml", "app_dir": app_dir}
+    calls = []
+    async with configured_appdaemon(extra_ad_cfg=config) as (ad, _):
+        async def operation():
+            calls.append(ad.storage._initialized)
+            return 0
+
+        ad.housekeeping.register("test", operation)
+        await ad.initialize()
+        assert calls == [True]
+        assert ad.housekeeping._task is not None
+        await ad.stop()
+        assert ad.housekeeping._task is None
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
 async def test_appdaemon_stop_closes_isolated_managed_connections(configured_appdaemon: ConfiguredAppDaemonFunc, tmp_path):
     app_dir = tmp_path / "apps"
     app_dir.mkdir()

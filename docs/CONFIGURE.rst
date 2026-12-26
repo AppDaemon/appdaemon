@@ -189,12 +189,30 @@ The default authentication configuration is:
         reject_common_passwords: true
       session_idle_timeout: 1800
       session_max_lifetime: 86400
+      session_retention: 604800
 
 Set ``session_idle_timeout`` or ``session_max_lifetime`` to ``0`` to disable
 that timeout. Negative values are invalid. A password is never stored in
 plaintext; managed passwords use independently salted Argon2id hashes.
 Password policy is independent of credential safety, and an authorized
 administrator may use ``--force`` for an individual password operation.
+
+``session_retention`` is a non-negative integer number of seconds (default
+604800, seven days). Expired sessions are retained until that interval after
+the earlier of their absolute and idle expiration; revoked sessions are retained
+until that interval after revocation. Zero makes inactive sessions immediately
+eligible. Expiration and revocation invalidate credentials immediately, not
+when records are removed. Non-expiring active sessions are never removed.
+Housekeeping runs once after storage migrations and authentication initialization,
+then approximately hourly; failures are logged and do not stop AppDaemon.
+Authentication audit events are written to logs independently and are not pruned,
+and access tokens are not deleted by this policy. The database migration adds
+session deadline indexes; take the usual backup before upgrading.
+
+Core maintenance operations register an async callable returning a removal count
+with ``Housekeeping`` during AppDaemon initialization. Operations run serially,
+fail independently, and are cancelled before storage shutdown. Future retention
+operations should use transactional storage access and must not log secrets.
 
 To activate managed authentication, stop AppDaemon, bootstrap an administrator,
 validate the database, and explicitly configure ``auth.mode: managed`` before

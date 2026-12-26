@@ -25,6 +25,7 @@ from .thread_async import ThreadAsync
 from .threads import Threading
 from .utility_loop import Utility
 from .extensions import ExtensionManager
+from .housekeeping import Housekeeping
 
 if TYPE_CHECKING:
     from .http import HTTP
@@ -138,6 +139,8 @@ class AppDaemon:
             config=auth_config,
             logger=self.logging.get_child("auth"),
         )
+        self.housekeeping = Housekeeping(self.logging.get_child("housekeeping"))
+        self.housekeeping.register("sessions", self.auth.cleanup_expired_sessions)
 
         self.global_vars: Any = {}
         self.main_thread_id = threading.current_thread().ident
@@ -400,8 +403,10 @@ class AppDaemon:
         try:
             await self.storage.initialize()
             await self.auth.initialize()
+            await self.housekeeping.start()
         except BaseException:
             try:
+                await self.housekeeping.stop()
                 await self.auth.dispose()
             finally:
                 await self.storage.dispose()
@@ -451,6 +456,7 @@ class AppDaemon:
         self.sched.stop()
         self.state.stop()
         self.threading.stop()
+        await self.housekeeping.stop()
         await self.auth.dispose()
         await self.storage.dispose()
         self._database_ownership.release()
