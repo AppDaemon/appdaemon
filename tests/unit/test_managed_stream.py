@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import json
 import logging
@@ -91,11 +92,11 @@ async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp
         await auth.bootstrap_administrator("user", "a long test password")
         await auth.create_user("reader", "Reader")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.assign_group_capability("readers", "logs.read")
-        await auth.add_user_to_group("reader", "readers")
-        _, reader_token = await auth.create_access_token("reader", "read", capabilities={"state.read", "logs.read"})
-        _, admin_token = await auth.create_access_token("user", "limited", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "logs.read")
+        await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+        _, reader_token = await auth.create_access_token((await auth.get_user("reader"))["id"], "read", capabilities={"state.read", "logs.read"})
+        _, admin_token = await auth.create_access_token((await auth.get_user("user"))["id"], "limited", capabilities={"state.read"})
 
         async with client.ws_connect("/stream") as socket:
             denied = await message(socket, "get_ui_contributions")
@@ -105,7 +106,7 @@ async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp
             assert "ui_contributions" in hello["data"]["features"]
             result = await message(socket, "get_ui_contributions")
             assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state", "example:both"]
-            await auth.remove_group_capability("readers", "logs.read")
+            await auth.remove_group_capability((await auth.get_group("readers"))["id"], "logs.read")
             assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "reader", "token": reader_token}))["response_success"]
@@ -158,9 +159,9 @@ async def test_oversized_managed_response_closes_instead_of_silent_drop(tmp_path
     async with managed_server(tmp_path, max_outbound_bytes=4096) as (auth, stream, client):
         await auth.create_user("reader", "Reader")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("reader", "readers")
-        _, token = await auth.create_access_token("reader", "test", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token((await auth.get_user("reader"))["id"], "test", capabilities={"state.read"})
         stream.AD.state.get_entity.return_value = {"sensor.large": {"state": "x" * 8192}}
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "reader", "token": token}))["response_success"]
@@ -174,7 +175,7 @@ async def test_real_http_session_websocket_identity_and_subscriptions(tmp_path, 
         async with managed_server(tmp_path, logger=logger) as (auth, stream, client):
             await auth.create_user("user", "User", password="a long test password")
             await auth.create_group("listeners", "Listeners")
-            await auth.assign_group_capability("listeners", "event.listen")
+            await auth.assign_group_capability((await auth.get_group("listeners"))["id"], "event.listen")
             credential = await http_login(client)
             async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
                 before = await message(socket, "get_services")
@@ -186,8 +187,8 @@ async def test_real_http_session_websocket_identity_and_subscriptions(tmp_path, 
                 assert identity["capabilities"] == []
                 assert credential not in json.dumps(hello)
                 handler = next(iter(stream.handlers.values()))
-                assert handler.auth_context.principal == "user:user"
-                await auth.add_user_to_group("user", "listeners")
+                assert handler.auth_context.principal == f"user:{identity['user_id']}"
+                await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("listeners"))["id"])
                 assert handler._invalidated
                 assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
             async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
@@ -199,7 +200,7 @@ async def test_real_http_session_websocket_identity_and_subscriptions(tmp_path, 
                 assert "sub" in handler.subscriptions["event"]
                 again = await message(socket, "hello", {"client_name": "other", "token": "invalid"})
                 assert not again["response_success"]
-                assert handler.auth_context.principal == "user:user"
+                assert handler.auth_context.principal == f"user:{identity['user_id']}"
                 assert "sub" in handler.subscriptions["event"]
                 current = await message(socket, "get_auth_context")
                 identity["capabilities"] = ["event.listen"]
@@ -207,14 +208,89 @@ async def test_real_http_session_websocket_identity_and_subscriptions(tmp_path, 
     assert credential not in caplog.text
 
 
+async def test_user_rename_refreshes_connections_without_revoking_credentials(tmp_path, caplog):
+    logger = logging.getLogger("test-managed-identity-rename")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        async with managed_server(tmp_path, logger=logger) as (auth, _, client):
+            user = await auth.bootstrap_administrator("user", "a long test password")
+            other = await auth.create_user("reader", "Reader")
+            group = await auth.create_group("readers", "Readers")
+            _, token = await auth.create_access_token(user.id, "token", capabilities={"state.read"})
+            _, other_token = await auth.create_access_token(other.id, "other", capabilities=set())
+            cookie = await http_login(client)
+            async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as browser:
+                hello = await message(browser, "hello", {"client_name": "browser"})
+                assert "auth_management_uuid_v1" in hello["data"]["features"]
+                assert hello["data"]["auth"]["principal"] == f"user:{user.id}"
+                async with client.ws_connect("/stream") as other_socket:
+                    assert (await message(other_socket, "hello", {"client_name": "other", "token": other_token}))["response_success"]
+                    result = await message(browser, "auth_manage", {
+                        "operation": "user.rename", "user_id": other.id, "new_username": "new-reader"
+                    })
+                    assert result["response_success"]
+                    assert (await other_socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+                async with client.ws_connect("/stream") as scoped:
+                    token_hello = await message(scoped, "hello", {"client_name": "token", "token": token})
+                    assert not token_hello["data"]["auth"]["is_administrator"]
+                    denied = await message(scoped, "auth_manage", {
+                        "operation": "user.rename", "user_id": user.id, "new_username": "unauthorized"
+                    })
+                    assert denied["error_code"] == "forbidden"
+                    group_result = await message(browser, "auth_manage", {
+                        "operation": "group.rename", "group_id": group.id, "new_name": "viewers"
+                    })
+                    assert group_result["response_success"] and group_result["data"]["id"] == group.id
+                    assert (await message(scoped, "get_auth_context"))["response_success"]
+                    result = await message(browser, "auth_manage", {
+                        "operation": "user.rename", "user_id": user.id, "new_username": "renamed"
+                    })
+                    assert result["response_success"] and result["data"]["username"] == "renamed"
+                    assert (await browser.receive(timeout=5)).type == web.WSMsgType.CLOSE
+                    assert (await scoped.receive(timeout=5)).type == web.WSMsgType.CLOSE
+            assert await auth.validate_session(cookie) is not None
+            assert await auth.validate_access_token(token) is not None
+            async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as browser:
+                identity = (await message(browser, "hello", {"client_name": "browser"}))["data"]["auth"]
+                assert identity["username"] == "renamed"
+                assert identity["principal"] == f"user:{user.id}"
+                assert identity["is_administrator"]
+                result = await message(browser, "auth_manage", {
+                    "operation": "group.rename", "group_id": group.id, "new_name": "viewers-again"
+                })
+                assert result["response_success"]
+                result = await message(browser, "auth_manage", {"operation": "user.disable", "user_id": user.id})
+                assert result["error_code"] == "protected_resource"
+            async with client.ws_connect("/stream") as scoped:
+                identity = (await message(scoped, "hello", {"client_name": "token", "token": token}))["data"]["auth"]
+                assert identity["username"] == "renamed"
+                assert identity["capabilities"] == ["state.read"]
+                assert not identity["is_administrator"]
+        assert "'action': 'auth.user.renamed'" in caplog.text
+        assert f"'actor_user_id': '{user.id}'" in caplog.text
+        assert "'actor_username': 'user'" in caplog.text
+        assert "'actor_username': 'renamed'" in caplog.text
+        assert "'old_username': 'user'" in caplog.text
+        assert "'new_username': 'renamed'" in caplog.text
+        assert "'action': 'auth.group.renamed'" in caplog.text
+        invalidations = [
+            ast.literal_eval(record.getMessage().removeprefix("audit_event "))
+            for record in caplog.records
+            if record.getMessage().startswith("audit_event ") and "'action': 'auth.stream.invalidated'" in record.getMessage()
+        ]
+        other_event = next(event for event in invalidations if event["actor"] == f"user:{other.id}")
+        assert other_event["metadata"]["actor_user_id"] == other.id
+        assert other_event["metadata"]["actor_username"] == "new-reader"
+        assert token not in caplog.text and other_token not in caplog.text and cookie not in caplog.text
+
+
 @pytest.mark.parametrize("change", ["revoke", "permission", "cancel", "unavailable"])
 async def test_queued_state_delivery_rechecks_authorization(tmp_path, change):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             assert (await message(socket, "listen_state", {
@@ -241,9 +317,9 @@ async def test_queued_state_delivery_rechecks_authorization(tmp_path, change):
                 if change == "revoke":
                     await auth.revoke_access_token(token.id)
                 elif change == "permission":
-                    await auth.remove_group_capability("readers", "state.read")
+                    await auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read")
                     assert handler._invalidated
-                    await auth.assign_group_capability("readers", "state.read")
+                    await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
                     assert handler._invalidated
                 elif change == "cancel":
                     del handler.subscriptions["state"]["sub"]
@@ -263,9 +339,9 @@ async def test_queued_response_rechecks_permission(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        _, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -283,7 +359,7 @@ async def test_queued_response_rechecks_permission(tmp_path):
             response = asyncio.create_task(handler._request({"request_type": "get_state", "request_id": "pending"}))
             try:
                 await asyncio.wait_for(reached_send.wait(), timeout=5)
-                await auth.remove_group_capability("readers", "state.read")
+                await auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read")
             finally:
                 handler.stream.lock.release()
             with pytest.raises(asyncio.CancelledError):
@@ -297,9 +373,9 @@ async def test_transport_delivery_authorization_uses_no_sql(tmp_path):
         await auth.create_group("listeners", "Listeners")
         capabilities = {"state.read", "event.listen", "logs.read"}
         for capability in capabilities:
-            await auth.assign_group_capability("listeners", capability)
-        await auth.add_user_to_group("user", "listeners")
-        _, credential = await auth.create_access_token("user", "token", capabilities=capabilities)
+            await auth.assign_group_capability((await auth.get_group("listeners"))["id"], capability)
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("listeners"))["id"])
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=capabilities)
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             assert (await message(socket, "listen_state", {"namespace": "*", "entity_id": "*"}))["response_success"]
@@ -335,8 +411,8 @@ async def test_active_token_invalidation_is_targeted(tmp_path, change):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_user("other", "Other")
-        token, credential = await auth.create_access_token("user", "token", capabilities=set())
-        _, other_credential = await auth.create_access_token("other", "token", capabilities=set())
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
+        _, other_credential = await auth.create_access_token((await auth.get_user("other"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket, client.ws_connect("/stream") as other:
             assert (await message(socket, "hello", {"client_name": "user", "token": credential}))["response_success"]
             assert (await message(other, "hello", {"client_name": "other", "token": other_credential}))["response_success"]
@@ -347,11 +423,11 @@ async def test_active_token_invalidation_is_targeted(tmp_path, change):
             if change == "revoke":
                 await auth.revoke_access_token(token.id)
             elif change == "disable_enable":
-                await auth.disable_user("user")
+                await auth.disable_user((await auth.get_user("user"))["id"])
                 assert handler._invalidated
-                await auth.enable_user("user")
+                await auth.enable_user((await auth.get_user("user"))["id"])
             else:
-                await auth.delete_user("user")
+                await auth.delete_user((await auth.get_user("user"))["id"])
             assert handler._invalidated
             assert not handler.authed
             assert not handler.subscriptions["state"] and not handler.subscriptions["event"]
@@ -364,7 +440,7 @@ async def test_active_token_invalidation_is_targeted(tmp_path, change):
 async def test_session_invalidation_preserves_independent_token(tmp_path, change):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User", password="a long test password")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         cookie = await http_login(client)
         context = await auth.validate_session(cookie)
         async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as session_socket:
@@ -378,7 +454,7 @@ async def test_session_invalidation_preserves_independent_token(tmp_path, change
                 if change == "revoke":
                     await auth.revoke_session(context.credential_id)
                 else:
-                    await auth.set_password("user", "another long test password", recovery=change == "reset")
+                    await auth.set_password((await auth.get_user("user"))["id"], "another long test password", recovery=change == "reset")
                 assert session_handler._invalidated and not token_handler._invalidated
                 assert (await session_socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
                 assert (await message(token_socket, "get_auth_context"))["response_success"]
@@ -391,7 +467,7 @@ async def test_idle_deadlines_are_refreshed_and_obsolete_entries_ignored(tmp_pat
     async with managed_server(tmp_path, config=config) as (auth, stream, client):
         await auth.create_user("user", "User", password="a long test password")
         await http_login(client)
-        _, token = await auth.create_access_token("user", "expires", capabilities=set(), expires_at=now + timedelta(seconds=60))
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "expires", capabilities=set(), expires_at=now + timedelta(seconds=60))
         async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as session_socket:
             assert (await message(session_socket, "hello", {"client_name": "session"}))["response_success"]
             async with client.ws_connect("/stream") as token_socket:
@@ -439,9 +515,9 @@ async def test_slow_consumer_is_bounded_and_other_connection_continues(tmp_path)
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        _, token = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         async with client.ws_connect("/stream") as slow, client.ws_connect("/stream") as other:
             assert (await message(slow, "hello", {"client_name": "slow", "token": token}))["response_success"]
             assert (await message(other, "hello", {"client_name": "other", "token": token}))["response_success"]
@@ -475,10 +551,10 @@ async def test_revocation_does_not_wait_for_slow_transport(tmp_path):
         await auth.create_user("user", "User")
         await auth.create_user("other", "Other")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
-        _, other_credential = await auth.create_access_token("other", "token", capabilities=set())
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
+        _, other_credential = await auth.create_access_token((await auth.get_user("other"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as slow, client.ws_connect("/stream") as other:
             assert (await message(slow, "hello", {"client_name": "slow", "token": credential}))["response_success"]
             assert (await message(other, "hello", {"client_name": "other", "token": other_credential}))["response_success"]
@@ -508,9 +584,9 @@ async def test_revocation_cancels_inflight_stream_request(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -535,7 +611,7 @@ async def test_revocation_cancels_inflight_stream_request(tmp_path):
 async def test_failed_runtime_recovery_closes_connections(tmp_path, monkeypatch):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
-        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -558,8 +634,8 @@ async def test_cancelled_committed_mutation_recovers_and_invalidates(tmp_path, m
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_user("other", "Other")
-        token, credential = await auth.create_access_token("user", "token", capabilities=set())
-        _, other_credential = await auth.create_access_token("other", "token", capabilities=set())
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
+        _, other_credential = await auth.create_access_token((await auth.get_user("other"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket, client.ws_connect("/stream") as other:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             assert (await message(other, "hello", {"client_name": "other", "token": other_credential}))["response_success"]
@@ -595,7 +671,7 @@ async def test_cancelled_committed_mutation_recovers_and_invalidates(tmp_path, m
 async def test_cancelled_rolled_back_mutation_recovers_without_disconnect(tmp_path, monkeypatch):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
-        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -609,7 +685,7 @@ async def test_cancelled_rolled_back_mutation_recovers_without_disconnect(tmp_pa
                 await audit(session, action, **kwargs)
 
             monkeypatch.setattr(auth, "_audit", pause_before_commit)
-            mutation = asyncio.create_task(auth.disable_user("user"))
+            mutation = asyncio.create_task(auth.disable_user((await auth.get_user("user"))["id"]))
             await asyncio.wait_for(entered.wait(), timeout=5)
             assert not auth.runtime_available and not handler._invalidated
             mutation.cancel()
@@ -623,7 +699,7 @@ async def test_cancelled_rolled_back_mutation_recovers_without_disconnect(tmp_pa
 async def test_transient_publication_failure_recovers_committed_state(tmp_path, monkeypatch):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
-        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -647,7 +723,7 @@ async def test_transient_publication_failure_recovers_committed_state(tmp_path, 
 async def test_rolled_back_mutation_does_not_invalidate_connection(tmp_path, monkeypatch):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
-        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -664,7 +740,7 @@ async def test_rolled_back_mutation_does_not_invalidate_connection(tmp_path, mon
 
             monkeypatch.setattr(auth.storage, "begin", failed_commit)
             with pytest.raises(RuntimeError, match="commit rejected"):
-                await auth.disable_user("user")
+                await auth.disable_user((await auth.get_user("user"))["id"])
             monkeypatch.setattr(auth.storage, "begin", begin)
             assert auth.runtime_available and not handler._invalidated
             assert (await message(socket, "get_auth_context"))["response_success"]
@@ -674,7 +750,7 @@ async def test_expiring_token_closes_idle_socket_without_polling(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         _, credential = await auth.create_access_token(
-            "user", "token", capabilities=set(), expires_at=datetime.now(UTC) + timedelta(seconds=1)
+            (await auth.get_user("user"))["id"], "token", capabilities=set(), expires_at=datetime.now(UTC) + timedelta(seconds=1)
         )
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
@@ -687,14 +763,14 @@ async def test_unrelated_permission_change_does_not_close_scoped_token(tmp_path)
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.bootstrap_administrator("admin", "x" * 15)
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("admin", "readers")
-        _, credential = await auth.create_access_token("admin", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("admin"))["id"], (await auth.get_group("readers"))["id"])
+        _, credential = await auth.create_access_token((await auth.get_user("admin"))["id"], "token", capabilities={"state.read"})
         async with client.ws_connect("/stream") as socket:
             hello = await message(socket, "hello", {"client_name": "client", "token": credential})
             assert hello["response_success"] and not hello["data"]["auth"]["is_administrator"]
             handler = next(iter(stream.handlers.values()))
-            await auth.assign_group_capability("readers", "event.listen")
+            await auth.assign_group_capability((await auth.get_group("readers"))["id"], "event.listen")
             assert not handler._invalidated
             assert (await message(socket, "get_state"))["response_success"]
 
@@ -706,8 +782,8 @@ async def test_passive_event_delivery_does_not_extend_idle_deadline(tmp_path, mo
     async with managed_server(tmp_path, config=config) as (auth, stream, client):
         await auth.create_user("user", "User", password="a long test password")
         await auth.create_group("listeners", "Listeners")
-        await auth.assign_group_capability("listeners", "event.listen")
-        await auth.add_user_to_group("user", "listeners")
+        await auth.assign_group_capability((await auth.get_group("listeners"))["id"], "event.listen")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("listeners"))["id"])
         await http_login(client)
         async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
             assert (await message(socket, "hello", {"client_name": "session"}))["response_success"]
@@ -789,9 +865,9 @@ async def test_token_permission_change_closes_connection(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        token, credential = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -804,7 +880,7 @@ async def test_invalidation_is_idempotent_and_shutdown_cleans_timers(tmp_path, m
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
         _, credential = await auth.create_access_token(
-            "user", "token", capabilities=set(), expires_at=datetime.now(UTC) + timedelta(hours=1)
+            (await auth.get_user("user"))["id"], "token", capabilities=set(), expires_at=datetime.now(UTC) + timedelta(hours=1)
         )
         audit = AsyncMock(wraps=auth.audit_stream_invalidation)
         monkeypatch.setattr(auth, "audit_stream_invalidation", audit)
@@ -823,7 +899,7 @@ async def test_invalidation_is_idempotent_and_shutdown_cleans_timers(tmp_path, m
 async def test_auth_disposal_invalidates_active_connection(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("user", "User")
-        _, credential = await auth.create_access_token("user", "token", capabilities=set())
+        _, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
             handler = next(iter(stream.handlers.values()))
@@ -855,7 +931,7 @@ async def test_security_closure_is_audited_without_credentials(tmp_path, caplog)
     with caplog.at_level(logging.INFO, logger=logger.name):
         async with managed_server(tmp_path, logger=logger) as (auth, _, client):
             await auth.create_user("user", "User")
-            token, credential = await auth.create_access_token("user", "token", capabilities=set())
+            token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
             async with client.ws_connect("/stream") as socket:
                 assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
                 await auth.revoke_access_token(token.id)
@@ -874,7 +950,7 @@ async def test_expiry_discovered_during_publication_is_audited(tmp_path, monkeyp
         async with managed_server(tmp_path, logger=logger) as (auth, _, client):
             await auth.create_user("user", "User")
             _, credential = await auth.create_access_token(
-                "user", "token", capabilities=set(), expires_at=now + timedelta(seconds=10)
+                (await auth.get_user("user"))["id"], "token", capabilities=set(), expires_at=now + timedelta(seconds=10)
             )
             async with client.ws_connect("/stream") as socket:
                 assert (await message(socket, "hello", {"client_name": "client", "token": credential}))["response_success"]
@@ -903,7 +979,7 @@ async def test_cookie_auth_requires_valid_origin(tmp_path, bad_origin):
 async def test_bearer_precedence_and_no_downgrade(tmp_path):
     async with managed_server(tmp_path, legacy=True) as (auth, _, client):
         await auth.create_user("user", "User", password="a long test password")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         await http_login(client)
         async with client.ws_connect("/stream") as socket:
             hello = await message(socket, "hello", {"client_name": "cli", "token": token})
@@ -928,13 +1004,13 @@ async def test_token_revocation_expiration_and_owner(tmp_path, change):
     async with managed_server(tmp_path) as (auth, _, client):
         await auth.create_user("user", "User")
         expiry = datetime.now(UTC) - timedelta(seconds=1) if change == "expired" else None
-        token, credential = await auth.create_access_token("user", "token", capabilities=set(), expires_at=expiry)
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set(), expires_at=expiry)
         if change == "revoke":
             await auth.revoke_access_token(token.id)
         elif change == "disable":
-            await auth.disable_user("user")
+            await auth.disable_user((await auth.get_user("user"))["id"])
         elif change == "delete":
-            await auth.delete_user("user")
+            await auth.delete_user((await auth.get_user("user"))["id"])
         async with client.ws_connect("/stream") as socket:
             response = await message(socket, "hello", {"client_name": "cli", "token": credential})
             assert not response["response_success"]
@@ -957,7 +1033,7 @@ async def test_invalid_session_cannot_authenticate(tmp_path, monkeypatch, change
             elif change == "revoke":
                 await auth.revoke_session(context.credential_id)
             else:
-                await auth.disable_user("user")
+                await auth.disable_user((await auth.get_user("user"))["id"])
         async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
             assert not (await message(socket, "hello", {"client_name": "browser"}))["response_success"]
 
@@ -966,9 +1042,9 @@ async def test_admin_owned_token_metadata_is_restricted(tmp_path):
     async with managed_server(tmp_path) as (auth, _, client):
         await auth.bootstrap_administrator("admin", "x" * 15)
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("admin", "readers")
-        _, token = await auth.create_access_token("admin", "limited", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("admin"))["id"], (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token((await auth.get_user("admin"))["id"], "limited", capabilities={"state.read"})
         async with client.ws_connect("/stream") as socket:
             result = await message(socket, "hello", {"client_name": "cli", "token": token})
             assert result["data"]["auth"]["capabilities"] == ["state.read"]
@@ -981,8 +1057,8 @@ async def test_session_activity_only_for_inbound_requests(tmp_path, monkeypatch)
     async with managed_server(tmp_path, config=AuthConfig(session_idle_timeout=60, session_max_lifetime=200)) as (auth, stream, client):
         await auth.create_user("user", "User", password="a long test password")
         await auth.create_group("listeners", "Listeners")
-        await auth.assign_group_capability("listeners", "event.listen")
-        await auth.add_user_to_group("user", "listeners")
+        await auth.assign_group_capability((await auth.get_group("listeners"))["id"], "event.listen")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("listeners"))["id"])
         credential = await http_login(client)
         context = await auth.validate_session(credential)
         async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
@@ -1005,7 +1081,7 @@ async def test_session_activity_only_for_inbound_requests(tmp_path, monkeypatch)
 async def test_malformed_rate_limited_and_unsupported_transport(tmp_path):
     async with managed_server(tmp_path) as (auth, _, client):
         await auth.create_user("user", "User")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         with pytest.raises(ValueError, match="WebSocket"):
             ManagedADStream(MagicMock(auth=auth), web.Application(), "sockjs")
         async with client.ws_connect("/stream") as socket:
@@ -1022,9 +1098,9 @@ async def test_python_client_token_metadata_reconnect_and_capabilities(tmp_path)
     async with managed_server(tmp_path) as (auth, _, server):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        _, token = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         client = StreamClient(str(server.make_url("/")), token=token)
         assert client.has_capability("state.read") is None
         await client.connect()
@@ -1034,7 +1110,7 @@ async def test_python_client_token_metadata_reconnect_and_capabilities(tmp_path)
         assert (await client.get_auth_context())["auth_method"] == "access_token"
         await client.close()
         assert client.auth_context is None
-        await auth.remove_user_from_group("user", "readers")
+        await auth.remove_user_from_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
         await client.connect()
         assert client.has_capability("state.read") is False
         await client.close()
@@ -1047,7 +1123,7 @@ async def test_python_client_token_metadata_reconnect_and_capabilities(tmp_path)
 async def test_malformed_request_type_does_not_close_managed_connection(tmp_path):
     async with managed_server(tmp_path) as (auth, _, server):
         await auth.create_user("user", "User")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         async with server.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
             await socket.send_json({"request_type": "", "request_id": "bad"})
@@ -1060,7 +1136,7 @@ async def test_auth_failure_does_not_downgrade_or_log_credentials(tmp_path, capl
     logger = logging.getLogger("test-managed-stream-errors")
     async with managed_server(tmp_path, legacy=True, logger=logger) as (auth, stream, server):
         await auth.create_user("user", "User")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         auth.validate_access_token = AsyncMock(side_effect=RuntimeError(f"sensitive {token}"))
         with caplog.at_level(logging.DEBUG, logger=logger.name):
             async with server.ws_connect("/stream") as socket:
@@ -1078,7 +1154,7 @@ async def test_stream_authentication_audit_records(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger=logger.name):
         async with managed_server(tmp_path, logger=logger) as (auth, _, server):
             await auth.create_user("user", "User", password="a long test password")
-            _, token = await auth.create_access_token("user", "token", capabilities=set())
+            _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
             session = await http_login(server)
             async with server.ws_connect("/stream") as socket:
                 assert (await message(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
@@ -1093,9 +1169,9 @@ async def test_adctl_token_whoami_and_state_without_secret_output(tmp_path):
     async with managed_server(tmp_path, legacy=True) as (auth, _, server):
         await auth.create_user("user", "User")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("user", "readers")
-        _, token = await auth.create_access_token("user", "token", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("user"))["id"], (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities={"state.read"})
         env = os.environ.copy()
         for key in ("ADCTL_URL", "ADCTL_PROFILE", "ADCTL_COOKIE"):
             env.pop(key, None)
@@ -1127,7 +1203,7 @@ async def test_adctl_token_whoami_and_state_without_secret_output(tmp_path):
         code, stdout, stderr = await run("state", "list", "--json")
         assert code == 0, stderr
         assert json.loads(stdout)["sensor.example"]["state"] == "on"
-        _, empty_token = await auth.create_access_token("user", "empty", capabilities=set())
+        _, empty_token = await auth.create_access_token((await auth.get_user("user"))["id"], "empty", capabilities=set())
         env["ADCTL_TOKEN"] = empty_token
         code, stdout, stderr = await run("state", "list", "--json")
         assert code == 5 and stdout == "" and empty_token not in stderr

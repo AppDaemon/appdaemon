@@ -3,6 +3,7 @@
 import asyncio
 import json
 from typing import Optional
+from uuid import UUID
 
 import typer
 from rich.table import Table
@@ -50,6 +51,7 @@ def run(
     prompt_new_password: bool = False,
     prompt_current_password: bool = False,
     resolve_current_session: bool = False,
+    confirmation: str | None = None,
     **data,
 ):
     from .cli import prompt_validated_password, redact_stream_error, run_online, secure_password_prompt, stream_connection
@@ -60,6 +62,36 @@ def run(
 
     async def perform():
         async with stream_connection(url, password, cookie, options) as client:
+            user_mutations = {
+                "user.update",
+                "user.rename",
+                "user.enable",
+                "user.disable",
+                "user.delete",
+                "user.group.add",
+                "user.group.remove",
+                "password.reset",
+                "token.create",
+                "session.revoke_all",
+            }
+            group_mutations = {"group.update", "group.rename", "group.delete", "group.capability.add", "group.capability.remove", "user.group.add", "user.group.remove"}
+            if operation in user_mutations | group_mutations and "auth_management_uuid_v1" not in client.features:
+                raise ProtocolError("Server does not advertise UUID-addressed authentication management")
+            for name_key, id_key, lookup, operations in (
+                ("username", "user_id", "user.get", user_mutations),
+                ("group", "group_id", "group.get", group_mutations),
+            ):
+                if operation in operations and name_key in data:
+                    record = await client.request("auth_manage", {"operation": lookup, name_key: data.pop(name_key)})
+                    identifier = record.get("id") if isinstance(record, dict) else None
+                    try:
+                        if not isinstance(identifier, str) or str(UUID(identifier)) != identifier:
+                            raise ValueError
+                    except ValueError as error:
+                        raise ProtocolError(f"Server returned an invalid {id_key}") from error
+                    data[id_key] = identifier
+            if confirmation is not None:
+                confirm(ctx, confirmation)
             if resolve_current_session:
                 account = await client.request("auth_manage", {"operation": "account.get"})
                 data["session_id"] = account["current_session_id"]
@@ -176,6 +208,13 @@ def user_update(ctx: typer.Context, username: str, display_name: str):
     run(ctx, "user.update", username=username, display_name=display_name)
 
 
+@user_app.command("rename")
+def user_rename(ctx: typer.Context, selector: str, new_username: str, by_id: bool = typer.Option(False, "--id", help="Treat SELECTOR as a user UUID.")):
+    """Rename a user by name, or by UUID with --id."""
+    target = {"user_id": selector} if by_id else {"username": selector}
+    run(ctx, "user.rename", new_username=new_username, **target)
+
+
 @user_app.command("enable")
 def user_enable(ctx: typer.Context, username: str):
     """Enable a user."""
@@ -185,15 +224,13 @@ def user_enable(ctx: typer.Context, username: str):
 @user_app.command("disable")
 def user_disable(ctx: typer.Context, username: str):
     """Disable a user and revoke interactive sessions."""
-    confirm(ctx, f"Disable {username}?")
-    run(ctx, "user.disable", username=username)
+    run(ctx, "user.disable", username=username, confirmation=f"Disable {username}?")
 
 
 @user_app.command("delete")
 def user_delete(ctx: typer.Context, username: str):
     """Delete a user."""
-    confirm(ctx, f"Delete {username}?")
-    run(ctx, "user.delete", username=username)
+    run(ctx, "user.delete", username=username, confirmation=f"Delete {username}?")
 
 
 @capability_app.command("list")
@@ -226,11 +263,17 @@ def group_update(ctx: typer.Context, group: str, description: str = typer.Option
     run(ctx, "group.update", group=group, description=description)
 
 
+@group_app.command("rename")
+def group_rename(ctx: typer.Context, selector: str, new_name: str, by_id: bool = typer.Option(False, "--id", help="Treat SELECTOR as a group UUID.")):
+    """Rename a capability group by name, or by UUID with --id."""
+    target = {"group_id": selector} if by_id else {"group": selector}
+    run(ctx, "group.rename", new_name=new_name, **target)
+
+
 @group_app.command("delete")
 def group_delete(ctx: typer.Context, group: str):
     """Delete a capability group."""
-    confirm(ctx, f"Delete group {group}?")
-    run(ctx, "group.delete", group=group)
+    run(ctx, "group.delete", group=group, confirmation=f"Delete group {group}?")
 
 
 @group_capability_app.command("add")
@@ -242,8 +285,7 @@ def group_capability_add(ctx: typer.Context, group: str, capability: str):
 @group_capability_app.command("remove")
 def group_capability_remove(ctx: typer.Context, group: str, capability: str):
     """Remove a capability from a group."""
-    confirm(ctx, f"Remove {capability} from {group}?")
-    run(ctx, "group.capability.remove", group=group, capability=capability)
+    run(ctx, "group.capability.remove", group=group, capability=capability, confirmation=f"Remove {capability} from {group}?")
 
 
 @user_group_app.command("add")
@@ -255,8 +297,7 @@ def user_group_add(ctx: typer.Context, username: str, group: str):
 @user_group_app.command("remove")
 def user_group_remove(ctx: typer.Context, username: str, group: str):
     """Remove a user from a group."""
-    confirm(ctx, f"Remove {username} from {group}?")
-    run(ctx, "user.group.remove", username=username, group=group)
+    run(ctx, "user.group.remove", username=username, group=group, confirmation=f"Remove {username} from {group}?")
 
 
 @user_app.command("password-policy")
@@ -370,11 +411,10 @@ def session_revoke(ctx: typer.Context, session_id: str, admin: bool = typer.Opti
 @session_app.command("revoke-all")
 def session_revoke_all(ctx: typer.Context, user: Optional[str] = typer.Option(None, "--user")):
     """Revoke all personal sessions, or all sessions for a selected user."""
-    confirm(ctx, "Revoke all selected sessions?")
     if user:
-        run(ctx, "session.revoke_all", username=user)
+        run(ctx, "session.revoke_all", username=user, confirmation="Revoke all selected sessions?")
     else:
-        run(ctx, "self.session.revoke_all")
+        run(ctx, "self.session.revoke_all", confirmation="Revoke all selected sessions?")
 
 
 @session_app.command("revoke-others")
@@ -401,5 +441,4 @@ def password_change(ctx: typer.Context, force: bool = typer.Option(False, "--for
 @password_app.command("reset")
 def password_reset(ctx: typer.Context, username: str, force: bool = typer.Option(False, "--force", help="Override the password strength policy.")):
     """Reset a user's password as an administrator."""
-    confirm(ctx, f"Reset the password for {username}?")
-    run(ctx, "password.reset", username=username, force=force, prompt_new_password=True)
+    run(ctx, "password.reset", username=username, force=force, prompt_new_password=True, confirmation=f"Reset the password for {username}?")

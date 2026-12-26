@@ -22,7 +22,7 @@ async def test_appdaemon_stop_closes_isolated_managed_connections(configured_app
     async with configured_appdaemon(extra_ad_cfg=config) as (ad, _):
         await ad.initialize()
         await ad.auth.create_user("user", "User")
-        _, credential = await ad.auth.create_access_token("user", "token", capabilities=set())
+        _, credential = await ad.auth.create_access_token((await ad.auth.get_user("user"))["id"], "token", capabilities=set())
         app = web.Application()
         stream = ManagedADStream(ad, app, "ws")
         async with TestClient(TestServer(app)) as client, client.ws_connect("/stream") as socket:

@@ -26,12 +26,12 @@ def test_credentials_ownership_and_invalidation(tmp_path, logging_obj, caplog):
                 ad = main.AD
                 loop.run_until_complete(ad.auth.create_user("alice", "Alice", password="alice long password"))
                 loop.run_until_complete(ad.auth.create_user("bob", "Bob", password="bob longer password"))
-                loop.run_until_complete(ad.auth.add_user_to_group("alice", "readers"))
-                loop.run_until_complete(ad.auth.add_user_to_group("bob", "readers"))
+                loop.run_until_complete(ad.auth.add_user_to_group(loop.run_until_complete(ad.auth.get_user("alice"))["id"], loop.run_until_complete(ad.auth.get_group("readers"))["id"]))
+                loop.run_until_complete(ad.auth.add_user_to_group(loop.run_until_complete(ad.auth.get_user("bob"))["id"], loop.run_until_complete(ad.auth.get_group("readers"))["id"]))
                 loop.run_until_complete(ad.auth.create_group("auth-managers", "Scoped auth capability"))
-                loop.run_until_complete(ad.auth.assign_group_capability("auth-managers", "auth.manage"))
-                loop.run_until_complete(ad.auth.add_user_to_group("admin", "auth-managers"))
-                _, admin_token = loop.run_until_complete(ad.auth.create_access_token("admin", "admin-scoped", capabilities={"auth.manage"}))
+                loop.run_until_complete(ad.auth.assign_group_capability(loop.run_until_complete(ad.auth.get_group("auth-managers"))["id"], "auth.manage"))
+                loop.run_until_complete(ad.auth.add_user_to_group(loop.run_until_complete(ad.auth.get_user("admin"))["id"], loop.run_until_complete(ad.auth.get_group("auth-managers"))["id"]))
+                _, admin_token = loop.run_until_complete(ad.auth.create_access_token(loop.run_until_complete(ad.auth.get_user("admin"))["id"], "admin-scoped", capabilities={"auth.manage"}))
                 ad.start()
 
                 async def exercise():
@@ -64,6 +64,7 @@ def test_credentials_ownership_and_invalidation(tmp_path, logging_obj, caplog):
                             return await ws.receive_json(timeout=10)
 
                         account = (await request(alice, "account.get"))["data"]
+                        bob_id = (await request(admin, "user.get", username="bob"))["data"]["id"]
                         assert account["username"] == "alice"
                         current_id = account["current_session_id"]
                         sessions = (await request(alice, "self.session.list"))["data"]
@@ -95,13 +96,13 @@ def test_credentials_ownership_and_invalidation(tmp_path, logging_obj, caplog):
                         assert denied["error_code"] == "forbidden"
                         assert (await request(alice, "self.token.capabilities.set", token_id=token_id, capabilities=["auth.manage"]))["error_code"] == "conflict"
                         assert (await request(alice, "self.token.update", token_id=token_id, name="renamed"))["data"]["name"] == "renamed"
-                        admin_created = await request(admin, "token.create", username="bob", name="bob-token", capabilities=["event.listen"])
+                        admin_created = await request(admin, "token.create", user_id=bob_id, name="bob-token", capabilities=["event.listen"])
                         assert admin_created["response_success"]
                         bob_token_id = admin_created["data"]["token"]["id"]
                         assert (await request(admin, "token.get", token_id=bob_token_id))["data"]["username"] == "bob"
                         assert (await request(admin, "token.revoke", token_id=bob_token_id))["response_success"]
                         alice_survivor = (await request(alice, "self.token.create", name="survivor", capabilities=["state.read"]))["data"]["credential"]
-                        bob_survivor = (await request(admin, "token.create", username="bob", name="survivor", capabilities=["state.read"]))["data"]["credential"]
+                        bob_survivor = (await request(admin, "token.create", user_id=bob_id, name="survivor", capabilities=["state.read"]))["data"]["credential"]
 
                         async def cli_command(*args, user="alice", password="alice long password", extra_input=""):
                             ad.auth.rate_limiter.attempts.clear()
@@ -189,7 +190,7 @@ def test_credentials_ownership_and_invalidation(tmp_path, logging_obj, caplog):
                         async with aiohttp.ClientSession() as token_http:
                             response = await token_http.get(base + "/api/appdaemon/state", headers={"Authorization": f"Bearer {alice_survivor}"})
                             assert response.status == 200
-                        assert (await request(admin, "password.reset", username="bob", new_password="different bob password"))["response_success"]
+                        assert (await request(admin, "password.reset", user_id=bob_id, new_password="different bob password"))["response_success"]
                         assert (await bob.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
                         async with aiohttp.ClientSession() as token_http:
                             response = await token_http.get(base + "/api/appdaemon/state", headers={"Authorization": f"Bearer {bob_survivor}"})

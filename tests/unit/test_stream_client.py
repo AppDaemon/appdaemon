@@ -69,7 +69,37 @@ async def test_successful_handshake_and_request():
     async with stream_server(handler) as url, StreamClient(url, client_name="independent-client") as client:
         assert client.server_version == "5.0.0"
         assert client.stream_version == 1
+        assert client.features == frozenset()
         assert await client.request("get_state") == {"ok": True}
+
+
+async def test_feature_discovery_and_clear_on_close():
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            await socket.send_json(success(message.json(), {"version": "5.0.0", "features": ["auth_management_uuid_v1"]}))
+        return socket
+
+    async with stream_server(handler) as url:
+        client = StreamClient(url)
+        async with client:
+            assert client.features == {"auth_management_uuid_v1"}
+        assert not client.features
+
+
+@pytest.mark.parametrize("features", ["auth_management_uuid_v1", [1], None])
+async def test_malformed_hello_features_are_rejected(features):
+    async def handler(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for message in socket:
+            await socket.send_json(success(message.json(), {"version": "5.0.0", "features": features}))
+        return socket
+
+    async with stream_server(handler) as url:
+        with pytest.raises(ProtocolError, match="features"):
+            await StreamClient(url).connect()
 
 
 async def test_import_and_use_without_cli_modules():

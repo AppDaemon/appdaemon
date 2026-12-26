@@ -444,7 +444,7 @@ async def test_public_static_routes_ignore_invalid_credentials_but_protected_rou
     async with ad.storage.session() as session:
         await session.execute(update(AuthSession).where(AuthSession.id == expired_context.credential_id).values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
         await session.commit()
-    _, token = await ad.auth.create_access_token("admin", "scoped", capabilities={"state.read"})
+    _, token = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "scoped", capabilities={"state.read"})
 
     auth = ManagedHTTPAuth(ad.auth)
     ad.http.app = web.Application(middlewares=[auth.middleware])

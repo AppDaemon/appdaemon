@@ -22,6 +22,7 @@ from argon2.exceptions import Argon2Error, VerificationError, VerifyMismatchErro
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Table, Text, Column, or_, select, text, update
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy.engine import CursorResult, Result
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import ColumnElement
@@ -84,6 +85,7 @@ class _AuditAction(str, Enum):
     AUTHENTICATION_FAILED = "auth.authentication.failed"
     USER_CREATED = "auth.user.created"
     USER_MODIFIED = "auth.user.modified"
+    USER_RENAMED = "auth.user.renamed"
     USER_DELETED = "auth.user.deleted"
     USER_ENABLED = "auth.user.enabled"
     USER_DISABLED = "auth.user.disabled"
@@ -97,6 +99,7 @@ class _AuditAction(str, Enum):
     SESSION_REVOKED = "auth.session.revoked"
     GROUP_CREATED = "auth.group.created"
     GROUP_MODIFIED = "auth.group.modified"
+    GROUP_RENAMED = "auth.group.renamed"
     GROUP_DELETED = "auth.group.deleted"
     MEMBERSHIP_CHANGED = "auth.membership.changed"
     CAPABILITY_ASSIGNED = "auth.capability.assigned"
@@ -218,6 +221,7 @@ INITIAL_CAPABILITIES = {
 ADMINISTRATORS_GROUP_ID = "00000000-0000-4000-8000-000000000001"
 
 _management_actor: ContextVar[str | None] = ContextVar("auth_management_actor", default=None)
+_management_actor_info: ContextVar[dict[str, str] | None] = ContextVar("auth_management_actor_info", default=None)
 TECHNICAL_PASSWORD_MAX_BYTES = 4096
 
 
@@ -245,6 +249,8 @@ class AuthContext:
     method: str = "anonymous"
     effective_capabilities: frozenset[str] = frozenset()
     current_validator: Callable[[], Awaitable["AuthContext | None"]] | None = None
+    username: str | None = None
+    display_name: str | None = None
 
     def has_capability(self, capability: str) -> bool:
         return capability in self.effective_capabilities
@@ -302,6 +308,7 @@ class RuntimeAuthorizationChange:
     expired_tokens: frozenset[str] = frozenset()
     expired_sessions: frozenset[str] = frozenset()
     unrecoverable: bool = False
+    identity_users: frozenset[str] = frozenset()
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -561,6 +568,11 @@ class AuthManager:
                 return None if user is None else (user.enabled, user.administrator, user.capabilities)
 
             changed_users = frozenset(user_id for user_id in previous.users.keys() | users.keys() if user_authorization(previous.users.get(user_id)) != user_authorization(users.get(user_id)))
+            identity_users = frozenset(
+                user_id for user_id in previous.users.keys() & users.keys()
+                if (previous.users[user_id].username, previous.users[user_id].display_name)
+                != (users[user_id].username, users[user_id].display_name)
+            )
             changed_tokens = frozenset(token_id for token_id in previous.tokens.keys() | tokens.keys() if previous.tokens.get(token_id) != tokens.get(token_id))
             changed_sessions = frozenset(
                 session_id
@@ -588,8 +600,8 @@ class AuthManager:
                     or (self._session_idle_timeout and _as_utc(interactive.last_activity_at) + timedelta(seconds=self._session_idle_timeout) <= now)
                 )
             )
-            if changed_users or changed_tokens or changed_sessions:
-                self._notify_runtime_change(RuntimeAuthorizationChange(changed_users, changed_tokens, changed_sessions, expired_tokens, expired_sessions))
+            if changed_users or changed_tokens or changed_sessions or identity_users:
+                self._notify_runtime_change(RuntimeAuthorizationChange(changed_users, changed_tokens, changed_sessions, expired_tokens, expired_sessions, identity_users=identity_users))
         self._published_runtime = published
 
     def _schedule_runtime_recovery(self) -> None:
@@ -636,6 +648,8 @@ class AuthManager:
         async with self._security_lock:
             if actor is not None:
                 self.require_management_identity(actor, administrator=administrator)
+                if _management_actor_info.get() is not None:
+                    _management_actor_info.set(self._audit_identity(actor))
             self._runtime = None
             self._runtime_revision += 1
             try:
@@ -687,12 +701,14 @@ class AuthManager:
             return self._runtime_context(user_id, method, credential_id)
 
         return AuthContext(
-            principal=f"user:{user.username}",
+            principal=f"user:{user_id}",
             user_id=user_id,
             credential_id=credential_id,
             method=method,
             effective_capabilities=effective,
             current_validator=validate_current,
+            username=user.username,
+            display_name=user.display_name,
         )
 
     def resolve_runtime_identity(self, context: AuthContext) -> tuple[AuthContext, bool] | None:
@@ -789,6 +805,7 @@ class AuthManager:
             method=method,
             source=source,
             failure_category=failure_category,
+            metadata=self._audit_identity(context),
         )
 
     async def audit_stream_invalidation(self, context: AuthContext, *, source: str | None, reason: str) -> None:
@@ -800,7 +817,7 @@ class AuthManager:
             method=context.method,
             target=context.credential_id,
             source=source,
-            metadata={"reason": reason},
+            metadata={**self._audit_identity(context), "reason": reason},
         )
 
     async def audit_authorization_denial(self, context: AuthContext, *, operation: str, source: str | None = None) -> None:
@@ -813,7 +830,23 @@ class AuthManager:
             target=operation,
             source=source,
             failure_category="insufficient_permissions",
+            metadata=self._audit_identity(context),
         )
+
+    def _audit_identity(self, context: AuthContext | None) -> dict[str, str]:
+        if context is None or context.user_id is None:
+            return {}
+        runtime = self._runtime
+        user = runtime.users.get(context.user_id) if runtime is not None else None
+        username = user.username if user is not None else context.username
+        display_name = user.display_name if user is not None else context.display_name
+        return {
+            key: value for key, value in {
+                "actor_user_id": context.user_id,
+                "actor_username": username,
+                "actor_display_name": display_name,
+            }.items() if value is not None
+        }
 
     async def describe_identity(self, context: AuthContext) -> dict[str, Any] | None:
         username = display_name = None
@@ -1065,8 +1098,8 @@ class AuthManager:
 
     @staticmethod
     def _validate_username(username: str) -> None:
-        if not isinstance(username, str) or username == "" or username.strip() != username:
-            raise CredentialSafetyError("Username must be a non-empty string without surrounding whitespace")
+        if not isinstance(username, str) or not username or len(username) > 255 or username.strip() != username:
+            raise CredentialSafetyError("Username must be 1-255 characters without surrounding whitespace")
 
     async def create_user(
         self,
@@ -1105,13 +1138,13 @@ class AuthManager:
                 outcome="success",
                 actor="system",
                 target=username,
-                metadata={"passwordless": password is None, "policy_override": force_password_policy},
+                metadata={"user_id": user.id, "passwordless": password is None, "policy_override": force_password_policy},
             )
             return user
 
     async def set_password(
         self,
-        username: str,
+        user_id: str,
         password: str,
         *,
         force: bool = False,
@@ -1122,7 +1155,7 @@ class AuthManager:
         self.validate_password(password, force=force, actor_can_override=actor_can_override)
         password_hash = await self.hash_password(password)
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             user.password_hash = password_hash
@@ -1134,8 +1167,8 @@ class AuthManager:
                 action,
                 outcome="success",
                 actor="system",
-                target=username,
-                metadata={"policy_override": force},
+                target=user.username,
+                metadata={"user_id": user.id, "policy_override": force},
             )
             await session.flush()
             return user
@@ -1150,7 +1183,10 @@ class AuthManager:
             user.password_hash = password_hash
             user.modified_at = utcnow()
             await session.execute(update(AuthSession).where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None)).values(revoked_at=utcnow()))
-            await self._audit(session, _AuditAction.PASSWORD_CHANGED, outcome="success", target=user.username, metadata={"policy_override": force})
+            await self._audit(
+                session, _AuditAction.PASSWORD_CHANGED, outcome="success", actor=actor.principal,
+                target=user.username, metadata={**self._audit_identity(actor), "user_id": user.id, "policy_override": force},
+            )
 
     async def authenticate_password(self, username: str, password: str, *, source: str | None = None) -> AuthContext:
         async with self.storage.session() as session:
@@ -1171,7 +1207,14 @@ class AuthManager:
             upgraded = await self.hash_password(password) if await self.password_hash_needs_rehash(password_hash) else password_hash
             async with self.storage.begin() as success_session:
                 result = await success_session.execute(
-                    update(AuthUser).where(AuthUser.id == user.id, AuthUser.enabled.is_(True), AuthUser.password_hash == password_hash).values(password_hash=upgraded, last_login_at=utcnow())
+                    update(AuthUser)
+                    .where(
+                        AuthUser.id == user.id,
+                        AuthUser.username == username,
+                        AuthUser.enabled.is_(True),
+                        AuthUser.password_hash == password_hash,
+                    )
+                    .values(password_hash=upgraded, last_login_at=utcnow())
                 )
                 if not _one_row_updated(result):
                     raise AuthenticationError("Invalid username or password")
@@ -1179,10 +1222,11 @@ class AuthManager:
             self.storage,
             _AuditAction.AUTHENTICATION_SUCCEEDED,
             outcome="success",
-            actor=username,
+            actor=f"user:{user.id}",
             target=username,
             method="password",
             source=source,
+            metadata={"actor_user_id": user.id, "actor_username": username},
         )
         context = self._runtime_context(user.id, "password", None)
         if context is None:
@@ -1225,6 +1269,13 @@ class AuthManager:
                 raise AuthenticationError("User does not exist")
             return await self._describe_user(session, user)
 
+    async def get_user_by_id(self, user_id: str) -> dict[str, Any]:
+        async with self.storage.session() as session:
+            user = await session.get(AuthUser, user_id)
+            if user is None:
+                raise AuthenticationError("User does not exist")
+            return await self._describe_user(session, user)
+
     async def _describe_user(self, session: AsyncSession, user: AuthUser) -> dict[str, Any]:
         groups = (
             await session.scalars(
@@ -1257,14 +1308,32 @@ class AuthManager:
             "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
         }
 
-    async def update_user(self, username: str, display_name: str, *, actor: AuthContext | None = None) -> None:
+    async def update_user(self, user_id: str, display_name: str, *, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             user.display_name = display_name
             user.modified_at = utcnow()
-            await self._audit(session, _AuditAction.USER_MODIFIED, outcome="success", target=username, metadata={"display_name": display_name})
+            await self._audit(session, _AuditAction.USER_MODIFIED, outcome="success", target=user.username, metadata={"user_id": user.id, "display_name": display_name})
+
+    async def rename_user(self, user_id: str, username: str, *, actor: AuthContext | None = None) -> None:
+        self._validate_username(username)
+        try:
+            async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
+                user = await session.get(AuthUser, user_id)
+                if user is None:
+                    raise AuthenticationError("User does not exist")
+                if user.username == username:
+                    return
+                old_name = user.username
+                user.username = username
+                user.modified_at = utcnow()
+                await session.flush()
+                await self._audit(session, _AuditAction.USER_RENAMED, outcome="success", target=user.id,
+                                  metadata={"user_id": user.id, "old_username": old_name, "new_username": username})
+        except IntegrityError as error:
+            raise AuthError("A user with that username already exists") from error
 
     def list_capabilities(self) -> list[dict[str, str]]:
         return [{"id": key, "name": value[0], "description": value[1]} for key, value in sorted(self._capability_registry.items())]
@@ -1281,6 +1350,13 @@ class AuthManager:
                 raise AuthError("Capability group does not exist")
             return await self._describe_group(session, group)
 
+    async def get_group_by_id(self, group_id: str) -> dict[str, Any]:
+        async with self.storage.session() as session:
+            group = await session.get(AuthCapabilityGroup, group_id)
+            if group is None:
+                raise AuthenticationError("Capability group does not exist")
+            return await self._describe_group(session, group)
+
     async def _describe_group(self, session: AsyncSession, group: AuthCapabilityGroup) -> dict[str, Any]:
         await session.refresh(group, attribute_names=["users", "capabilities"])
         return {
@@ -1294,22 +1370,42 @@ class AuthManager:
             "created_at": group.created_at.isoformat(),
         }
 
-    async def update_group(self, name: str, description: str, *, actor: AuthContext | None = None) -> None:
+    async def update_group(self, group_id: str, description: str, *, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == name))
+            group = await session.get(AuthCapabilityGroup, group_id)
             if group is None:
-                raise AuthError("Capability group does not exist")
+                raise AuthenticationError("Capability group does not exist")
             if group.is_system or group.id == ADMINISTRATORS_GROUP_ID:
                 raise ProtectedAdministratorError("Built-in groups cannot be modified")
             group.description = description
-            await self._audit(session, _AuditAction.GROUP_MODIFIED, outcome="success", target=name, metadata={"description": description})
+            await self._audit(session, _AuditAction.GROUP_MODIFIED, outcome="success", target=group.name, metadata={"group_id": group.id, "description": description})
 
-    async def add_user_to_group(self, username: str, group_name: str, *, actor: AuthContext | None = None) -> None:
+    async def rename_group(self, group_id: str, name: str, *, actor: AuthContext | None = None) -> None:
+        if not isinstance(name, str) or not name or len(name) > 255 or name.strip() != name:
+            raise CredentialSafetyError("Group name must be 1-255 characters without surrounding whitespace")
+        try:
+            async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
+                group = await session.get(AuthCapabilityGroup, group_id)
+                if group is None:
+                    raise AuthenticationError("Capability group does not exist")
+                if group.is_system or group.id == ADMINISTRATORS_GROUP_ID:
+                    raise ProtectedAdministratorError("Built-in groups cannot be modified")
+                if group.name == name:
+                    return
+                old_name = group.name
+                group.name = name
+                await session.flush()
+                await self._audit(session, _AuditAction.GROUP_RENAMED, outcome="success", target=group.id,
+                                  metadata={"group_id": group.id, "old_name": old_name, "new_name": name})
+        except IntegrityError as error:
+            raise AuthError("A capability group with that name already exists") from error
+
+    async def add_user_to_group(self, user_id: str, group_id: str, *, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
-            group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name))
+            user = await session.get(AuthUser, user_id)
+            group = await session.get(AuthCapabilityGroup, group_id)
             if user is None or group is None:
-                raise AuthError("User or capability group does not exist")
+                raise AuthenticationError("User or capability group does not exist")
             await session.refresh(user, attribute_names=["groups"])
             await session.refresh(group, attribute_names=["users"])
             if group not in user.groups:
@@ -1319,16 +1415,16 @@ class AuthManager:
                 _AuditAction.MEMBERSHIP_CHANGED,
                 outcome="success",
                 actor="system",
-                target=username,
-                metadata={"group": group_name, "action": "add"},
+                target=user.username,
+                metadata={"user_id": user.id, "group": group.name, "group_id": group.id, "action": "add"},
             )
 
-    async def remove_user_from_group(self, username: str, group_name: str, *, actor: AuthContext | None = None) -> None:
+    async def remove_user_from_group(self, user_id: str, group_id: str, *, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
-            group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name))
+            user = await session.get(AuthUser, user_id)
+            group = await session.get(AuthCapabilityGroup, group_id)
             if user is None or group is None:
-                raise AuthError("User or capability group does not exist")
+                raise AuthenticationError("User or capability group does not exist")
             await session.refresh(user, attribute_names=["groups"])
             await session.refresh(group, attribute_names=["users"])
             if group.id == ADMINISTRATORS_GROUP_ID:
@@ -1340,8 +1436,8 @@ class AuthManager:
                 _AuditAction.MEMBERSHIP_CHANGED,
                 outcome="success",
                 actor="system",
-                target=username,
-                metadata={"group": group_name, "action": "remove"},
+                target=user.username,
+                metadata={"user_id": user.id, "group": group.name, "group_id": group.id, "action": "remove"},
             )
 
     async def _enforce_last_administrator(self, session, *, removing_user_id: str) -> None:
@@ -1356,9 +1452,9 @@ class AuthManager:
         if len(administrators) == 1 and administrators[0].id == removing_user_id:
             raise ProtectedAdministratorError("The last usable administrator cannot be removed")
 
-    async def disable_user(self, username: str, *, actor: AuthContext | None = None) -> AuthUser:
+    async def disable_user(self, user_id: str, *, actor: AuthContext | None = None) -> AuthUser:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             await session.refresh(user, attribute_names=["groups"])
@@ -1370,21 +1466,21 @@ class AuthManager:
                         await self._enforce_last_administrator(session, removing_user_id=user.id)
             user.enabled = False
             await session.execute(__import__("sqlalchemy").update(AuthSession).where(AuthSession.user_id == user.id).where(AuthSession.revoked_at.is_(None)).values(revoked_at=utcnow()))
-            await self._audit(session, _AuditAction.USER_DISABLED, outcome="success", target=username)
+            await self._audit(session, _AuditAction.USER_DISABLED, outcome="success", target=user.username, metadata={"user_id": user.id})
             return user
 
-    async def enable_user(self, username: str, *, actor: AuthContext | None = None) -> AuthUser:
+    async def enable_user(self, user_id: str, *, actor: AuthContext | None = None) -> AuthUser:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             user.enabled = True
-            await self._audit(session, _AuditAction.USER_ENABLED, outcome="success", target=username)
+            await self._audit(session, _AuditAction.USER_ENABLED, outcome="success", target=user.username, metadata={"user_id": user.id})
             return user
 
-    async def delete_user(self, username: str, *, actor: AuthContext | None = None) -> None:
+    async def delete_user(self, user_id: str, *, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             await session.refresh(user, attribute_names=["groups"])
@@ -1393,7 +1489,7 @@ class AuthManager:
                 await session.refresh(admin, attribute_names=["users"])
                 if user in admin.users:
                     await self._enforce_last_administrator(session, removing_user_id=user.id)
-            await self._audit(session, _AuditAction.USER_DELETED, outcome="success", target=username)
+            await self._audit(session, _AuditAction.USER_DELETED, outcome="success", target=user.username, metadata={"user_id": user.id})
             await session.delete(user)
 
     async def bootstrap_administrator(
@@ -1426,7 +1522,7 @@ class AuthManager:
                 outcome="success",
                 actor="system",
                 target=username,
-                metadata={"passwordless": False},
+                metadata={"user_id": user.id, "passwordless": False},
             )
             await self._audit(
                 session,
@@ -1434,22 +1530,22 @@ class AuthManager:
                 outcome="success",
                 actor="system",
                 target=username,
-                metadata={"group": "Administrators", "action": "add"},
+                metadata={"user_id": user.id, "group_id": admin.id, "group": "Administrators", "action": "add"},
             )
             await self._audit(
                 session,
                 _AuditAction.ADMIN_BOOTSTRAP,
                 outcome="success",
-                actor=username,
-                target=username,
+                actor="system",
+                target=user.id,
                 method="offline",
-                metadata={"password_policy_override": force},
+                metadata={"username": username, "password_policy_override": force},
             )
             return user
 
     async def create_access_token(
         self,
-        username: str,
+        user_id: str,
         name: str,
         *,
         expires_at: datetime | None = None,
@@ -1460,7 +1556,7 @@ class AuthManager:
         credential = "ad_at_" + secrets.token_urlsafe(32)
         credential_hash = hashlib.sha256(credential.encode("ascii")).hexdigest()
         async with self._security_transaction(actor=actor, administrator=administrator) as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             if actor is not None and not administrator and actor.user_id != user.id:
@@ -1496,9 +1592,9 @@ class AuthManager:
                 session,
                 _AuditAction.TOKEN_CREATED,
                 outcome="success",
-                actor=username if actor is None else actor.principal,
+                actor="system" if actor is None else actor.principal,
                 target=token.id,
-                metadata={"owner": username, "name": name, "expires": expires_at.isoformat() if expires_at else None},
+                metadata={"owner": user.username, "user_id": user.id, "name": name, "expires": expires_at.isoformat() if expires_at else None},
             )
             return token, credential
 
@@ -1556,26 +1652,26 @@ class AuthManager:
                 _AuditAction.GROUP_CREATED,
                 outcome="success",
                 target=name,
-                metadata={"system": is_system},
+                metadata={"group_id": group.id, "system": is_system},
             )
             return group
 
-    async def delete_group(self, name: str, *, actor: AuthContext | None = None) -> None:
+    async def delete_group(self, group_id: str, *, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == name))
+            group = await session.get(AuthCapabilityGroup, group_id)
             if group is None:
-                raise AuthError("Capability group does not exist")
+                raise AuthenticationError("Capability group does not exist")
             if group.id == ADMINISTRATORS_GROUP_ID or group.is_system:
                 raise ProtectedAdministratorError("The built-in Administrators group cannot be deleted")
-            await self._audit(session, _AuditAction.GROUP_DELETED, outcome="success", target=name)
+            await self._audit(session, _AuditAction.GROUP_DELETED, outcome="success", target=group.name, metadata={"group_id": group.id})
             await session.delete(group)
 
-    async def assign_group_capability(self, group_name: str, capability_id: str, *, protect_system: bool = False, actor: AuthContext | None = None) -> None:
+    async def assign_group_capability(self, group_id: str, capability_id: str, *, protect_system: bool = False, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name))
+            group = await session.get(AuthCapabilityGroup, group_id)
             capability = await session.get(AuthCapability, capability_id)
             if group is None:
-                raise AuthError("Capability group does not exist")
+                raise AuthenticationError("Capability group does not exist")
             if protect_system and (group.is_system or group.id == ADMINISTRATORS_GROUP_ID):
                 raise ProtectedAdministratorError("Built-in groups cannot be modified")
             if capability is None or capability_id not in self._capability_registry:
@@ -1587,16 +1683,16 @@ class AuthManager:
                 session,
                 _AuditAction.CAPABILITY_ASSIGNED,
                 outcome="success",
-                target=group_name,
-                metadata={"capability": capability_id},
+                target=group.name,
+                metadata={"group_id": group.id, "capability": capability_id},
             )
 
-    async def remove_group_capability(self, group_name: str, capability_id: str, *, protect_system: bool = False, actor: AuthContext | None = None) -> None:
+    async def remove_group_capability(self, group_id: str, capability_id: str, *, protect_system: bool = False, actor: AuthContext | None = None) -> None:
         async with self._security_transaction(actor=actor, administrator=actor is not None) as session:
-            group = await session.scalar(select(AuthCapabilityGroup).where(AuthCapabilityGroup.name == group_name))
+            group = await session.get(AuthCapabilityGroup, group_id)
             capability = await session.get(AuthCapability, capability_id)
             if group is None or capability is None:
-                raise AuthError("Capability group or capability does not exist")
+                raise AuthenticationError("Capability group or capability does not exist")
             if protect_system and (group.is_system or group.id == ADMINISTRATORS_GROUP_ID):
                 raise ProtectedAdministratorError("Built-in groups cannot be modified")
             if capability_id not in self._capability_registry:
@@ -1608,8 +1704,8 @@ class AuthManager:
                 session,
                 _AuditAction.CAPABILITY_ASSIGNED,
                 outcome="success",
-                target=group_name,
-                metadata={"capability": capability_id, "action": "remove"},
+                target=group.name,
+                metadata={"group_id": group.id, "capability": capability_id, "action": "remove"},
             )
 
     async def set_token_capabilities(
@@ -1824,16 +1920,20 @@ class AuthManager:
         actor: AuthContext,
         *,
         administrator: bool,
-        username: str | None = None,
+        user_id: str | None = None,
         others_only: bool = False,
     ) -> int:
         async with self._security_transaction(actor=actor, administrator=administrator) as session:
-            user_id = actor.user_id
-            if administrator and username is not None:
-                user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            if administrator:
+                if user_id is None:
+                    raise CredentialSafetyError("User identifier is required")
+                user = await session.get(AuthUser, user_id)
                 if user is None:
                     raise AuthenticationError("User does not exist")
-                user_id = user.id
+            else:
+                if user_id is not None:
+                    raise AuthorizationError("Resource is not available")
+                user_id = actor.user_id
             if user_id is None:
                 raise AuthorizationError("Resource is not available")
             query = update(AuthSession).where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
@@ -1846,9 +1946,9 @@ class AuthManager:
             await self._audit(session, _AuditAction.SESSION_REVOKED, outcome="success", target=user_id, metadata={"bulk": True, "others_only": others_only, "count": count})
             return count
 
-    async def revoke_all_credentials(self, username: str) -> None:
+    async def revoke_all_credentials(self, user_id: str) -> None:
         async with self._security_transaction() as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             now = utcnow()
@@ -1887,6 +1987,7 @@ class AuthManager:
                 update(AuthUser)
                 .where(
                     AuthUser.id == user_id,
+                    AuthUser.username == username,
                     AuthUser.enabled.is_(True),
                     AuthUser.password_hash == password_hash,
                 )
@@ -1907,17 +2008,19 @@ class AuthManager:
                 session,
                 _AuditAction.SESSION_CREATED,
                 outcome="success",
-                actor=username,
+                actor=f"user:{user_id}",
                 target=interactive.id,
                 method="password",
+                metadata={"actor_user_id": user_id, "actor_username": username},
             )
             await self._audit(
                 session,
                 _AuditAction.AUTHENTICATION_SUCCEEDED,
                 outcome="success",
-                actor=username,
+                actor=f"user:{user_id}",
                 method="password",
                 source=source,
+                metadata={"actor_user_id": user_id, "actor_username": username},
             )
         context = await self.validate_session(credential)
         if context is None:
@@ -2024,9 +2127,9 @@ class AuthManager:
             await self._audit(session, _AuditAction.SESSION_REVOKED, outcome="success", target=session_id)
             return True
 
-    async def revoke_user_sessions(self, username: str) -> None:
+    async def revoke_user_sessions(self, user_id: str) -> None:
         async with self._security_transaction() as session:
-            user = await session.scalar(select(AuthUser).where(AuthUser.username == username))
+            user = await session.get(AuthUser, user_id)
             if user is None:
                 raise AuthenticationError("User does not exist")
             await session.execute(__import__("sqlalchemy").update(AuthSession).where(AuthSession.user_id == user.id).where(AuthSession.revoked_at.is_(None)).values(revoked_at=utcnow()))
@@ -2065,6 +2168,11 @@ class AuthManager:
         if management_actor is not None and actor in (None, "system"):
             actor = management_actor
             method = method or "session"
+        event_metadata = dict(metadata or {})
+        actor_info = _management_actor_info.get()
+        if actor_info is not None and actor == management_actor:
+            for key, value in actor_info.items():
+                event_metadata.setdefault(key, value)
         event = {
             "timestamp": utcnow().isoformat(),
             "actor": actor,
@@ -2074,7 +2182,7 @@ class AuthManager:
             "target": target,
             "source": source,
             "failure_category": failure_category,
-            "metadata": metadata or {},
+            "metadata": event_metadata,
         }
         audit = getattr(getattr(self.ad, "logging", None), "get_audit", lambda: self.logger)()
         if outcome == "success" and isinstance(session_or_storage, AsyncSession):

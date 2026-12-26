@@ -250,7 +250,7 @@ async def test_stream_does_not_accept_managed_credentials(tmp_path):
     ad.auth.configure_legacy("secret", 4)
     await ad.auth.create_user("user", "User", password="a long test password")
     _, session = await ad.auth.login("user", "a long test password")
-    _, token = await ad.auth.create_access_token("user", "token", capabilities=set())
+    _, token = await ad.auth.create_access_token((await ad.auth.get_user("user"))["id"], "token", capabilities=set())
     app = web.Application()
     ADStream(ad, app, "ws")
     async with TestClient(TestServer(app)) as client:

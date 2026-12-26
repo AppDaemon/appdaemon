@@ -38,6 +38,12 @@
 
 **Breaking Changes**
 
+- Managed authentication principals now use user UUIDs, and management
+  mutations target UUIDs instead of mutable names. Clients must detect the
+  ``auth_management_uuid_v1`` stream feature before using this contract.
+- Managed streams reconnect after a username or display-name change to refresh
+  identity metadata; existing sessions and access tokens remain valid.
+
 **Changes in Behavior**
 
 ## 4.6.0 - Fix Issues Backlog (2026-12-20)

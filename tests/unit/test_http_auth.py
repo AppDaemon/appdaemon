@@ -66,7 +66,7 @@ async def login(client, username="user", password="a long test password", header
 async def test_login_identity_logout_and_copied_cookie(tmp_path):
     async with managed_app(tmp_path) as (auth, _, client):
         await auth.create_user("user", "User", password="a long test password")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         headers = await csrf(client)
         response = await login(client, headers=headers)
         assert response.status == 200
@@ -304,7 +304,7 @@ async def test_rate_limit_audits_without_credentials(tmp_path, monkeypatch, capl
 async def test_bearer_context_precedence_and_no_legacy_downgrade(tmp_path):
     async with managed_app(tmp_path, legacy=True) as (auth, _, client):
         await auth.create_user("user", "User", password="a long test password")
-        _, token = await auth.create_access_token("user", "token", capabilities=set())
+        _, token = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set())
         headers = await csrf(client)
         assert (await login(client, headers=headers)).status == 200
         session_cookie = client.session.cookie_jar.filter_cookies(client.make_url("/"))[SESSION_COOKIE].value
@@ -377,13 +377,13 @@ async def test_token_expiry_revocation_and_owner_status(tmp_path, change):
     async with managed_app(tmp_path) as (auth, _, client):
         await auth.create_user("user", "User", password="a long test password")
         expires = datetime.now(UTC) - timedelta(seconds=1) if change == "expired" else None
-        token, credential = await auth.create_access_token("user", "token", capabilities=set(), expires_at=expires)
+        token, credential = await auth.create_access_token((await auth.get_user("user"))["id"], "token", capabilities=set(), expires_at=expires)
         if change == "revoke":
             await auth.revoke_access_token(token.id)
         elif change == "disable":
-            await auth.disable_user("user")
+            await auth.disable_user((await auth.get_user("user"))["id"])
         elif change == "delete":
-            await auth.delete_user("user")
+            await auth.delete_user((await auth.get_user("user"))["id"])
         response = await client.get("/api/appdaemon/auth/me", headers={"Authorization": f"Bearer {credential}"})
         assert response.status == 401
 
@@ -408,9 +408,9 @@ async def test_administrator_token_is_restricted_and_bearer_needs_no_csrf(tmp_pa
     async with managed_app(tmp_path) as (auth, _, client):
         await auth.bootstrap_administrator("admin", "x" * 15)
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("admin", "readers")
-        _, token = await auth.create_access_token("admin", "restricted", capabilities={"state.read"})
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("admin"))["id"], (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token((await auth.get_user("admin"))["id"], "restricted", capabilities={"state.read"})
         response = await client.get("/api/appdaemon/auth/me", headers={"Authorization": f"Bearer {token}"})
         identity = await response.json()
         assert identity["capabilities"] == ["state.read"]
@@ -429,11 +429,11 @@ async def test_session_invalidated_on_account_or_session_change(tmp_path, change
         credential = response.cookies[SESSION_COOKIE].value
         context = await auth.validate_session(credential)
         if change == "disable":
-            await auth.disable_user("user")
+            await auth.disable_user((await auth.get_user("user"))["id"])
         elif change == "delete":
-            await auth.delete_user("user")
+            await auth.delete_user((await auth.get_user("user"))["id"])
         elif change in ("password", "reset"):
-            await auth.set_password("user", "another long password", recovery=change == "reset")
+            await auth.set_password((await auth.get_user("user"))["id"], "another long password", recovery=change == "reset")
         else:
             await auth.revoke_session(context.credential_id)
         assert (await client.get("/api/appdaemon/auth/me")).status == 401

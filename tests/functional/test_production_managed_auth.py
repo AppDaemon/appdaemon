@@ -35,8 +35,8 @@ async def provision(config_dir: Path) -> None:
         await auth.bootstrap_administrator("admin", "first long password")
         await auth.create_group("readers", "Readers")
         for capability in ("state.read", "event.listen", "logs.read"):
-            await auth.assign_group_capability("readers", capability)
-        await auth.add_user_to_group("admin", "readers")
+            await auth.assign_group_capability((await auth.get_group("readers"))["id"], capability)
+        await auth.add_user_to_group((await auth.get_user("admin"))["id"], (await auth.get_group("readers"))["id"])
     finally:
         await auth.dispose()
         await storage.dispose()
@@ -135,7 +135,7 @@ def test_managed_production_startup_http_stream_and_shutdown(tmp_path, monkeypat
                         assert (await client.get(f"{base}/api/appdaemon/example")).status == 200
                         assert (await client.get(f"{base}/extensions/test/private")).status == 200
                         assert (await client.get(f"{base}/api/appdaemon/state", headers={"Authorization": "Bearer invalid"})).status == 401
-                        access_token, credential = await ad.auth.create_access_token("admin", "read", capabilities={"state.read", "event.listen", "logs.read"})
+                        access_token, credential = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "read", capabilities={"state.read", "event.listen", "logs.read"})
                         assert (await client.get(f"{base}/api/appdaemon/state", headers={"Authorization": f"Bearer {credential}"})).status == 200
                         assert (await client.get(f"{base}/api/appdaemon/service/", headers={"Authorization": f"Bearer {credential}"})).status == 403
                         assert (await client.get(f"{base}/api/appdaemon/example", headers={"Authorization": f"Bearer {credential}"})).status == 403
@@ -187,7 +187,7 @@ def test_managed_production_startup_http_stream_and_shutdown(tmp_path, monkeypat
                                 ad.storage.database_ownership().acquire()
                             await ad.auth.revoke_access_token(access_token.id)
                             assert (await socket.receive(timeout=5)).type == WSMsgType.CLOSE
-                        _, listener = await ad.auth.create_access_token("admin", "listener", capabilities={"event.listen"})
+                        _, listener = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "listener", capabilities={"event.listen"})
                         async with client.ws_connect(f"{base}/stream") as socket:
                             await socket.send_json({"request_type": "hello", "request_id": "wildcard", "data": {"client_name": "listener", "token": listener}})
                             assert (await socket.receive_json(timeout=5))["response_success"]
@@ -200,14 +200,14 @@ def test_managed_production_startup_http_stream_and_shutdown(tmp_path, monkeypat
                             assert delivered["data"]["event_type"] == "probe"
                             assert delivered["data"]["data"]["message"] == "allowed"
                         await ad.auth.create_user("reader", "Reader")
-                        await ad.auth.add_user_to_group("reader", "readers")
-                        _, updated_token = await ad.auth.create_access_token("reader", "updated", capabilities={"logs.read"})
+                        await ad.auth.add_user_to_group((await ad.auth.get_user("reader"))["id"], (await ad.auth.get_group("readers"))["id"])
+                        _, updated_token = await ad.auth.create_access_token((await ad.auth.get_user("reader"))["id"], "updated", capabilities={"logs.read"})
                         async with client.ws_connect(f"{base}/stream") as socket:
                             await socket.send_json({"request_type": "hello", "request_id": "updated", "data": {"client_name": "updated", "token": updated_token}})
                             hello = await socket.receive_json(timeout=5)
                             assert hello["response_success"]
                             assert hello["data"]["auth"]["capabilities"] == ["logs.read"]
-                            await ad.auth.remove_group_capability("readers", "logs.read")
+                            await ad.auth.remove_group_capability((await ad.auth.get_group("readers"))["id"], "logs.read")
                             assert (await socket.receive(timeout=5)).type == WSMsgType.CLOSE
                         assert (await client.post(f"{base}/api/appdaemon/auth/logout", headers=headers)).status == 200
                         login = await client.post(
@@ -275,7 +275,7 @@ def test_production_idle_credentials_expire(tmp_path, logging_obj, credential_ki
                             data = {"client_name": "expiry"}
                         else:
                             _, credential = await ad.auth.create_access_token(
-                                "admin",
+                                (await ad.auth.get_user("admin"))["id"],
                                 "expiry",
                                 capabilities={"state.read"},
                                 expires_at=datetime.now(UTC) + timedelta(seconds=2),
@@ -307,8 +307,8 @@ def test_production_queued_response_and_disable_invalidation(tmp_path, monkeypat
                 async def check():
                     base = await server_base(ad)
                     await ad.auth.create_user("reader", "Reader")
-                    await ad.auth.add_user_to_group("reader", "readers")
-                    _, token = await ad.auth.create_access_token("reader", "test", capabilities={"state.read"})
+                    await ad.auth.add_user_to_group((await ad.auth.get_user("reader"))["id"], (await ad.auth.get_group("readers"))["id"])
+                    _, token = await ad.auth.create_access_token((await ad.auth.get_user("reader"))["id"], "test", capabilities={"state.read"})
                     async with aiohttp.ClientSession() as client, client.ws_connect(f"{base}/stream") as ws:
                         await ws.send_json({"request_type": "hello", "request_id": "hello", "data": {"client_name": "reader", "token": token}})
                         assert (await ws.receive_json(timeout=5))["response_success"]
@@ -326,8 +326,8 @@ def test_production_queued_response_and_disable_invalidation(tmp_path, monkeypat
                         try:
                             await ws.send_json({"request_type": "get_state", "request_id": "queued", "data": {"namespace": "default"}})
                             await asyncio.wait_for(entered.wait(), 5)
-                            await asyncio.wait_for(ad.auth.disable_user("reader"), 5)
-                            await asyncio.wait_for(ad.auth.enable_user("reader"), 5)
+                            await asyncio.wait_for(ad.auth.disable_user((await ad.auth.get_user("reader"))["id"]), 5)
+                            await asyncio.wait_for(ad.auth.enable_user((await ad.auth.get_user("reader"))["id"]), 5)
                         finally:
                             handler.stream.lock.release()
                         assert handler._invalidated
@@ -353,7 +353,7 @@ def test_production_runtime_recovery_closes_affected_connection(tmp_path, monkey
 
                 async def check():
                     base = await server_base(ad)
-                    token, credential = await ad.auth.create_access_token("admin", "recovery", capabilities={"state.read"})
+                    token, credential = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "recovery", capabilities={"state.read"})
                     async with aiohttp.ClientSession() as client, client.ws_connect(f"{base}/stream") as ws:
                         await ws.send_json({"request_type": "hello", "request_id": "hello", "data": {"client_name": "recovery", "token": credential}})
                         assert (await ws.receive_json(timeout=5))["response_success"]
@@ -568,7 +568,7 @@ def test_managed_production_trusted_proxy_http_and_websocket(tmp_path, monkeypat
                         async with client.ws_connect(f"{base}/stream", headers=headers) as ws:
                             await ws.send_json({"request_type": "hello", "request_id": "browser", "data": {"client_name": "browser"}})
                             assert (await ws.receive_json(timeout=5))["response_success"]
-                        _, token = await ad.auth.create_access_token("admin", "proxy", capabilities={"state.read"})
+                        _, token = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "proxy", capabilities={"state.read"})
                         response = await client.get(f"{base}/api/appdaemon/state", headers={**forward, "Authorization": f"Bearer {token}"})
                         assert response.status == 200
                         async with client.ws_connect(f"{base}/stream", headers=forward) as ws:

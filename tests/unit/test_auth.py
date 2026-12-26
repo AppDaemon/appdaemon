@@ -40,23 +40,23 @@ async def test_credential_mutation_rechecks_actor_and_owner_under_lock(tmp_path:
         await auth.bootstrap_administrator("admin", "an administrator password")
         await auth.create_user("alice", "Alice", password="a long test password")
         await auth.create_group("readers", "Readers")
-        await auth.assign_group_capability("readers", "state.read")
-        await auth.add_user_to_group("alice", "readers")
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        await auth.add_user_to_group((await auth.get_user("alice"))["id"], (await auth.get_group("readers"))["id"])
         actor, _ = await auth.login("alice", "a long test password")
         assert actor.credential_id is not None
         async with auth._security_lock:
             revoke = asyncio.create_task(auth.revoke_session(actor.credential_id))
             await asyncio.sleep(0)
-            create = asyncio.create_task(auth.create_access_token("alice", "late", capabilities=["state.read"], actor=actor))
+            create = asyncio.create_task(auth.create_access_token((await auth.get_user("alice"))["id"], "late", capabilities=["state.read"], actor=actor))
             await asyncio.sleep(0)
         await revoke
         with pytest.raises(AuthorizationError):
             await create
         actor, _ = await auth.login("alice", "a long test password")
         async with auth._security_lock:
-            remove = asyncio.create_task(auth.remove_group_capability("readers", "state.read"))
+            remove = asyncio.create_task(auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read"))
             await asyncio.sleep(0)
-            create = asyncio.create_task(auth.create_access_token("alice", "excess", capabilities=["state.read"], actor=actor))
+            create = asyncio.create_task(auth.create_access_token((await auth.get_user("alice"))["id"], "excess", capabilities=["state.read"], actor=actor))
             await asyncio.sleep(0)
         await remove
         with pytest.raises(auth_module.AuthError, match="exceed"):
@@ -108,6 +108,162 @@ async def test_password_authentication_and_session_lifecycle(tmp_path: Path):
     assert await auth.validate_session(credential) is None
 
     await storage.dispose()
+
+
+@pytest.mark.ci
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["login", "authenticate_password"])
+async def test_password_authentication_rejects_username_renamed_during_verification(tmp_path: Path, monkeypatch, method: str):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    auth = AuthManager(storage)
+    await auth.initialize()
+    try:
+        user = await auth.create_user("original", "Original", password="a long test password")
+        verified, resume = asyncio.Event(), asyncio.Event()
+        verify_password = auth.verify_password
+
+        async def pause_verification(password, encoded):
+            result = await verify_password(password, encoded)
+            verified.set()
+            await resume.wait()
+            return result
+
+        monkeypatch.setattr(auth, "verify_password", pause_verification)
+        attempt = asyncio.create_task(getattr(auth, method)("original", "a long test password"))
+        try:
+            await asyncio.wait_for(verified.wait(), 5)
+            await auth.rename_user(user.id, "renamed")
+            await auth.create_user("original", "Replacement", password="a different long password")
+        finally:
+            resume.set()
+        with pytest.raises(AuthenticationError):
+            await asyncio.wait_for(attempt, 5)
+        monkeypatch.setattr(auth, "verify_password", verify_password)
+        with pytest.raises(AuthenticationError):
+            await getattr(auth, method)("original", "a long test password")
+        result = await getattr(auth, method)("renamed", "a long test password")
+        context = result[0] if method == "login" else result
+        assert context.user_id == user.id
+    finally:
+        await auth.dispose()
+        await storage.dispose()
+
+
+@pytest.mark.ci
+@pytest.mark.asyncio
+async def test_uuid_renames_preserve_credentials_relationships_and_name_reuse(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    auth = AuthManager(storage)
+    await auth.initialize()
+    try:
+        admin = await auth.bootstrap_administrator("admin", "an administrator password")
+        user = await auth.create_user("alice", "Alice", password="a long test password")
+        group = await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability(group.id, "state.read")
+        await auth.add_user_to_group(user.id, group.id)
+        interactive, cookie = await auth.login("alice", "a long test password")
+        token, credential = await auth.create_access_token(user.id, "reader", capabilities={"state.read"})
+
+        await auth.rename_user(user.id, "alicia")
+        await auth.rename_group(group.id, "viewers")
+        renamed = await auth.get_user_by_id(user.id)
+        assert renamed["username"] == "alicia"
+        assert renamed["groups"][0]["id"] == group.id
+        assert renamed["groups"][0]["name"] == "viewers"
+        assert renamed["capabilities"] == ["state.read"]
+        session_context = await auth.validate_session(cookie)
+        token_context = await auth.validate_access_token(credential)
+        assert session_context is not None and session_context.credential_id == interactive.credential_id
+        assert token_context is not None and token_context.credential_id == token.id
+        assert session_context.principal == token_context.principal == f"user:{user.id}"
+        assert token_context.effective_capabilities == {"state.read"}
+        assert (await auth.describe_identity(token_context))["username"] == "alicia"
+        with pytest.raises(AuthenticationError):
+            await auth.login("alice", "a long test password")
+        new_session, _ = await auth.login("alicia", "a long test password")
+        assert new_session.user_id == user.id
+
+        replacement = await auth.create_user("alice", "Replacement", password="another long password")
+        replacement_group = await auth.create_group("readers", "Replacement")
+        replacement_session, _ = await auth.login("alice", "another long password")
+        assert replacement_session.user_id == replacement.id
+        await auth.update_user(user.id, "Original")
+        await auth.update_group(group.id, "Original")
+        assert (await auth.get_user_by_id(replacement.id))["display_name"] == "Replacement"
+        assert (await auth.get_group_by_id(replacement_group.id))["description"] == "Replacement"
+        await auth.delete_group(group.id)
+        with pytest.raises(AuthenticationError):
+            await auth.rename_group(group.id, "someone")
+        assert (await auth.get_group("readers"))["id"] == replacement_group.id
+        await auth.delete_user(user.id)
+        with pytest.raises(AuthenticationError):
+            await auth.rename_user(user.id, "someone")
+        assert (await auth.get_user("alice"))["id"] == replacement.id
+
+        with pytest.raises(ProtectedAdministratorError):
+            await auth.rename_group(auth_module.ADMINISTRATORS_GROUP_ID, "not-admins")
+        with pytest.raises(ProtectedAdministratorError):
+            await auth.disable_user(admin.id)
+    finally:
+        await auth.dispose()
+        await storage.dispose()
+
+
+@pytest.mark.ci
+@pytest.mark.asyncio
+async def test_rename_validation_uniqueness_and_atomic_competition(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    auth = AuthManager(storage)
+    await auth.initialize()
+    try:
+        first = await auth.create_user("first", "First")
+        second = await auth.create_user("second", "Second")
+        first_group = await auth.create_group("first-group", "")
+        second_group = await auth.create_group("second-group", "")
+        for invalid in ("", " surrounding ", "x" * 256):
+            with pytest.raises(auth_module.CredentialSafetyError):
+                await auth.rename_user(first.id, invalid)
+            with pytest.raises(auth_module.CredentialSafetyError):
+                await auth.rename_group(first_group.id, invalid)
+        results = await asyncio.gather(
+            auth.rename_user(first.id, "shared"),
+            auth.rename_user(second.id, "shared"),
+            return_exceptions=True,
+        )
+        assert sum(result is None for result in results) == 1
+        assert sum(isinstance(result, auth_module.AuthError) for result in results) == 1
+        results = await asyncio.gather(
+            auth.rename_group(first_group.id, "shared-group"),
+            auth.rename_group(second_group.id, "shared-group"),
+            return_exceptions=True,
+        )
+        assert sum(result is None for result in results) == 1
+        assert sum(isinstance(result, auth_module.AuthError) for result in results) == 1
+        await auth.rename_user(first.id, "SHARED")
+        assert (await auth.get_user("SHARED"))["id"] == first.id
+        other = AuthManager(storage, runtime_lifecycle=False)
+        await other.initialize()
+        try:
+            results = await asyncio.gather(
+                auth.rename_user(first.id, "database-race"),
+                other.rename_user(second.id, "database-race"),
+                return_exceptions=True,
+            )
+            assert sum(result is None for result in results) == 1
+            assert sum(isinstance(result, auth_module.AuthError) for result in results) == 1
+            assert sum(user["username"] == "database-race" for user in await auth.list_users()) == 1
+        finally:
+            await other.dispose()
+        await auth.rename_user(first.id, "caf\u00e9")
+        await auth.rename_user(second.id, "cafe\u0301")
+        assert (await auth.get_user("caf\u00e9"))["id"] == first.id
+        assert (await auth.get_user("cafe\u0301"))["id"] == second.id
+    finally:
+        await auth.dispose()
+        await storage.dispose()
 
 
 @pytest.mark.asyncio
@@ -181,9 +337,9 @@ async def test_runtime_authorization_is_invalidated_during_mutation(tmp_path: Pa
     await auth.initialize()
     await auth.create_user("reader", "Reader")
     await auth.create_group("readers", "Readers")
-    await auth.assign_group_capability("readers", "state.read")
-    await auth.add_user_to_group("reader", "readers")
-    _, credential = await auth.create_access_token("reader", "token", capabilities={"state.read"})
+    await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+    await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+    _, credential = await auth.create_access_token((await auth.get_user("reader"))["id"], "token", capabilities={"state.read"})
     context = await auth.validate_access_token(credential)
     assert context is not None and context.current_validator is not None
     revision = auth.runtime_revision
@@ -197,7 +353,7 @@ async def test_runtime_authorization_is_invalidated_during_mutation(tmp_path: Pa
         await audit(session, action, **kwargs)
 
     monkeypatch.setattr(auth, "_audit", pause_audit)
-    task = asyncio.create_task(auth.remove_group_capability("readers", "state.read"))
+    task = asyncio.create_task(auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read"))
     await asyncio.wait_for(entered.wait(), 5)
     assert await context.current_validator() is None
     assert auth.runtime_revision > revision
@@ -227,9 +383,9 @@ async def test_runtime_recovers_after_rollback_and_fails_closed_after_publicatio
     await auth.initialize()
     await auth.create_user("reader", "Reader")
     await auth.create_group("readers", "Readers")
-    await auth.assign_group_capability("readers", "state.read")
-    await auth.add_user_to_group("reader", "readers")
-    token, credential = await auth.create_access_token("reader", "token", capabilities={"state.read"})
+    await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+    await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+    token, credential = await auth.create_access_token((await auth.get_user("reader"))["id"], "token", capabilities={"state.read"})
     context = await auth.validate_access_token(credential)
     assert context is not None and context.current_validator is not None
     begin = storage.begin
@@ -246,7 +402,7 @@ async def test_runtime_recovers_after_rollback_and_fails_closed_after_publicatio
 
     monkeypatch.setattr(storage, "begin", failed_commit)
     with pytest.raises(RuntimeError, match="simulated commit failure"):
-        await auth.remove_group_capability("readers", "state.read")
+        await auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read")
     current = await context.current_validator()
     assert current is not None and current.has_capability("state.read")
     with pytest.raises(RuntimeError, match="simulated commit failure"):
@@ -263,7 +419,7 @@ async def test_runtime_recovers_after_rollback_and_fails_closed_after_publicatio
 
     monkeypatch.setattr(auth, "_publish_runtime_state", failed_publication)
     with pytest.raises(RuntimeError, match="simulated publication failure"):
-        await auth.remove_group_capability("readers", "state.read")
+        await auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read")
     assert await context.current_validator() is None
     monkeypatch.setattr(auth, "_publish_runtime_state", publish)
     await auth.reload_runtime_state()
@@ -281,9 +437,9 @@ async def test_cancellation_after_commit_reloads_committed_authorization(tmp_pat
     await auth.initialize()
     user = await auth.create_user("reader", "Reader")
     await auth.create_group("readers", "Readers")
-    await auth.assign_group_capability("readers", "state.read")
-    await auth.add_user_to_group("reader", "readers")
-    _, credential = await auth.create_access_token("reader", "token", capabilities={"state.read"})
+    await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+    await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+    _, credential = await auth.create_access_token((await auth.get_user("reader"))["id"], "token", capabilities={"state.read"})
     context = await auth.validate_access_token(credential)
     assert context is not None and context.current_validator is not None
     committed = asyncio.Event()
@@ -300,7 +456,7 @@ async def test_cancellation_after_commit_reloads_committed_authorization(tmp_pat
         await publish()
 
     monkeypatch.setattr(auth, "_publish_runtime_state", pause_first_publication)
-    task = asyncio.create_task(auth.remove_group_capability("readers", "state.read"))
+    task = asyncio.create_task(auth.remove_group_capability((await auth.get_group("readers"))["id"], "state.read"))
     await asyncio.wait_for(committed.wait(), 5)
     assert "state.read" not in await auth.get_user_capabilities(user.id)
     assert await context.current_validator() is None
@@ -324,7 +480,7 @@ async def test_runtime_expiration_and_session_activity(tmp_path: Path, monkeypat
     auth = AuthManager(storage, config=AuthConfig(session_idle_timeout=10, session_max_lifetime=25))
     await auth.initialize()
     await auth.create_user("reader", "Reader", password="a long test password")
-    _, credential = await auth.create_access_token("reader", "token", expires_at=now + timedelta(seconds=12))
+    _, credential = await auth.create_access_token((await auth.get_user("reader"))["id"], "token", expires_at=now + timedelta(seconds=12))
     token = await auth.validate_access_token(credential)
     interactive, session_credential = await auth.login("reader", "a long test password")
     assert token is not None and token.current_validator is not None
@@ -416,10 +572,10 @@ async def test_runtime_reloads_persisted_capabilities_after_restart(tmp_path: Pa
     await auth.initialize()
     await auth.bootstrap_administrator("admin", "x" * 15)
     await auth.create_group("readers", "Readers")
-    await auth.assign_group_capability("readers", "state.read")
-    await auth.add_user_to_group("admin", "readers")
-    _, credential = await auth.create_access_token("admin", "token", capabilities={"state.read"})
-    await auth.remove_user_from_group("admin", "readers")
+    await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+    await auth.add_user_to_group((await auth.get_user("admin"))["id"], (await auth.get_group("readers"))["id"])
+    _, credential = await auth.create_access_token((await auth.get_user("admin"))["id"], "token", capabilities={"state.read"})
+    await auth.remove_user_from_group((await auth.get_user("admin"))["id"], (await auth.get_group("readers"))["id"])
     before = await auth.validate_access_token(credential)
     session, session_credential = await auth.login("admin", "x" * 15)
     assert before is not None and before.current_validator is not None
@@ -447,9 +603,9 @@ async def test_runtime_contexts_follow_credential_and_membership_changes(tmp_pat
     await auth.initialize()
     await auth.create_user("reader", "Reader", password="a long test password")
     await auth.create_group("readers", "Readers")
-    await auth.assign_group_capability("readers", "state.read")
-    await auth.add_user_to_group("reader", "readers")
-    token_record, credential = await auth.create_access_token("reader", "token", capabilities={"state.read"})
+    await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+    await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+    token_record, credential = await auth.create_access_token((await auth.get_user("reader"))["id"], "token", capabilities={"state.read"})
     token = await auth.validate_access_token(credential)
     session, _ = await auth.login("reader", "a long test password")
     assert token is not None and token.current_validator is not None and session.current_validator is not None
@@ -458,26 +614,26 @@ async def test_runtime_contexts_follow_credential_and_membership_changes(tmp_pat
     assert not (await token.current_validator()).has_capability("state.read")
     await auth.set_token_capabilities(token_record.id, {"state.read"})
     assert (await token.current_validator()).has_capability("state.read")
-    await auth.remove_user_from_group("reader", "readers")
+    await auth.remove_user_from_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
     assert not (await token.current_validator()).has_capability("state.read")
     assert not (await session.current_validator()).has_capability("state.read")
-    await auth.add_user_to_group("reader", "readers")
-    await auth.delete_group("readers")
+    await auth.add_user_to_group((await auth.get_user("reader"))["id"], (await auth.get_group("readers"))["id"])
+    await auth.delete_group((await auth.get_group("readers"))["id"])
     assert not (await token.current_validator()).has_capability("state.read")
 
-    await auth.set_password("reader", "a replacement password", recovery=True)
+    await auth.set_password((await auth.get_user("reader"))["id"], "a replacement password", recovery=True)
     assert await session.current_validator() is None
     assert await token.current_validator() is not None
     await auth.revoke_access_token(token_record.id)
     assert await token.current_validator() is None
-    _, credential = await auth.create_access_token("reader", "second")
+    _, credential = await auth.create_access_token((await auth.get_user("reader"))["id"], "second")
     second = await auth.validate_access_token(credential)
     assert second is not None and second.current_validator is not None
-    await auth.disable_user("reader")
+    await auth.disable_user((await auth.get_user("reader"))["id"])
     assert await second.current_validator() is None
-    await auth.enable_user("reader")
+    await auth.enable_user((await auth.get_user("reader"))["id"])
     assert await second.current_validator() is not None
-    await auth.delete_user("reader")
+    await auth.delete_user((await auth.get_user("reader"))["id"])
     assert await second.current_validator() is None
     await auth.dispose()
     await storage.dispose()
@@ -534,11 +690,11 @@ async def test_login_rechecks_account_after_password_verification(tmp_path: Path
     try:
         await asyncio.wait_for(verified.wait(), 5)
         if change == "disable":
-            await auth.disable_user("user")
+            await auth.disable_user((await auth.get_user("user"))["id"])
         elif change == "delete":
-            await auth.delete_user("user")
+            await auth.delete_user((await auth.get_user("user"))["id"])
         else:
-            await auth.set_password("user", "a replacement password")
+            await auth.set_password((await auth.get_user("user"))["id"], "a replacement password")
     finally:
         resume.set()
     with pytest.raises(AuthenticationError):
@@ -606,6 +762,34 @@ async def test_successful_audit_records_only_after_commit(tmp_path: Path):
             raise ValueError("rollback")
     logger.info.assert_not_called()
     await storage.dispose()
+
+
+@pytest.mark.ci
+@pytest.mark.asyncio
+async def test_managed_audit_uses_stable_ids_and_name_snapshots(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    logger = MagicMock()
+    auth = AuthManager(storage, logger=logger)
+    await auth.initialize()
+    try:
+        user = await auth.bootstrap_administrator("admin", "an administrator password")
+        await auth.login("admin", "an administrator password")
+        token, credential = await auth.create_access_token(user.id, "token", capabilities={"state.read"})
+        events = [ast.literal_eval(call.args[1]) for call in logger.info.call_args_list if call.args and call.args[0] == "audit_event %s"]
+        bootstrap = next(event for event in events if event["action"] == "auth.admin.bootstrap")
+        assert bootstrap["actor"] == "system" and bootstrap["target"] == user.id
+        assert bootstrap["metadata"]["username"] == "admin"
+        login = next(event for event in events if event["action"] == "auth.authentication.succeeded")
+        assert login["actor"] == f"user:{user.id}"
+        assert login["metadata"]["actor_username"] == "admin"
+        created = next(event for event in events if event["action"] == "auth.token.created")
+        assert created["actor"] == "system" and created["target"] == token.id
+        assert created["metadata"]["user_id"] == user.id and created["metadata"]["owner"] == "admin"
+        assert credential not in repr(events)
+    finally:
+        await auth.dispose()
+        await storage.dispose()
 
 
 @pytest.mark.ci
@@ -696,7 +880,7 @@ async def test_session_activity_rejects_disabled_or_absolutely_expired_users(tmp
     assert await auth.validate_session(expired) is None
 
     _, disabled = await auth.login("user", "a long test password")
-    await auth.disable_user("user")
+    await auth.disable_user((await auth.get_user("user"))["id"])
     assert not await auth.record_session_activity(disabled)
     await auth.dispose()
     await storage.dispose()
@@ -712,7 +896,7 @@ async def test_passwordless_user_and_disabled_user(tmp_path: Path):
     assert user.password_hash is None
     with pytest.raises(AuthenticationError):
         await auth.authenticate_password("service", "")
-    await auth.disable_user("service")
+    await auth.disable_user((await auth.get_user("service"))["id"])
     assert await auth.get_user_capabilities(user.id) == set()
     await storage.dispose()
 
@@ -741,10 +925,10 @@ async def test_token_intersection_and_revocation(tmp_path: Path):
     await auth.initialize()
     await auth.create_user("automation", "Automation", enabled=True)
     await auth.create_group("Automation", "Automation capabilities")
-    await auth.assign_group_capability("Automation", "state.read")
-    await auth.add_user_to_group("automation", "Automation")
+    await auth.assign_group_capability((await auth.get_group("Automation"))["id"], "state.read")
+    await auth.add_user_to_group((await auth.get_user("automation"))["id"], (await auth.get_group("Automation"))["id"])
     token, plaintext = await auth.create_access_token(
-        "automation",
+        (await auth.get_user("automation"))["id"],
         "automation-token",
         capabilities={"state.read"},
     )
@@ -764,9 +948,9 @@ async def test_last_administrator_is_protected(tmp_path: Path):
     await auth.initialize()
     await auth.bootstrap_administrator("admin", "x" * 15)
     with pytest.raises(ProtectedAdministratorError):
-        await auth.disable_user("admin")
+        await auth.disable_user((await auth.get_user("admin"))["id"])
     with pytest.raises(ProtectedAdministratorError):
-        await auth.delete_user("admin")
+        await auth.delete_user((await auth.get_user("admin"))["id"])
     await storage.dispose()
 
 
@@ -813,7 +997,7 @@ async def test_authentication_data_survives_relocation(tmp_path: Path):
     await auth.initialize()
     await auth.bootstrap_administrator("portable-admin", "x" * 15)
     token, plaintext = await auth.create_access_token(
-        "portable-admin",
+        (await auth.get_user("portable-admin"))["id"],
         "portable-token",
         capabilities=set(),
     )
@@ -850,5 +1034,5 @@ async def test_token_cannot_exceed_owner_permissions(tmp_path: Path):
     await auth.initialize()
     await auth.create_user("limited", "Limited")
     with pytest.raises(Exception, match="cannot exceed"):
-        await auth.create_access_token("limited", "bad", capabilities={"state.read"})
+        await auth.create_access_token((await auth.get_user("limited"))["id"], "bad", capabilities={"state.read"})
     await storage.dispose()

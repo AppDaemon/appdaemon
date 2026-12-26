@@ -59,7 +59,7 @@ def test_administrator_token_delegates_effective_capabilities(managed_server, tm
     loop, ad, base = managed_server
 
     async def exercise():
-        await ad.auth.remove_user_from_group("admin", "readers")
+        await ad.auth.remove_user_from_group((await ad.auth.get_user("admin"))["id"], (await ad.auth.get_group("readers"))["id"])
         env = cli_environment(tmp_path)
         store = ProfileStore(tmp_path / "client-config" / "appdaemon")
         store.add("default", base)
@@ -96,15 +96,15 @@ def test_administrator_token_delegates_effective_capabilities(managed_server, tm
             assert result.returncode == 5
             assert "permission denied" in result.stderr.lower()
 
-        await ad.auth.add_user_to_group("admin", "readers")
-        await ad.auth.remove_user_from_group("admin", "readers")
+        await ad.auth.add_user_to_group((await ad.auth.get_user("admin"))["id"], (await ad.auth.get_group("readers"))["id"])
+        await ad.auth.remove_user_from_group((await ad.auth.get_user("admin"))["id"], (await ad.auth.get_group("readers"))["id"])
         result = await cli(env, "auth", "whoami")
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["capabilities"] == wanted
         await ad.auth.create_user("other-admin", "Other", password="other long password")
-        await ad.auth.add_user_to_group("other-admin", "Administrators")
+        await ad.auth.add_user_to_group((await ad.auth.get_user("other-admin"))["id"], (await ad.auth.get_group("Administrators"))["id"])
         async with StreamClient(base, token=token) as connected:
-            await ad.auth.remove_user_from_group("admin", "Administrators")
+            await ad.auth.remove_user_from_group((await ad.auth.get_user("admin"))["id"], (await ad.auth.get_group("Administrators"))["id"])
             with pytest.raises(StreamConnectionError):
                 await connected.get_auth_context()
         result = await cli(env, "auth", "whoami")
@@ -129,7 +129,7 @@ def test_non_administrator_delegation_tracks_capability_loss(managed_server, tmp
 
     async def exercise():
         await ad.auth.create_user("reader", "Reader", password="reader long password")
-        await ad.auth.add_user_to_group("reader", "readers")
+        await ad.auth.add_user_to_group((await ad.auth.get_user("reader"))["id"], (await ad.auth.get_group("readers"))["id"])
         env = cli_environment(tmp_path)
         store = ProfileStore(tmp_path / "client-config" / "appdaemon")
         store.add("default", base)
@@ -160,7 +160,7 @@ def test_non_administrator_delegation_tracks_capability_loss(managed_server, tmp
             assert json.loads(result.stdout)["capabilities"] == ["state.read"]
             result = await cli(token_env, "state", "list")
             assert result.returncode == 0, result.stderr
-        await ad.auth.remove_group_capability("readers", "state.read")
+        await ad.auth.remove_group_capability((await ad.auth.get_group("readers"))["id"], "state.read")
         for token_env in (env, {**env, "ADCTL_TOKEN": credential}):
             result = await cli(token_env, "auth", "whoami")
             assert result.returncode == 0
@@ -181,7 +181,7 @@ def test_empty_capability_token_identity_and_authorization(managed_server, tmp_p
     async def exercise():
         if username == "reader":
             await ad.auth.create_user("reader", "Reader")
-        token, credential = await ad.auth.create_access_token(username, "empty")
+        token, credential = await ad.auth.create_access_token((await ad.auth.get_user(username))["id"], "empty")
         metadata = await ad.auth.inspect_access_token(token.id)
         assert metadata is not None
         assert metadata["capabilities"] == [] and metadata["last_used_at"] is None
@@ -220,13 +220,13 @@ def test_profile_token_validation_and_safe_replacement(managed_server, tmp_path)
     loop, ad, base = managed_server
 
     async def exercise():
-        _, old = await ad.auth.create_access_token("admin", "old")
-        _, valid = await ad.auth.create_access_token("admin", "identity-only")
-        _, scoped = await ad.auth.create_access_token("admin", "scoped", capabilities={"state.read"})
-        revoked_record, revoked = await ad.auth.create_access_token("admin", "revoked")
+        _, old = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "old")
+        _, valid = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "identity-only")
+        _, scoped = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "scoped", capabilities={"state.read"})
+        revoked_record, revoked = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "revoked")
         await ad.auth.revoke_access_token(revoked_record.id)
         _, expired = await ad.auth.create_access_token(
-            "admin", "expired", expires_at=datetime.now(UTC) - timedelta(minutes=1),
+            (await ad.auth.get_user("admin"))["id"], "expired", expires_at=datetime.now(UTC) - timedelta(minutes=1),
         )
         env = cli_environment(tmp_path)
         store = ProfileStore(tmp_path / "client-config" / "appdaemon")

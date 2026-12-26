@@ -190,7 +190,8 @@ copy, or retransmit that cookie. Successful managed responses add:
 
 .. code-block:: json
 
-    {"auth": {"principal": "user:example", "user_id": "user-id",
+    {"auth": {"principal": "user:11111111-1111-4111-8111-111111111111",
+              "user_id": "11111111-1111-4111-8111-111111111111",
               "username": "example", "display_name": "Example",
               "auth_method": "access_token", "is_administrator": false,
               "capabilities": ["state.read"]}}
@@ -201,6 +202,12 @@ request returning the same identity format, refreshed from the server. Token
 capabilities are restricted to effective token privileges, including for
 administrator-owned tokens. Metadata is advisory and does not enforce access.
 Older servers may omit it or not support ``get_auth_context``.
+For managed users, ``principal`` is ``user:`` followed by the immutable user
+UUID. ``username`` and ``display_name`` are mutable current attributes, not
+identity keys. When either changes, managed connections for that user close
+and must reconnect and refresh ``hello`` metadata and subscriptions.
+Their otherwise-valid sessions and tokens remain valid. Group renames do not
+disconnect clients or alter effective permissions.
 
 An invalid selected credential produces a normal stream error, without echoing
 the credential:
@@ -370,10 +377,31 @@ interactive users for their own resources. Anonymous and legacy identities
 and all access tokens (including tokens with ``auth.manage``) are denied.
 Unknown operations default to administrator-only authorization.
 The request's ``data`` is an object containing ``operation`` and the fields
-below. Identifiers are usernames, group names and capability IDs; returned
-objects also include stable UUIDs. Successful responses use the standard stream
+below. ``user.get`` and ``group.get`` look up by name; their results contain
+the immutable UUIDs required by mutations. UUIDs must be canonical lowercase
+strings. A missing, malformed or deleted target is rejected; names are never
+resolved by a mutation. Capability identifiers remain capability IDs.
+Successful responses use the standard stream
 envelope and put the structured result in ``data``. Request echoes omit all
 management data, including passwords.
+
+This corrects the unreleased AppDaemon 5 management contract: clients that
+previously sent ``username`` or ``group`` as mutation targets must first look
+up the target, then send its ``id`` as ``user_id`` or ``group_id``. The
+TypeScript stream client and Admin must be updated separately.
+Managed ``hello`` advertises ``auth_management_uuid_v1`` in ``data.features``
+when this UUID-addressed contract is supported. Before issuing a mutation of
+an existing user or group, clients must require this feature, resolve any
+name once to an ID, and send that ID. Do not retry against an older contract or
+fall back to a name-based mutation. Older clients sending name-addressed
+mutations to this server receive ``invalid_argument``.
+
+For example, after resolving ``alice`` with ``user.get`` and reading the
+returned ``data.id``, update that exact user with:
+
+.. code-block:: json
+
+   {"request_type":"auth_manage","request_id":"2","data":{"operation":"user.update","user_id":"11111111-1111-4111-8111-111111111111","display_name":"Alice"}}
 
 .. code-block:: text
 
@@ -382,20 +410,22 @@ management data, including passwords.
    user.get                 username                              User
    user.create              username, display_name, password      User
                             (string or null), optional force
-   user.update              username, display_name                User
-   user.enable              username                              User
-   user.disable             username                              User
-   user.delete              username                              {"deleted": username}
+   user.update              user_id, display_name                 User
+   user.rename              user_id, new_username                 User
+   user.enable              user_id                               User
+   user.disable             user_id                               User
+   user.delete              user_id                               {"deleted": user_id}
    capability.list          none                                  Capability array
    group.list               none                                  Group array
    group.get                group                                 Group
    group.create             group, description                    Group
-   group.update             group, description                    Group
-   group.delete             group                                 {"deleted": group}
-   group.capability.add     group, capability                     Group
-   group.capability.remove  group, capability                     Group
-   user.group.add           username, group                       User
-   user.group.remove        username, group                       User
+   group.update             group_id, description                 Group
+   group.rename             group_id, new_name                    Group
+   group.delete             group_id                              {"deleted": group_id}
+   group.capability.add     group_id, capability                  Group
+   group.capability.remove  group_id, capability                  Group
+   user.group.add           user_id, group_id                     User
+   user.group.remove        user_id, group_id                     User
    password_policy.get      none                                  Password policy object
 
 The following operations are additional global administrator operations.
@@ -406,7 +436,7 @@ Token and session IDs are stable non-secret identifiers, not credentials.
    operation                Additional fields                     Result
    token.list               optional username                     Token array
    token.get                token_id                              Token
-   token.create             username, name, capabilities,         {"token": Token, "credential": string}
+   token.create             user_id, name, capabilities,          {"token": Token, "credential": string}
                             optional expires_at
    token.update             token_id, name                        Token
    token.capabilities.set   token_id, capabilities                Token
@@ -415,8 +445,8 @@ Token and session IDs are stable non-secret identifiers, not credentials.
    session.list             optional username                     Session array
    session.get              session_id                            Session
    session.revoke           session_id                            {"revoked": session_id}
-   session.revoke_all       username                              {"revoked": count}
-   password.reset           username, new_password, optional force {"reset": username}
+   session.revoke_all       user_id                               {"revoked": count}
+   password.reset           user_id, new_password, optional force  {"reset": user_id}
 
 Personal operations derive ownership from the authenticated session and reject
 ``username`` and ``user_id`` fields. They never accept an owner supplied by
@@ -482,6 +512,16 @@ and nullable ``last_login_at``. Effective capabilities are empty for a
 disabled user. A group has ``id``, ``name``, ``description``, ``is_system``,
 ``is_administrators``, ``capabilities``, ``users`` (usernames) and
 ``created_at``. Catalog entries have ``id``, ``name`` and ``description``.
+Usernames and group names are stored exactly as supplied: no Unicode or case
+normalization is performed, and equality and uniqueness are case-sensitive.
+Names must be nonempty, at most 255 characters, and have no surrounding
+whitespace. Database uniqueness constraints atomically reject collisions.
+Renaming does not recreate records or change UUIDs, credentials, memberships,
+status or capabilities. After a successful username rename the old name
+cannot authenticate that user, including a login racing with the rename; it
+may later be assigned to another user. Built-in groups cannot be renamed.
+Rename audit events record the immutable target ID and old and new names;
+managed actor metadata includes the actor UUID and name snapshots.
 The policy contains ``enabled``, ``min_length``, ``max_length`` and
 ``reject_common_passwords``. Timestamps are ISO 8601 strings.
 
@@ -492,6 +532,12 @@ assigned. Built-in groups cannot be edited or deleted; the last enabled,
 password-bearing interactive administrator cannot be disabled, deleted or
 removed from Administrators. Mutations publish committed runtime state and
 invalidate affected connections.
+The usual management error codes include ``invalid_argument`` for malformed
+names or UUIDs, ``not_found`` for deleted targets, ``conflict`` for duplicate
+names, ``protected_resource`` for built-in groups and administrator
+safeguards, and ``forbidden`` for insufficient authority. A lost connection
+during a rename leaves its outcome uncertain; reconnect and inspect the
+target by UUID rather than automatically retrying.
 
 Errors use the standard unsuccessful response with ``error_code`` such as
 ``unauthorized``, ``forbidden``, ``invalid_argument``, ``not_found``,

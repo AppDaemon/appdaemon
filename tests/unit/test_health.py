@@ -650,7 +650,7 @@ async def test_http_does_not_accept_managed_credentials(tmp_path):
     await http.AD.auth.initialize()
     await http.AD.auth.create_user("user", "User", password="a long test password")
     _, session = await http.AD.auth.login("user", "a long test password")
-    _, token = await http.AD.auth.create_access_token("user", "token", capabilities=set())
+    _, token = await http.AD.auth.create_access_token((await http.AD.auth.get_user("user"))["id"], "token", capabilities=set())
     for credential in (session, token):
         assert (await _get(http, "/securedata", params={"api_password": credential}))[0] == 401
         assert (await _get(http, "/securedata", headers={"Authorization": f"Bearer {credential}"}))[0] == 401

@@ -102,7 +102,7 @@ class ManagedADStream(ADStream):
                     handler._invalidate("runtime_unavailable")
             return
         affected = set()
-        for user_id in change.users:
+        for user_id in change.users | change.identity_users:
             affected.update(self._by_user.get(user_id, ()))
         for token_id in change.tokens:
             affected.update(self._by_credential.get(("access_token", token_id), ()))
@@ -117,6 +117,11 @@ class ManagedADStream(ADStream):
                 handler._invalidate(reason)
             elif (identity[0].effective_capabilities, identity[1]) != handler._authorization:
                 handler._invalidate("permission_changed")
+            elif handler.auth_context.user_id in change.identity_users:
+                if asyncio.current_task() in handler._active_requests:
+                    handler._identity_refresh_pending = True
+                else:
+                    handler._invalidate("identity_changed")
             else:
                 self._schedule_deadline(handler)
 
@@ -231,6 +236,7 @@ class ManagedRequestHandler(RequestHandler):
         self._authorization = None
         self._pending_deliveries = set()
         self._active_requests = set()
+        self._identity_refresh_pending = False
         self.stream.compress = False
         self.stream.max_outbound_bytes = adstream.max_outbound_bytes
         self._handshake_timer = asyncio.get_running_loop().call_later(adstream.handshake_timeout, self._authentication_timeout)
@@ -270,6 +276,9 @@ class ManagedRequestHandler(RequestHandler):
             self._delivery_policy.reset(token)
             if task is not None:
                 self._active_requests.discard(task)
+            if self._identity_refresh_pending:
+                self._identity_refresh_pending = False
+                self._invalidate("identity_changed")
 
     async def _managed_request(self, msg):
         if self._invalidated:
@@ -456,6 +465,6 @@ class ManagedRequestHandler(RequestHandler):
             self._authorization = (context.effective_capabilities, identity["is_administrator"])
             self.adstream._register(self)
             self.access.info("New Stream client connected")
-            return {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions"], "auth": identity}
+            return {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions", "auth_management_uuid_v1"], "auth": identity}
         finally:
             self.AD.auth.rate_limiter.release()

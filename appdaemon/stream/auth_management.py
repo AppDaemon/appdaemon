@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from appdaemon.auth import (
     AuthError,
@@ -12,6 +13,7 @@ from appdaemon.auth import (
     ProtectedAdministratorError,
     _AuditAction,
     _management_actor,
+    _management_actor_info,
 )
 
 
@@ -26,6 +28,7 @@ OPERATIONS = {
     "user.get",
     "user.create",
     "user.update",
+    "user.rename",
     "user.enable",
     "user.disable",
     "user.delete",
@@ -34,6 +37,7 @@ OPERATIONS = {
     "group.get",
     "group.create",
     "group.update",
+    "group.rename",
     "group.delete",
     "group.capability.add",
     "group.capability.remove",
@@ -94,7 +98,7 @@ async def audit_denial(auth, context, data: Any, source: str | None, reason: str
     operation = data.get("operation") if isinstance(data, dict) else None
     if not isinstance(operation, str) or operation not in OPERATIONS:
         operation = None
-    target = (data.get("username") or data.get("group")) if isinstance(data, dict) else None
+    target = (data.get("user_id") or data.get("group_id") or data.get("username") or data.get("group")) if isinstance(data, dict) else None
     if not isinstance(target, str) or len(target) > 255:
         target = None
     await auth._audit(
@@ -106,7 +110,7 @@ async def audit_denial(auth, context, data: Any, source: str | None, reason: str
         target=target,
         source=source,
         failure_category=reason,
-        metadata={"operation": operation},
+        metadata={"operation": operation, **auth._audit_identity(context)},
     )
 
 
@@ -115,6 +119,21 @@ def _text(data: dict[str, Any], key: str, *, empty: bool = False, limit: int = 2
     if not isinstance(value, str) or len(value) > limit or (not empty and (not value or value.strip() != value)):
         raise ManagementError("invalid_argument", f"Invalid {key}")
     return value
+
+
+def _id(data: dict[str, Any], key: str) -> str:
+    value = _text(data, key, limit=36)
+    try:
+        if str(UUID(value)) != value:
+            raise ValueError
+    except ValueError as error:
+        raise ManagementError("invalid_argument", f"Invalid {key}") from error
+    return value
+
+
+def _reject_name_targets(data: dict[str, Any], *keys: str) -> None:
+    if any(key in data for key in keys):
+        raise ManagementError("invalid_argument", "Mutation targets must use immutable identifiers")
 
 
 def _expiration(data: dict[str, Any]) -> datetime | None:
@@ -150,7 +169,8 @@ def _password(data: dict[str, Any], key: str) -> str:
 
 async def execute(auth, context, data: Any, *, source: str | None = None) -> Any:
     token = _management_actor.set(context.principal)
-    target = (data.get("username") or data.get("group")) if isinstance(data, dict) else None
+    info_token = _management_actor_info.set(auth._audit_identity(context))
+    target = (data.get("user_id") or data.get("group_id") or data.get("username") or data.get("group")) if isinstance(data, dict) else None
     operation = None
     if not isinstance(target, str) or len(target) > 255:
         target = None
@@ -169,7 +189,7 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
             runtime = auth._runtime
             if runtime is None or current.user_id not in runtime.users:
                 raise AuthorizationError("Interactive session is no longer authorized")
-            user = await auth.get_user(runtime.users[current.user_id].username)
+            user = await auth.get_user_by_id(current.user_id)
             user["current_session_id"] = current.credential_id
             user["password_policy"] = auth.get_password_policy().as_dict()
             return user
@@ -183,16 +203,16 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
                 return await auth.list_managed_tokens(context, administrator=administrator, username=username)
             if action == "create":
                 if administrator:
-                    username = _text(data, "username")
+                    _reject_name_targets(data, "username")
+                    user_id = _id(data, "user_id")
                 else:
                     current = auth.require_management_identity(context)
-                    runtime = auth._runtime
-                    if runtime is None or current.user_id not in runtime.users:
+                    if current.user_id is None:
                         raise AuthorizationError("Interactive session is no longer authorized")
-                    username = runtime.users[current.user_id].username
+                    user_id = current.user_id
                 expires = _expiration(data) if "expires_at" in data else None
                 created, credential = await auth.create_access_token(
-                    username,
+                    user_id,
                     _text(data, "name"),
                     expires_at=expires,
                     capabilities=_capabilities(data),
@@ -226,9 +246,10 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
             if action == "list":
                 return await auth.list_managed_sessions(context, administrator=administrator, username=username)
             if action in ("revoke_all", "revoke_others"):
-                if administrator and username is None:
-                    raise ManagementError("invalid_argument", "Username is required")
-                count = await auth.revoke_managed_sessions(context, administrator=administrator, username=username, others_only=action == "revoke_others")
+                if administrator:
+                    _reject_name_targets(data, "username")
+                user_id = _id(data, "user_id") if administrator else None
+                count = await auth.revoke_managed_sessions(context, administrator=administrator, user_id=user_id, others_only=action == "revoke_others")
                 return {"revoked": count}
             session_id = _text(data, "session_id", limit=36)
             if action == "get":
@@ -261,9 +282,10 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
             force = data.get("force", False)
             if not isinstance(force, bool):
                 raise ManagementError("invalid_argument", "Invalid password policy override")
-            username = _text(data, "username")
-            await auth.set_password(username, _password(data, "new_password"), force=force, actor_can_override=True, recovery=True, actor=context)
-            return {"reset": username}
+            _reject_name_targets(data, "username")
+            user_id = _id(data, "user_id")
+            await auth.set_password(user_id, _password(data, "new_password"), force=force, actor_can_override=True, recovery=True, actor=context)
+            return {"reset": user_id}
         if operation == "user.list":
             return await auth.list_users()
         if operation == "user.get":
@@ -287,50 +309,66 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
             force = data.get("force", False)
             if not isinstance(force, bool) or (force and password is None):
                 raise ManagementError("invalid_argument", "Invalid password policy override")
-            await auth.create_user(username, display_name, password=password, force_password_policy=force, actor_can_override=True, actor=context)
-            return await auth.get_user(username)
+            user = await auth.create_user(username, display_name, password=password, force_password_policy=force, actor_can_override=True, actor=context)
+            return await auth.get_user_by_id(user.id)
         if operation == "user.update":
-            username = _text(data, "username")
-            await auth.update_user(username, _text(data, "display_name"), actor=context)
-            return await auth.get_user(username)
+            _reject_name_targets(data, "username")
+            user_id = _id(data, "user_id")
+            await auth.update_user(user_id, _text(data, "display_name"), actor=context)
+            return await auth.get_user_by_id(user_id)
+        if operation == "user.rename":
+            _reject_name_targets(data, "username")
+            user_id = _id(data, "user_id")
+            await auth.rename_user(user_id, _text(data, "new_username"), actor=context)
+            return await auth.get_user_by_id(user_id)
         if operation in ("user.enable", "user.disable", "user.delete"):
-            username = _text(data, "username")
+            _reject_name_targets(data, "username")
+            user_id = _id(data, "user_id")
             if operation == "user.enable":
-                await auth.enable_user(username, actor=context)
+                await auth.enable_user(user_id, actor=context)
             elif operation == "user.disable":
-                await auth.disable_user(username, actor=context)
+                await auth.disable_user(user_id, actor=context)
             else:
-                await auth.delete_user(username, actor=context)
-                return {"deleted": username}
-            return await auth.get_user(username)
+                await auth.delete_user(user_id, actor=context)
+                return {"deleted": user_id}
+            return await auth.get_user_by_id(user_id)
         if operation == "group.create":
             name = _text(data, "group")
-            await auth.create_group(name, _text(data, "description", empty=True, limit=4096), actor=context)
-            return await auth.get_group(name)
+            group = await auth.create_group(name, _text(data, "description", empty=True, limit=4096), actor=context)
+            return await auth.get_group_by_id(group.id)
         if operation == "group.update":
-            name = _text(data, "group")
-            await auth.update_group(name, _text(data, "description", empty=True, limit=4096), actor=context)
-            return await auth.get_group(name)
+            _reject_name_targets(data, "group")
+            group_id = _id(data, "group_id")
+            await auth.update_group(group_id, _text(data, "description", empty=True, limit=4096), actor=context)
+            return await auth.get_group_by_id(group_id)
+        if operation == "group.rename":
+            _reject_name_targets(data, "group")
+            group_id = _id(data, "group_id")
+            await auth.rename_group(group_id, _text(data, "new_name"), actor=context)
+            return await auth.get_group_by_id(group_id)
         if operation == "group.delete":
-            name = _text(data, "group")
-            await auth.delete_group(name, actor=context)
-            return {"deleted": name}
+            _reject_name_targets(data, "group")
+            group_id = _id(data, "group_id")
+            await auth.delete_group(group_id, actor=context)
+            return {"deleted": group_id}
         if operation in ("group.capability.add", "group.capability.remove"):
-            name, capability = _text(data, "group"), _text(data, "capability", limit=128)
+            _reject_name_targets(data, "group")
+            group_id, capability = _id(data, "group_id"), _text(data, "capability", limit=128)
             if capability not in {entry["id"] for entry in auth.list_capabilities()}:
                 raise ManagementError("invalid_argument", "Unrecognized capability")
             if operation.endswith(".add"):
-                await auth.assign_group_capability(name, capability, protect_system=True, actor=context)
+                await auth.assign_group_capability(group_id, capability, protect_system=True, actor=context)
             else:
-                await auth.remove_group_capability(name, capability, protect_system=True, actor=context)
-            return await auth.get_group(name)
+                await auth.remove_group_capability(group_id, capability, protect_system=True, actor=context)
+            return await auth.get_group_by_id(group_id)
         if operation in ("user.group.add", "user.group.remove"):
-            username, name = _text(data, "username"), _text(data, "group")
+            _reject_name_targets(data, "username", "group")
+            user_id, group_id = _id(data, "user_id"), _id(data, "group_id")
             if operation.endswith(".add"):
-                await auth.add_user_to_group(username, name, actor=context)
+                await auth.add_user_to_group(user_id, group_id, actor=context)
             else:
-                await auth.remove_user_from_group(username, name, actor=context)
-            return await auth.get_user(username)
+                await auth.remove_user_from_group(user_id, group_id, actor=context)
+            return await auth.get_user_by_id(user_id)
         raise ManagementError("invalid_argument", "Unsupported management operation")
     except ManagementError as error:
         await auth._audit(auth.storage, _AuditAction.MANAGEMENT_REJECTED, outcome="failure", target=target, failure_category=error.code, metadata={"operation": operation})
@@ -349,4 +387,5 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
         await auth._audit(auth.storage, _AuditAction.MANAGEMENT_REJECTED, outcome="failure", target=target, failure_category=code, metadata={"operation": operation})
         raise ManagementError(code, str(error)) from error
     finally:
+        _management_actor_info.reset(info_token)
         _management_actor.reset(token)

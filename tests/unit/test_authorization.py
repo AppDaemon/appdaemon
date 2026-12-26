@@ -152,9 +152,9 @@ async def make_token(auth, username, caps):
     group = f"{username}-group"
     await auth.create_group(group, group)
     for cap in caps:
-        await auth.assign_group_capability(group, cap)
-    await auth.add_user_to_group(username, group)
-    _, credential = await auth.create_access_token(username, "test", capabilities=set(caps))
+        await auth.assign_group_capability((await auth.get_group(group))["id"], cap)
+    await auth.add_user_to_group((await auth.get_user(username))["id"], (await auth.get_group(group))["id"])
+    _, credential = await auth.create_access_token((await auth.get_user(username))["id"], "test", capabilities=set(caps))
     return credential
 
 
@@ -199,7 +199,7 @@ async def test_rest_and_stream_current_permissions_and_no_fallback(tmp_path, cap
             denied = await request(socket, "get_logs")
             assert denied["error_code"] == "forbidden"
             assert not (await request(socket, "listen_event", {"namespace": "*", "event": "*"}))["response_success"]
-            await ad.auth.remove_group_capability("reader-group", "state.read")
+            await ad.auth.remove_group_capability((await ad.auth.get_group("reader-group"))["id"], "state.read")
             assert (await client.get("/api/appdaemon/state", headers=headers(token))).status == 403
             assert (await socket.receive(timeout=3)).type == web.WSMsgType.CLOSE
         async with client.ws_connect("/stream") as socket:
@@ -214,10 +214,10 @@ async def test_administrator_session_and_scoped_administrator_token(tmp_path):
         await ad.auth.bootstrap_administrator("admin", "x" * 15)
         await ad.auth.create_group("full", "Full")
         for capability in INITIAL_CAPABILITIES:
-            await ad.auth.assign_group_capability("full", capability)
-        await ad.auth.add_user_to_group("admin", "full")
+            await ad.auth.assign_group_capability((await ad.auth.get_group("full"))["id"], capability)
+        await ad.auth.add_user_to_group((await ad.auth.get_user("admin"))["id"], (await ad.auth.get_group("full"))["id"])
         session, cookie = await ad.auth.login("admin", "x" * 15)
-        _, token = await ad.auth.create_access_token("admin", "scoped", capabilities=set(INITIAL_CAPABILITIES))
+        _, token = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "scoped", capabilities=set(INITIAL_CAPABILITIES))
         response = await client.get("/api/appdaemon/service/", cookies={"ad_session": cookie})
         assert response.status == 200
         response = await client.get("/api/appdaemon/service/", headers=headers(token))
@@ -252,8 +252,8 @@ async def test_nonadministrator_session_and_log_access(tmp_path):
     async with server(tmp_path) as (ad, http, client):
         await ad.auth.create_user("user", "User", password="x" * 15)
         await ad.auth.create_group("logs", "Logs")
-        await ad.auth.assign_group_capability("logs", "logs.read")
-        await ad.auth.add_user_to_group("user", "logs")
+        await ad.auth.assign_group_capability((await ad.auth.get_group("logs"))["id"], "logs.read")
+        await ad.auth.add_user_to_group((await ad.auth.get_user("user"))["id"], (await ad.auth.get_group("logs"))["id"])
         _, cookie = await ad.auth.login("user", "x" * 15)
         assert (await client.get("/api/appdaemon/state", cookies={"ad_session": cookie})).status == 403
         response = await client.get("/api/appdaemon/logs", cookies={"ad_session": cookie})

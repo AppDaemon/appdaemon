@@ -57,10 +57,24 @@ an identity when an older Stream server returns ``unavailable request``.
    adctl --interactive auth group capability add operators state.read
    adctl --interactive auth user group add alice operators
    adctl --interactive auth user show alice
+   adctl --interactive auth user rename alice alicia
+   adctl --interactive auth group rename operators maintainers
+   adctl --interactive auth user rename USER_UUID alicia --id
+   adctl --interactive auth group rename GROUP_UUID maintainers --id
 
 ``auth user`` also provides ``update``, ``enable``, ``disable`` and ``delete``;
-``auth group`` provides ``list``, ``show``, ``update`` and ``delete``. Both
+``auth group`` provides ``list``, ``show``, ``update`` and ``delete``. Rename
+accepts a name or, with ``--id``, a canonical UUID. Both
 membership and group capability commands provide ``add`` and ``remove``.
+For mutations, adctl resolves user and group names to immutable IDs before
+confirmation or password entry and sends those IDs to the server. If a target
+is deleted or its name is reused after lookup, the operation fails rather than
+affecting the replacement. Offline password recovery also resolves the user
+under its exclusive database lock before prompting.
+Rename commands require an online managed administrator session; no offline
+rename command is provided. adctl refuses UUID-addressed mutations unless the
+server advertises ``auth_management_uuid_v1``. If the connection is lost
+during a rename, reconnect and inspect the UUID before taking further action.
 Use ``--yes`` for scripted destructive operations. User creation prompts for
 the new password and displays the configured strength policy; ``--force``
 explicitly overrides strength checks. Passwordless users cannot log in

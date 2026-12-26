@@ -82,6 +82,21 @@ def test_offline_force_override_still_allows_short_passwords(tmp_path: Path):
 
 
 @pytest.mark.ci
+def test_offline_reset_resolves_user_before_password_prompt(tmp_path: Path):
+    (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "appdaemon.adctl", "--offline", "--config-dir", str(tmp_path), "auth", "reset-password", "missing"],
+        input="",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "User does not exist" in result.stderr
+    assert "New password" not in result.stderr
+
+
+@pytest.mark.ci
 def test_offline_expected_error_has_no_traceback(tmp_path: Path):
     (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\n", encoding="utf-8")
     args = [sys.executable, "-m", "appdaemon.adctl", "--offline", "--config-dir", str(tmp_path), "auth", "bootstrap"]
@@ -284,6 +299,96 @@ def test_token_creation_server_error_warns_of_possible_commit_without_retry(monk
     assert error.value.code == "unavailable"
     assert calls == ["self.token.create"]
     assert "may have completed" in capsys.readouterr().err
+
+
+@pytest.mark.ci
+def test_name_resolution_precedes_confirmation_and_preserves_uuid(monkeypatch):
+    user_id = "11111111-1111-4111-8111-111111111111"
+    group_id = "22222222-2222-4222-8222-222222222222"
+    replacement_id = "33333333-3333-4333-8333-333333333333"
+    calls = []
+    replaced = False
+
+    class Client:
+        features = frozenset({"auth_management_uuid_v1"})
+
+        async def request(self, request_type, data):
+            calls.append(dict(data))
+            if data["operation"] == "user.get":
+                return {"id": replacement_id if replaced else user_id}
+            if data["operation"] == "group.get":
+                return {"id": group_id}
+            raise cli.RemoteOperationError("not_found", "Original user was deleted")
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield Client()
+
+    def confirm(*args):
+        nonlocal replaced
+        replaced = True
+
+    monkeypatch.setattr(cli, "run_online", lambda ctx: ("http://localhost:5050", None, None, {"quiet": False}))
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    monkeypatch.setattr(auth_management, "confirm", confirm)
+    with pytest.raises(cli.RemoteOperationError) as error:
+        auth_management.run(None, "user.group.remove", username="alice", group="readers", confirmation="Confirm?")
+    assert error.value.code == "not_found"
+    assert calls == [
+        {"operation": "user.get", "username": "alice"},
+        {"operation": "group.get", "group": "readers"},
+        {"operation": "user.group.remove", "user_id": user_id, "group_id": group_id},
+    ]
+
+
+@pytest.mark.ci
+def test_rename_resolves_names_and_refuses_unadvertised_uuid_contract(monkeypatch):
+    user_id = "11111111-1111-4111-8111-111111111111"
+    calls = []
+
+    class Client:
+        features = frozenset({"auth_management_uuid_v1"})
+
+        async def request(self, request_type, data):
+            calls.append(dict(data))
+            return {"id": user_id}
+
+    client = Client()
+
+    @asynccontextmanager
+    async def connection(*args):
+        yield client
+
+    monkeypatch.setattr(cli, "run_online", lambda ctx: ("http://localhost:5050", None, None, {"quiet": True, "json": False}))
+    monkeypatch.setattr(cli, "stream_connection", connection)
+    auth_management.run(None, "user.rename", username="alice", new_username="alicia")
+    assert calls == [
+        {"operation": "user.get", "username": "alice"},
+        {"operation": "user.rename", "user_id": user_id, "new_username": "alicia"},
+    ]
+    calls.clear()
+    auth_management.run(None, "user.rename", user_id=user_id, new_username="alicia")
+    assert calls == [{"operation": "user.rename", "user_id": user_id, "new_username": "alicia"}]
+    client.features = frozenset()
+    calls.clear()
+    with pytest.raises(cli.ProtocolError, match="does not advertise"):
+        auth_management.run(None, "user.rename", username="alice", new_username="alicia")
+    assert not calls
+
+
+@pytest.mark.ci
+def test_rename_cli_explicit_uuid_selectors(monkeypatch):
+    calls = []
+    user_id = "11111111-1111-4111-8111-111111111111"
+    group_id = "22222222-2222-4222-8222-222222222222"
+    monkeypatch.setattr(auth_management, "run", lambda ctx, operation, **data: calls.append((operation, data)))
+    runner = CliRunner()
+    assert runner.invoke(app, ["auth", "user", "rename", user_id, "new-user", "--id"]).exit_code == 0
+    assert runner.invoke(app, ["auth", "group", "rename", group_id, "new-group", "--id"]).exit_code == 0
+    assert calls == [
+        ("user.rename", {"user_id": user_id, "new_username": "new-user"}),
+        ("group.rename", {"group_id": group_id, "new_name": "new-group"}),
+    ]
 
 
 def test_profile_store_round_trip(tmp_path: Path):

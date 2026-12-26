@@ -100,11 +100,11 @@ async def exercise():
                 aiohttp.ClientSession() as token_http,
             ):
                 admin = await interactive(admin_http, base, "admin", ADMIN_PASSWORD)
-                await request(admin, "group.create", group="readers", description="Readers")
-                await request(admin, "group.capability.add", group="readers", capability="state.read")
-                await request(admin, "user.create", username="reader", display_name="Reader", password=USER_PASSWORD)
-                await request(admin, "user.group.add", username="reader", group="readers")
-                created = await request(admin, "token.create", username="reader", name="scoped", capabilities=["state.read"])
+                group_id = (await request(admin, "group.create", group="readers", description="Readers"))["id"]
+                await request(admin, "group.capability.add", group_id=group_id, capability="state.read")
+                user_id = (await request(admin, "user.create", username="reader", display_name="Reader", password=USER_PASSWORD))["id"]
+                await request(admin, "user.group.add", user_id=user_id, group_id=group_id)
+                created = await request(admin, "token.create", user_id=user_id, name="scoped", capabilities=["state.read"])
                 token_id, credential = created["token"]["id"], created["credential"]
                 headers = {"Authorization": f"Bearer {credential}"}
                 assert (await token_http.get(base + "/api/appdaemon/state", headers=headers)).status == 200
@@ -112,10 +112,11 @@ async def exercise():
                 token_ws = await token_http.ws_connect(base + "/stream")
                 await token_ws.send_json({"request_type": "hello", "request_id": "hello", "data": {"client_name": "token", "token": credential}})
                 assert (await token_ws.receive_json(timeout=5))["response_success"]
-                await request(admin, "group.capability.remove", group="readers", capability="state.read")
+                assert (await request(admin, "group.rename", group_id=group_id, new_name="viewers"))["id"] == group_id
+                await request(admin, "group.capability.remove", group_id=group_id, capability="state.read")
                 assert (await token_ws.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
                 await request(admin, "token.revoke", token_id=token_id)
-                await request(admin, "group.capability.add", group="readers", capability="state.read")
+                await request(admin, "group.capability.add", group_id=group_id, capability="state.read")
                 user = await interactive(user_http, base, "reader", USER_PASSWORD)
                 account = await request(user, "account.get")
                 assert account["username"] == "reader"
@@ -123,13 +124,20 @@ async def exercise():
                 personal_id = personal["token"]["id"]
                 assert (await request(user, "self.token.get", token_id=personal_id))["name"] == "personal"
                 assert (await request(user, "self.session.list"))[0]["current"]
+                assert (await request(admin, "user.rename", user_id=user_id, new_username="reader-new"))["id"] == user_id
+                assert (await user.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
+                assert (await token_http.get(base + "/api/appdaemon/state", headers={"Authorization": f"Bearer {personal['credential']}"})).status == 200
+                user = await user_http.ws_connect(base + "/stream", headers={"Origin": base})
+                await user.send_json({"request_type": "hello", "request_id": "hello", "data": {"client_name": "acceptance"}})
+                identity = (await user.receive_json(timeout=5))["data"]["auth"]
+                assert identity["user_id"] == user_id and identity["username"] == "reader-new"
                 await user.send_json({"request_type": "auth_manage", "request_id": "deny", "data": {"operation": "user.list"}})
                 assert (await user.receive_json(timeout=5))["error_code"] == "forbidden"
-                sessions = await request(admin, "session.list", username="reader")
+                sessions = await request(admin, "session.list", username="reader-new")
                 assert any(item["valid"] for item in sessions)
                 await request(admin, "session.revoke", session_id=account["current_session_id"])
                 assert (await user.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
-                user = await interactive(user_http, base, "reader", USER_PASSWORD)
+                user = await interactive(user_http, base, "reader-new", USER_PASSWORD)
                 await user.send_json(
                     {
                         "request_type": "auth_manage",
@@ -138,7 +146,7 @@ async def exercise():
                     }
                 )
                 assert (await user.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
-                await request(admin, "password.reset", username="reader", new_password=USER_PASSWORD)
+                await request(admin, "password.reset", user_id=user_id, new_password=USER_PASSWORD)
                 result = await asyncio.to_thread(
                     command,
                     str(BIN / "adctl"),
@@ -149,16 +157,16 @@ async def exercise():
                     "auth",
                     "account",
                     "show",
-                    input=f"reader\n{USER_PASSWORD}\n",
+                    input=f"reader-new\n{USER_PASSWORD}\n",
                 )
-                assert json.loads(result.stdout)["username"] == "reader"
+                assert json.loads(result.stdout)["username"] == "reader-new"
                 await admin.close()
         finally:
             stop(process, log)
         process, log, base = await start(directory, port)
         try:
             async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as client:
-                user = await interactive(client, base, "reader", USER_PASSWORD)
+                user = await interactive(client, base, "reader-new", USER_PASSWORD)
                 tokens = await request(user, "self.token.list")
                 assert any(item["id"] == personal_id and item["valid"] for item in tokens)
                 assert any(item["id"] == token_id and not item["valid"] for item in tokens)

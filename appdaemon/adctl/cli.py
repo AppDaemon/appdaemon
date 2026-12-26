@@ -1121,15 +1121,15 @@ def auth_reset_password(
     else:
         console(options["color"], options["no_color"], stderr=True).print(Text("Password strength policy is disabled; passwords must be non-empty.", style="yellow"))
 
-    password = prompt_validated_password("New password", manager, force=force)
-
     async def recover() -> dict:
         with _database_admin_lock(manager.storage), _offline_admin_lock(server_config_dir):
             try:
                 await manager.storage.initialize()
                 await manager.initialize()
+                target = await manager.get_user(username)
+                password = prompt_validated_password("New password", manager, force=force)
                 user = await manager.set_password(
-                    username,
+                    target["id"],
                     password,
                     force=force,
                     actor_can_override=True,

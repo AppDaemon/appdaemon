@@ -156,6 +156,7 @@ class StreamClient:
         self.socket: aiohttp.ClientWebSocketResponse | None = None
         self.server_version: str | None = None
         self.stream_version: int | None = None
+        self.features: frozenset[str] = frozenset()
         self.auth_context: dict[str, Any] | None = None
         self.dropped_events = 0
 
@@ -247,11 +248,15 @@ class StreamClient:
             raise ProtocolError("AppDaemon hello response has an invalid Stream protocol version")
         if stream_version not in SUPPORTED_STREAM_PROTOCOL_VERSIONS:
             raise ProtocolError(f"Unsupported AppDaemon Stream protocol version: {stream_version}")
+        features = data.get("features", [])
+        if not isinstance(features, list) or not all(isinstance(feature, str) for feature in features):
+            raise ProtocolError("AppDaemon hello response has invalid features")
         context = self._parse_auth_context(data["auth"]) if "auth" in data else None
         if self.token is not None and (context is None or context.get("auth_method") != "access_token"):
             raise AuthenticationError("Server did not confirm managed token authentication")
         self.server_version = version
         self.stream_version = stream_version
+        self.features = frozenset(features)
         self.auth_context = context
 
     @staticmethod
@@ -296,6 +301,7 @@ class StreamClient:
         self._closing = True
         self._connected = False
         self.auth_context = None
+        self.features = frozenset()
         self._closed_event.set()
         self._fail_pending(ConnectionError("AppDaemon Stream connection is closed"))
         async with self._close_lock:
@@ -394,6 +400,7 @@ class StreamClient:
                 self._reader_error = failure or ConnectionError("AppDaemon Stream connection closed")
                 self._connected = False
                 self.auth_context = None
+                self.features = frozenset()
                 self._closing = True
                 self._closed_event.set()
                 self._fail_pending(self._reader_error)
