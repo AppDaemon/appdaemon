@@ -127,6 +127,36 @@ class ExtensionContext:
         self.loop = ad.loop
         self.data_dir = data_dir
 
+    @property
+    def config_dir(self) -> Path:
+        """The user configuration directory, for reading and legacy migration."""
+        return self._ad.storage.config_dir
+
+    def _managed_directory(self, name: str) -> Path:
+        root = self._ad.storage.storage_dir
+        extensions = root / "extensions"
+        directory = extensions / name
+        try:
+            if extensions.is_symlink() or directory.is_symlink():
+                raise ValueError(f"Extension storage path must not be a symbolic link: {directory}")
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot create extension storage directory {directory}: {exc}") from exc
+        return directory
+
+    @property
+    def storage_dir(self) -> Path:
+        """Create and return this extension's durable private storage directory."""
+        extension_id = self._record.id
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", extension_id) or extension_id == "shared":
+            raise ValueError(f"Invalid extension identifier for managed storage: {extension_id!r}")
+        return self._managed_directory(extension_id)
+
+    @property
+    def shared_storage_dir(self) -> Path:
+        """Create and return the shared managed resources directory."""
+        return self._managed_directory("shared")
+
     def register_http_endpoint(
         self,
         method: str,
@@ -284,6 +314,8 @@ class ExtensionManager:
         manifest_version = extension.get("manifest_version")
         if not isinstance(extension_id, str) or not extension_id.strip():
             raise ValueError("Manifest extension.id must be a non-empty string")
+        if extension_id.casefold() == "shared":
+            raise ValueError("Manifest extension.id 'shared' is reserved")
         if manifest_version != 1:
             raise ValueError(f"Unsupported manifest schema version: {manifest_version}")
 

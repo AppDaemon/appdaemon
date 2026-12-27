@@ -15,6 +15,7 @@ from appdaemon.extensions import (
     PendingHTTPRoute,
 )
 from appdaemon.http import HTTP
+from appdaemon.storage import Storage
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit]
 
@@ -261,6 +262,120 @@ def fake_ad(tmp_path):
         logging = FakeLogging()
 
     return FakeAD()
+
+
+def storage_context(tmp_path, extension_id="example", name="Example"):
+    ad = fake_ad(tmp_path)
+    ad.storage = Storage(tmp_path)
+    record = ExtensionRecord(id=extension_id, name=name, version="1", status="active")
+    return ExtensionContext(ad, record, ExtensionConfig(), ad.http, tmp_path / "extensions" / extension_id)
+
+
+def test_managed_extension_storage_is_lazy_and_uses_stable_identity(tmp_path):
+    context = storage_context(tmp_path, "example", "Original name")
+    assert not (tmp_path / ".storage").exists()
+    assert context.config_dir == tmp_path.resolve()
+    assert context.storage_dir == tmp_path / ".storage" / "extensions" / "example"
+    (context.storage_dir / "resource").write_text("persistent")
+    renamed = storage_context(tmp_path, "example", "New display name")
+    assert (renamed.storage_dir / "resource").read_text() == "persistent"
+    assert context.shared_storage_dir == renamed.shared_storage_dir == tmp_path / ".storage" / "extensions" / "shared"
+    assert not (tmp_path / ".storage" / "extensions" / "other").exists()
+
+
+@pytest.mark.asyncio
+async def test_managed_storage_survives_extension_disable_and_restart(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.storage = Storage(tmp_path)
+    ad.loop = __import__("asyncio").get_running_loop()
+    ad.http = None
+    observed = []
+
+    class Extension:
+        async def initialize(self, context):
+            path = context.storage_dir / "resource"
+            if path.exists():
+                observed.append(path.read_text())
+            else:
+                path.write_text("persistent")
+
+    class Entry:
+        @staticmethod
+        def load():
+            return Extension()
+
+    manager = make_manager(ad, [])
+    record = ExtensionRecord(id="example", name="Example", version="1", status="discovered", entry_point=Entry())
+    manager.records = {"example": record}
+    await manager.activate_all()
+    assert record.status == "active"
+    await manager.stop()
+
+    record.status = "disabled"
+    await manager.activate_all()
+    assert not manager.active_instances
+    assert (tmp_path / ".storage/extensions/example/resource").read_text() == "persistent"
+
+    record.status = "discovered"
+    record.name = "Renamed"
+    await manager.activate_all()
+    assert observed == ["persistent"]
+    await manager.stop()
+
+
+@pytest.mark.parametrize("extension_id", ["shared", "Shared", "../escape", "/absolute", "a/b", ".", "", "a\\b"])
+def test_invalid_managed_storage_identifiers_do_not_create_directories(tmp_path, extension_id):
+    context = storage_context(tmp_path, extension_id)
+    with pytest.raises(ValueError, match="Invalid extension identifier"):
+        _ = context.storage_dir
+    assert not (tmp_path / ".storage").exists()
+
+
+@pytest.mark.parametrize("component", ["extensions", "example"])
+def test_managed_storage_rejects_symlink_components(tmp_path, component):
+    context = storage_context(tmp_path)
+    root = tmp_path / ".storage"
+    root.mkdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    if component == "example":
+        (root / "extensions").mkdir()
+        link = root / "extensions" / "example"
+    else:
+        link = root / "extensions"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        _ = context.storage_dir
+    assert not list(target.iterdir())
+
+
+def test_managed_storage_reports_conflicts_and_permission_errors(tmp_path, monkeypatch):
+    context = storage_context(tmp_path)
+    root = tmp_path / ".storage"
+    root.mkdir()
+    (root / "extensions").write_text("conflict")
+    with pytest.raises(RuntimeError, match="Cannot create extension storage directory"):
+        _ = context.shared_storage_dir
+    (root / "extensions").unlink()
+
+    def denied(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "mkdir", denied)
+    with pytest.raises(RuntimeError, match="Cannot create extension storage directory.*denied"):
+        _ = context.storage_dir
+
+
+def test_shared_identifier_is_reserved_at_discovery(tmp_path):
+    ad = fake_ad(tmp_path)
+    manager = make_manager(ad, [])
+    package = tmp_path / "example"
+    package.mkdir()
+    (package / "manifest.toml").write_text('[extension]\nid="shared"\nmanifest_version=1\n')
+    entry = EntryPoint(name="example", value="example:extension", group="appdaemon.extensions")
+    entry = entry._for(FakeDistribution(tmp_path))
+    with pytest.raises(ValueError, match="reserved"):
+        manager._discover_entry_point(entry)
 
 
 def make_manager(ad, entry_points):

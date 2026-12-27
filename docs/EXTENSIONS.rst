@@ -133,7 +133,10 @@ The public ``context`` provides:
 * ``extension_id`` and ``extension_version``.
 * ``config`` containing enabled extension-specific settings.
 * ``loop`` for asyncio access.
-* ``data_dir`` for extension-owned persistent data.
+* ``data_dir`` is the legacy configuration-directory path, unchanged for
+  compatibility. New managed resources must use ``storage_dir`` instead.
+* ``storage_dir`` and ``shared_storage_dir`` for durable managed resources.
+* ``config_dir`` for reading user configuration or migrating legacy resources.
 * ``create_task()`` for scheduling extension tasks.
 * ``add_cleanup()`` for synchronous or asynchronous lifecycle cleanup callbacks.
 * ``register_http_endpoint(method, path, handler, auth=..., name=...)`` for HTTP routes.
@@ -178,6 +181,54 @@ startup call is stopped and cleaned up, registered tasks are cancelled, and
 registered cleanup callbacks run in reverse registration order. Shutdown callbacks
 for active extensions run concurrently so a slow extension does not block other
 extensions from receiving shutdown notifications.
+
+Persistent managed storage
+--------------------------
+
+The public ``context.storage_dir`` and ``context.shared_storage_dir`` properties
+return ``pathlib.Path`` objects. Access creates the requested directory and its
+parents if needed; disabled extensions and extensions that do not access these
+properties do not create extension storage. Filesystem failures raise an error.
+The directories use the core-managed ``.storage`` root, regardless of database
+configuration:
+
+.. code-block:: text
+
+   <config>/.storage/extensions/<extension-id>/
+   <config>/.storage/extensions/shared/
+
+The private directory uses the stable manifest identifier, not the package or
+display name. Identifiers using managed storage must be 1 to 64 lowercase ASCII
+letters, digits, ``_`` or ``-``, starting with a letter or digit. ``shared`` is
+reserved and cannot be an extension identifier. Symbolic links for the
+``extensions`` directory or requested directory are rejected.
+
+An extension may access its private storage when needed:
+
+.. code-block:: python
+
+   def save_report(context, content):
+       destination = context.storage_dir / "report.txt"
+       destination.write_text(content, encoding="utf-8")
+
+Use ``shared_storage_dir`` only for resources governed by an agreed convention
+and ownership contract. For example, Admin owns theme management under
+``shared/themes/``; other extensions may consume those resources but must not
+independently modify them. Validate resource names and content, avoid unsafe
+links and use staged, atomic writes where appropriate. These directories are
+not a security sandbox: extensions run with AppDaemon's process permissions.
+
+``context.config_dir`` is the resolved user configuration directory. It is
+provided for reading user-maintained configuration and migrating legacy data,
+not as a new location for managed resources. Do not write mutable resources
+inside installed extension packages. Package assets are immutable.
+
+Managed data survives extension upgrades, disablement, re-enablement and package
+uninstallation. Renaming a display name does not move it; changing an extension
+identifier requires an explicit migration. Purging is a separate destructive
+operation and is not provided by the extension lifecycle. Back up or copy the
+entire configuration directory, **including hidden** ``.storage`` directories.
+Existing core storage and the legacy ``data_dir`` are not moved automatically.
 
 Web hosting
 -----------
