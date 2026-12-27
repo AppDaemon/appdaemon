@@ -297,16 +297,16 @@ class HassPlugin(PluginBase):
                     self.logger.warning(f"Request already timed out for {resp['id']}")
         else:
             if not silent:
-                self.logger.warning(f"Received result without a matching future: {resp}")
+                self.logger.warning("Received result without a matching future: id=%s", resp["id"])
 
         if not silent:
             match resp["success"]:
                 case True:
                     self.logger.debug(f"Received successful result from ID {resp['id']}")
                 case False:
-                    self.logger.warning("Error with websocket result: %s: %s: request=%s", resp["error"]["code"], resp["error"]["message"], str(request_context))
+                    self.logger.warning("Error with websocket result: %s: %s: request=%s", resp["error"]["code"], resp["error"]["message"], request_context)
                 case None:
-                    self.logger.error(f"Invalid response success value: {resp['success']} for request: {str(request_context)}")
+                    self.logger.error("Invalid response success value: %s for request: %s", resp["success"], request_context)
 
     @warning_decorator(error_text="Unexpected error during receive_event")
     async def receive_event(self, event: dict[str, Any]) -> None:
@@ -429,9 +429,15 @@ class HassPlugin(PluginBase):
                 return
 
         future = self.AD.loop.create_future()
+        request_context = {"id": request["id"]}
+        request_context.update(
+            (key, value)
+            for key in ("type", "domain", "service", "event_type")
+            if isinstance(value := request.get(key), str)
+        )
         self._result_futures[self.id] = future
         self._silent_results[self.id] = silent
-        self._request_context[self.id] = request
+        self._request_context[self.id] = request_context
 
         try:
             timeout = parse_timedelta(self.config.ws_timeout if timeout is None else timeout)
@@ -440,7 +446,7 @@ class HassPlugin(PluginBase):
             ad_status = ServiceCallStatus.TIMEOUT
             result = {"success": False}
             if not silent:
-                self.logger.warning(f"Timed out [{timeout}] waiting for request: {request}")
+                self.logger.warning("Timed out [%s] waiting for request: %s", timeout, request_context)
         except asyncio.CancelledError:
             ad_status = ServiceCallStatus.TERMINATING
             result = {"success": False}
@@ -472,6 +478,7 @@ class HassPlugin(PluginBase):
                 appropriate.
         """
         url = self.config.ha_url / endpoint.lstrip("/")
+        log_path = url.path.split("?", 1)[0].split("#", 1)[0]
 
         try:
             self.logger.debug(f"Hass {method.upper()} {endpoint}: {kwargs}")
@@ -499,7 +506,7 @@ class HassPlugin(PluginBase):
                 try:
                     resp.raise_for_status()
                 except aiohttp.ClientResponseError as cre:
-                    self.logger.error("[%d] HTTP %s: %s %s", cre.status, method.upper(), cre.message, kwargs)
+                    self.logger.error("[%d] HTTP %s %s: %s", cre.status, method.upper(), log_path, cre.message)
                     return cre
                 else:
                     self.logger.debug("%s success from %s", resp.method, resp.url)
@@ -512,11 +519,11 @@ class HassPlugin(PluginBase):
                             self.logger.warning("Unhandled content type: %s", resp.content_type)
                             return None
         except asyncio.TimeoutError:
-            self.logger.error("Timed out waiting for %s", url)
+            self.logger.error("Timed out waiting for HTTP %s %s", method.upper(), log_path)
         except asyncio.CancelledError:
             self.logger.debug("Task cancelled during %s", method.upper())
         except aiohttp.ServerDisconnectedError:
-            self.logger.error("HASS disconnected unexpectedly during %s to %s", method.upper(), url)
+            self.logger.error("HASS disconnected unexpectedly during %s to %s", method.upper(), log_path)
 
     async def wait_for_conditions(self, conditions: StartupConditions | None) -> None:
         if conditions is None:

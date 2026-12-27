@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .appdaemon import AppDaemon
 from .utils.functools import _sanitize_kwargs
+from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import Singleton, callback_kwargs_metadata
 from .utils.misc import deepcopy as ad_deepcopy
 from .utils.threading import run_in_executor
@@ -228,7 +229,14 @@ class LogSubscriptionHandler(StreamHandler):
         self.type = type
 
     def emit(self, record):
+        if log_event_processing.get():
+            app = log_event_app.get()
+            # App loggers are children named after the app, including custom and error logs.
+            if app is None or not (record.name.endswith(f".{app}") or f".{app}." in record.name):
+                return
         logger = self.AD.logging.get_logger()
+        token = log_event_processing.set(True)
+        app_token = log_event_app.set(None)
         try:
             if self.AD is not None and self.AD.callbacks is not None and self.AD.events is not None and self.AD.thread_async is not None:
                 try:
@@ -261,6 +269,9 @@ class LogSubscriptionHandler(StreamHandler):
             logger.error("-" * 60)
             logger.error(traceback.format_exc())
             logger.error("-" * 60)
+        finally:
+            log_event_app.reset(app_token)
+            log_event_processing.reset(token)
 
 
 class Logging(metaclass=Singleton):

@@ -22,6 +22,7 @@ from .runtime_activity import CALLBACK_COMPLETIONS, CALLBACK_DISPATCHES
 from .utils import parse
 from .utils.datetime import day_of_week
 from .utils.functools import has_expanded_kwargs
+from .utils.log_context import LOG_EVENT_CONTEXT_KEY, log_event_app, log_event_processing
 from .utils.misc import deepcopy as ad_deepcopy
 from .utils.state import check_state
 from .utils.str import dt_to_str, format_timedelta, str_to_dt
@@ -100,10 +101,7 @@ class Threading:
                         self.logger.error("Error joining thread %s: %s", thread_name, exc)
 
     def _pin_settings(self):
-        return {
-            name: {'pinned': obj.pin_app, 'pin_thread': obj.pin_thread}
-            for name, obj in self.AD.app_management.objects.items()
-        }
+        return {name: {"pinned": obj.pin_app, "pin_thread": obj.pin_thread} for name, obj in self.AD.app_management.objects.items()}
 
     async def get_q_update(self):
         """Updates queue sizes"""
@@ -118,9 +116,7 @@ class Threading:
         - ``sensor.callbacks_average_executed``
         """
         now = await self.AD.sched.get_now()
-        self.last_callbacks.append(
-            {"fired": self.current_callbacks_fired, "executed": self.current_callbacks_executed, "ts": now}
-        )
+        self.last_callbacks.append({"fired": self.current_callbacks_fired, "executed": self.current_callbacks_executed, "ts": now})
 
         fired_total = sum(item["fired"] for item in self.last_callbacks)
         executed_total = sum(item["executed"] for item in self.last_callbacks)
@@ -162,23 +158,22 @@ class Threading:
 
         # Handle determining the counts. Each logical path has an associated log message
         match total_threads, pin_threads:
-            case 0, _: # Special case of 0 threads
+            case 0, _:  # Special case of 0 threads
                 # Force pin_threads to 0
                 pin_threads = 0
                 if log_counts:
                     self.logger.info("Starting apps with no worker threads.")
-            case int(), int(): # Both are set in the configuration file
+            case int(), int():  # Both are set in the configuration file
                 assert total_threads > 0, "specified total_threads has to be above 0"
                 assert pin_threads > 0, "specified pin_threads has to be above 0"
-                assert pin_threads < total_threads, \
-                    "pin_threads has to be less than total_threads if both are specified"
+                assert pin_threads < total_threads, "pin_threads has to be less than total_threads if both are specified"
                 if log_counts:
                     self.logger.info(
                         "Starting apps with %d worker threads, with threads 0-%d reserved for pinned apps",
                         total_threads,
                         pin_threads - 1,
                     )
-            case int(), None: # Only total_threads was specified
+            case int(), None:  # Only total_threads was specified
                 assert total_threads > 0, "specified total_threads has to be above 0"
                 if log_counts:
                     self.logger.info("Starting %d worker threads for apps", total_threads)
@@ -187,7 +182,7 @@ class Threading:
                     pin_threads = total_threads
                     if log_counts:
                         self.logger.info("All %d threads can be used for pinning.", total_threads)
-            case None, None: # AppDaemon will automatically determine thread counts
+            case None, None:  # AppDaemon will automatically determine thread counts
                 if self.AD.config.pin_apps:
                     # If the global setting is to pin apps, then the thread counts are determined by the number of apps
                     configured_apps = self.AD.app_management.dependency_manager.app_deps.app_config
@@ -197,11 +192,7 @@ class Threading:
                         if log_counts:
                             self.logger.info("Starting each app with a dedicated thread (%d total)", total_threads)
                     elif log_counts:
-                        self.logger.info(
-                            "Starting %d total threads, %d threads for pinning",
-                            total_threads,
-                            pin_threads
-                        )
+                        self.logger.info("Starting %d total threads, %d threads for pinning", total_threads, pin_threads)
                 else:
                     # Otherwise the thread counts default to 10
                     total_threads = pin_threads = 10
@@ -210,12 +201,11 @@ class Threading:
 
         # Runtime checks to ensure that nothing weird happened
         match total_threads, pin_threads:
-            case int(), int(): # Confirm thread counts at the end
+            case int(), int():  # Confirm thread counts at the end
                 assert total_threads >= 0
-                assert pin_threads <= total_threads, \
-                    "pin_threads must be lower than total_threads"
+                assert pin_threads <= total_threads, "pin_threads must be lower than total_threads"
                 return total_threads, pin_threads
-            case _: # Raise an error with the config if anything is weird
+            case _:  # Raise an error with the config if anything is weird
                 raise ade.InvalidThreadConfiguration(
                     self.AD.config.total_threads,
                     self.AD.config.pin_apps,
@@ -275,9 +265,9 @@ class Threading:
 
     def _q_iter(self) -> Generator[tuple[str, Queue]]:
         for thread_name, info in self.threads.items():
-                match info:
-                    case {"queue": Queue() as q}:
-                        yield thread_name, q
+            match info:
+                case {"queue": Queue() as q}:
+                    yield thread_name, q
 
     def total_q_size(self) -> int:
         return sum(q.qsize() for _, q in self._q_iter())
@@ -287,15 +277,7 @@ class Threading:
         return min_thread_name
 
     async def get_thread_info(self):
-        info = {
-            attr: await self.get_state(f"sensor.threads_{attr}")
-            for attr in (
-                "max_busy_time",
-                "last_action_time",
-                "current_busy",
-                "max_busy"
-            )
-        }
+        info = {attr: await self.get_state(f"sensor.threads_{attr}") for attr in ("max_busy_time", "last_action_time", "current_busy", "max_busy")}
         info["threads"] = {}
         for thread in sorted(self.threads, key=self.natural_keys):
             if thread not in info["threads"]:
@@ -344,30 +326,24 @@ class Threading:
             case {"pin_app": True, "pin_thread": tid, "name": str(name)}:
                 if tid is None:
                     tid = 0
-                    self.logger.warning(
-                        "Invalid thread ID for pinned thread in app: %s - assigning to thread 0", name
-                    )
-                thread_name = f'thread-{tid}'
+                    self.logger.warning("Invalid thread ID for pinned thread in app: %s - assigning to thread 0", name)
+                thread_name = f"thread-{tid}"
             case {"pin_app": False}:
                 # Putting this here to help with "find references"
                 pin_threads = self.AD.config.pin_threads
-                assert pin_threads is not None, (
-                    "pin_threads has to be defined so AppDaemon knows which threads can be used for unpinned callbacks"
-                )
-                assert pin_threads < self.thread_count, (
-                    "AppDaemon needs unreserved threads for unpinned callbacks"
-                )
+                assert pin_threads is not None, "pin_threads has to be defined so AppDaemon knows which threads can be used for unpinned callbacks"
+                assert pin_threads < self.thread_count, "AppDaemon needs unreserved threads for unpinned callbacks"
 
                 match self.AD.config.load_distribution:
                     case "load":
                         thread_name = self.min_q_id()
                     case "random":
                         tid = randint(pin_threads, self.thread_count - 1)
-                        thread_name = f'thread-{tid}'
+                        thread_name = f"thread-{tid}"
                     case "roundrobin", _:
                         thread_name = next(self._roundrobin_cycle)
             case _:
-                raise RuntimeError(f'Invalid queue args: {args}')
+                raise RuntimeError(f"Invalid queue args: {args}")
 
         match self.threads.get(thread_name):
             case {"queue": Queue() as q}:
@@ -385,9 +361,7 @@ class Threading:
                     id = thread_id.split("-")[1]
                     await self.add_thread(silent=False, id=id)
                 if await self.get_state(f"thread.{thread_id}") != "idle":
-                    start = datetime.datetime.fromisoformat(
-                        await self.get_state(f"thread.{thread_id}", attribute="time_called")
-                    )
+                    start = datetime.datetime.fromisoformat(await self.get_state(f"thread.{thread_id}", attribute="time_called"))
                     dur = (await self.AD.sched.get_now() - start).total_seconds()
                     if dur >= self.AD.thread_duration_warning_threshold and dur % self.AD.thread_duration_warning_threshold == 0:
                         self.logger.warning(
@@ -424,8 +398,16 @@ class Threading:
         return warning_step, warning_iterations
 
     async def update_thread_info(
-        self, thread_id, callback, app, type, uuid, silent, *,
-        app_id: str | None = None, _busy_token: list[bool] | None = None,
+        self,
+        thread_id,
+        callback,
+        app,
+        type,
+        uuid,
+        silent,
+        *,
+        app_id: str | None = None,
+        _busy_token: list[bool] | None = None,
     ):
         self.logger.debug("Update thread info: %s", thread_id)
         if silent is True:
@@ -446,9 +428,7 @@ class Threading:
 
         if callback == "idle":
             if _busy_token is None or _busy_token[0]:
-                start = str_to_dt(
-                    await self.get_state(f"thread.{thread_id}", attribute="time_called")
-                )
+                start = str_to_dt(await self.get_state(f"thread.{thread_id}", attribute="time_called"))
                 if start == "never":
                     duration = 0.0
                 else:
@@ -565,7 +545,7 @@ class Threading:
             return
 
         if not self.AD.app_management.objects:
-            self.logger.warning('No managed app objects to assign threads to.')
+            self.logger.warning("No managed app objects to assign threads to.")
 
         # Get the apps that need to have threads assigned
         apps_to_assign = [
@@ -593,7 +573,7 @@ class Threading:
 
     def thread_app_counts(self) -> dict[int, int]:
         """Get a dict that maps thread ID nums to how many apps are pinned to each one."""
-        counts = {int(k.split('-')[-1]): 0 for k in self.threads}
+        counts = {int(k.split("-")[-1]): 0 for k in self.threads}
         for obj in self.AD.app_management.objects.values():
             match obj:
                 case ManagedObject(type="app", pin_thread=int(tid)):
@@ -615,12 +595,7 @@ class Threading:
                 raise ValueError(f"Invalid thread: {thread}")
         return [app_name for app_name, obj in self.AD.app_management.objects.items() if obj.pin_thread == thread_id]
 
-    def determine_thread(
-        self,
-        name: str,
-        cb_pin: bool | None,
-        cb_pin_thread: int | None
-    ) -> tuple[bool, int | None]:
+    def determine_thread(self, name: str, cb_pin: bool | None, cb_pin_thread: int | None) -> tuple[bool, int | None]:
         """Determine pin settings for a callback using inputs from the callback registration with settings from the app
         management as defaults.
 
@@ -656,7 +631,26 @@ class Threading:
         unconstrained = True
         if hasattr(app, "constraints") and key in app.constraints:
             method = getattr(app, key)
-            unconstrained = await run_async_sync_func(self, method, value)
+            if log_event_processing.get() and not inspect.iscoroutinefunction(method):
+
+                def call_constraint():
+                    token = log_event_processing.set(True)
+                    app_token = log_event_app.set(app.name)
+                    try:
+                        return method(value)
+                    finally:
+                        log_event_app.reset(app_token)
+                        log_event_processing.reset(token)
+
+                unconstrained = await run_async_sync_func(self, call_constraint)
+            elif log_event_processing.get():
+                token = log_event_app.set(app.name)
+                try:
+                    unconstrained = await run_async_sync_func(self, method, value)
+                finally:
+                    log_event_app.reset(token)
+            else:
+                unconstrained = await run_async_sync_func(self, method, value)
 
         return unconstrained
 
@@ -886,6 +880,8 @@ class Threading:
         # Callback level constraints
         #
         myargs = ad_deepcopy(args)
+        if log_event_processing.get():
+            myargs[LOG_EVENT_CONTEXT_KEY] = True
         if "kwargs" in myargs:
             for arg in myargs["kwargs"].keys():
                 constrained = await self.check_constraint(
@@ -1014,7 +1010,12 @@ class Threading:
                             case _:
                                 raise ade.AppCallbackFail(*pos_args) from exc
 
-                await safe_callback()
+                token = log_event_app.set(name) if log_event_processing.get() else None
+                try:
+                    await safe_callback()
+                finally:
+                    if token is not None:
+                        log_event_app.reset(token)
 
             finally:
                 if callback_started:
@@ -1041,6 +1042,7 @@ class Threading:
                     return
 
             app = self.AD.app_management.get_app_instance(name, objectid)
+            log_token = log_event_processing.set(bool(args.get(LOG_EVENT_CONTEXT_KEY)))
             if app is not None:
                 # The event loop records whether this callback incremented the busy gauge.
                 busy_token = [False]
@@ -1089,8 +1091,14 @@ class Threading:
 
                     callback = f"{funcref.func.__qualname__} for {name}"
                     update_coro = self.update_thread_info(
-                        thread_id, callback, name, _type, _id, silent,
-                        app_id=objectid, _busy_token=busy_token,
+                        thread_id,
+                        callback,
+                        name,
+                        _type,
+                        _id,
+                        silent,
+                        app_id=objectid,
+                        _busy_token=busy_token,
                     )
                     run_coroutine_threadsafe(self, update_coro)
                     callback_prepared = True
@@ -1115,20 +1123,39 @@ class Threading:
                                 case _:
                                     raise ade.AppCallbackFail(*exc_args) from exc
 
-                    safe_callback()
+                    token = log_event_app.set(name) if log_event_processing.get() else None
+                    try:
+                        safe_callback()
+                    finally:
+                        if token is not None:
+                            log_event_app.reset(token)
 
                 finally:
-                    if callback_prepared:
-                        update_coro = self.update_thread_info(
-                            thread_id, "idle", name, _type, _id, silent,
-                            app_id=objectid, _busy_token=busy_token,
-                        )
-                        run_coroutine_threadsafe(self, update_coro)
-                    q.task_done()  # Have this in multiple places to ensure it gets called even if an exception is raised
+                    try:
+                        if callback_prepared:
+                            update_coro = self.update_thread_info(
+                                thread_id,
+                                "idle",
+                                name,
+                                _type,
+                                _id,
+                                silent,
+                                app_id=objectid,
+                                _busy_token=busy_token,
+                            )
+                            run_coroutine_threadsafe(self, update_coro)
+                    finally:
+                        try:
+                            q.task_done()
+                        finally:
+                            log_event_processing.reset(log_token)
             else:
-                if not self.AD.stopping:
-                    self.logger.warning(f"Found stale callback for {name} - discarding")
-                q.task_done()
+                try:
+                    if not self.AD.stopping:
+                        self.logger.warning(f"Found stale callback for {name} - discarding")
+                    q.task_done()
+                finally:
+                    log_event_processing.reset(log_token)
 
         self.logger.debug("Shutdown worker thread queue %s", thread_id)
 

@@ -14,6 +14,7 @@ from .authorization import is_administrative_event
 from .runtime_activity import EVENTS, STATE_EVENTS
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
+from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import callback_kwargs_metadata
 
 if TYPE_CHECKING:
@@ -264,6 +265,9 @@ class Events:
 
         """
 
+        token = None
+        if isinstance(data, dict) and data.get("event_type") == "__AD_LOG_EVENT":
+            token = log_event_processing.set(True)
         try:
             state_written = isinstance(data, _StateWrittenEvent)
             instrumentation = isinstance(data, _InstrumentationStateEvent)
@@ -375,6 +379,9 @@ class Events:
             self.logger.error(traceback.format_exc())
             self.logger.error(json.dumps(data, indent=4))
             self.logger.error("-" * 60)
+        finally:
+            if token is not None:
+                log_event_processing.reset(token)
 
     async def has_log_callback(self, name: str):
         """Returns ``True`` if the app has a log callback, ``False`` otherwise.
@@ -443,7 +450,13 @@ class Events:
                                     match_val = callback["kwargs"][key]
 
                                     if callable(match_val):
-                                        if match_val(event_val) is not True:
+                                        token = log_event_app.set(callback["name"]) if log_event_processing.get() else None
+                                        try:
+                                            matches = match_val(event_val)
+                                        finally:
+                                            if token is not None:
+                                                log_event_app.reset(token)
+                                        if matches is not True:
                                             _run = False
                                     elif match_val != event_val:
                                         _run = False

@@ -3,6 +3,8 @@ import traceback
 from logging import Logger
 from typing import TYPE_CHECKING
 
+from .utils.log_context import LOG_EVENT_CONTEXT_KEY, log_event_processing
+
 if TYPE_CHECKING:
     from .appdaemon import AppDaemon
 
@@ -37,12 +39,15 @@ class ThreadAsync:
         self.logger.debug("Starting thread_async loop")
         while not self.AD.stopping:
             args = None
+            token = None
             try:
                 match args := await self.appq.get():
                     case {"stop": True}:
                         self.logger.debug("thread_async loop stopped")
                         break
                     case {"function": function, "args": myargs, "kwargs": mykwargs}:
+                        if args.get(LOG_EVENT_CONTEXT_KEY):
+                            token = log_event_processing.set(True)
                         self.logger.debug("thread_async loop, args=%s", args)
                         asyncio.create_task(function(*myargs, **mykwargs))
                     case _:
@@ -54,6 +59,12 @@ class ThreadAsync:
                 self.logger.error("-" * 60)
                 self.logger.error(traceback.format_exc())
                 self.logger.error("-" * 60)
+            finally:
+                if token is not None:
+                    log_event_processing.reset(token)
 
     def call_async_no_wait(self, function, *args, **kwargs):
-        self.appq.put_nowait({"function": function, "args": args, "kwargs": kwargs})
+        item = {"function": function, "args": args, "kwargs": kwargs}
+        if log_event_processing.get():
+            item[LOG_EVENT_CONTEXT_KEY] = True
+        self.appq.put_nowait(item)

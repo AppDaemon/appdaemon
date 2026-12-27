@@ -772,6 +772,13 @@ The built-in *system* logs are the following:
 
 These logs do not need to be specified, but if any parameters are defined, they will override the defaults.
 
+Home Assistant request failures and callback errors omit request payloads and callback
+arguments from warning and error messages. These details can appear at ``DEBUG``
+level, so enable debug logging only when needed and protect the resulting logs.
+Home Assistant error messages, application exceptions, source lines and other
+application-generated log messages can themselves contain sensitive data at any
+level; review and restrict access to logs accordingly.
+
 A simple logs section might look like this:
 
 .. code:: yaml
@@ -813,6 +820,8 @@ The directives are as follows:
 - ``level_prefix`` (optional) - set to ``syslog`` to start each line with its syslog priority: ``<2>`` for CRITICAL, ``<3>`` ERROR, ``<4>`` WARNING, ``<6>`` INFO and ``<7>`` DEBUG (custom levels use the nearest standard level below them).
   This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. journald starts a new entry at each newline or NUL character, and after ``LineMax`` bytes, so each of those parts is prefixed: every line of a traceback carries the level, and a line longer than journald's default ``LineMax`` (48K) is broken there.
   Only valid when ``filename`` is ``STDOUT`` or ``STDERR``. Log callbacks receive lines without the prefix.
+
+Diagnostics generated internally while processing a log event, including core API calls made by a log callback, remain in the configured logs but are not emitted as further log events. Application logger records remain eligible for subscriptions, subject to the existing log-loop avoidance rules.
 
 Note: Filter parameters are set globally, but are applied to individual apps and modules within AppDaemon. This means that log messages interspersed from different apps or from AppDaemon itself even though different, will not reset the filtering of log messages from an individual app if they carry on repeating.
 
