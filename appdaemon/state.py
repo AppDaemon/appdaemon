@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, overload
 
 from . import exceptions as ade
+from .events import _StateWrittenEvent
 from .state_feed import StateFeed
 from .types import TimeDeltaLike
 from .utils import parse
@@ -871,6 +872,7 @@ class State:
                 attributes=new_state["attributes"],
             )
 
+        previous = self.state[namespace].get(entity)
         if not self.entity_exists(namespace, entity):
             await self.add_entity(namespace, entity, new_state.get("state"), new_state.get("attributes"))
             if not _silent:
@@ -885,10 +887,10 @@ class State:
             self.state[namespace][entity] = new_state
             # Fire the event locally
             self.logger.debug("sending event locally")
-            data = {
+            data = _StateWrittenEvent({
                 "event_type": "state_changed",
                 "data": {"entity_id": entity, "new_state": new_state, "old_state": old_state},
-            }
+            })
 
             #
             # Schedule this rather than awaiting to avoid locking ourselves out
@@ -896,16 +898,21 @@ class State:
             # await self.AD.events.process_event(namespace, data)
             self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
 
+        if namespace != "admin" and isinstance(previous, dict):
+            self.AD.activity.record_state(previous, self.state[namespace][entity])
         self._record_state_revision(namespace, entity)
         self._publish_state_feed("upsert", namespace, entity_id=entity, value=self.state[namespace][entity])
         return new_state
 
-    def set_state_simple(self, namespace: str, entity_id: str, state: Any):
+    def set_state_simple(self, namespace: str, entity_id: str, state: Any, *, _skip_activity: bool = False):
         """Set state without triggering events, including newly recreated entities."""
         if self.state.get(namespace) is None:
             self.state[namespace] = {}
             self._publish_state_feed("namespace", namespace, value={})
+        previous = self.state[namespace].get(entity_id)
         self.state[namespace][entity_id] = state
+        if not _skip_activity and namespace != "admin" and isinstance(previous, dict) and isinstance(state, dict):
+            self.AD.activity.record_state(previous, state)
         self._record_state_revision(namespace, entity_id)
         self._publish_state_feed("upsert", namespace, entity_id=entity_id, value=state)
 

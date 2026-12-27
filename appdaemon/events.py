@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .plugin_management import PluginBase
 from .authorization import is_administrative_event
+from .runtime_activity import EVENTS
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
 from .utils.misc import callback_kwargs_metadata
@@ -21,6 +22,10 @@ if TYPE_CHECKING:
 
 class EventCallback(Protocol):
     def __call__(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None: ...
+
+
+class _StateWrittenEvent(dict[str, Any]):
+    """Mark a local state replay without changing the event payload."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -256,10 +261,26 @@ class Events:
         """
 
         try:
+            state_written = isinstance(data, _StateWrittenEvent)
+            if state_written:
+                data = dict(data)
             # if data["event_type"] == "__AD_ENTITY_REMOVED":
             #    print("process event")
 
-            self.logger.debug("Event type: %s:", data["event_type"])
+            event_type = data["event_type"]
+            self.logger.debug("Event type: %s:", event_type)
+            if (
+                namespace != "admin"
+                and (activity := self.AD.activity).active
+                and isinstance(event_type, str)
+                and event_type not in {
+                    "state_changed",
+                    "appd_started", "appd_stopped", "plugin_started", "plugin_stopped",
+                    "service_registered", "service_deregistered",
+                }
+                and not event_type.startswith("__AD_")
+            ):
+                activity.record(EVENTS)
             # self.logger.debug(data["data"])
 
             # Kick the scheduler so it updates it's clock
@@ -276,7 +297,9 @@ class Events:
 
                     entity_id = data["data"]["entity_id"]
 
-                    self.AD.state.set_state_simple(namespace, entity_id, data["data"]["new_state"])
+                    self.AD.state.set_state_simple(
+                        namespace, entity_id, data["data"]["new_state"], _skip_activity=state_written
+                    )
 
                     if self.AD.apps_enabled and namespace != "admin":
                         await self.AD.state.process_state_callbacks(namespace, data)

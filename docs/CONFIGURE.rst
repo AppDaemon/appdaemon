@@ -33,6 +33,49 @@ The top level configuration is divided in various sub-sections:
 :ref:`storage` (optional)
   Configure AppDaemon's database-backed core storage.
 
+App count sensor
+----------------
+
+When apps are enabled, ``admin`` namespace entity ``sensor.total_apps`` reports
+the number of configured apps, including disabled, stopped and failed apps.
+Global modules and sequences are excluded. The count is initialized from the
+loaded configuration and updated when configuration files are processed or an
+in-memory app is created. Previously the sensor remained at its initial zero.
+This count need not equal the sum of ``sensor.active_apps`` and
+``sensor.inactive_apps``, which track lifecycle transitions.
+
+Runtime statistics
+------------------
+
+AppDaemon collects callback averages and worker-thread queue attributes in
+the ``admin`` namespace whether or not a legacy admin interface, HTTP,
+dashboards, or apps are enabled. Collection starts after the scheduler is
+started and stops with AppDaemon. The existing ``admin_delay`` setting under
+``appdaemon`` controls the delay between collection passes (one second by
+default); the delay begins after the previous pass completes. The collector
+does not enable HTTP; stream access still requires HTTP to be enabled through
+an existing HTTP consumer.
+
+Set ``appdaemon.stats_update: none`` to disable this periodic collection.
+The default is ``realtime``. The legacy ``admin.stats_update: none`` and
+``old_admin.stats_update: none`` settings also disable it. When both legacy
+sections are configured, ``old_admin.stats_update`` takes precedence over
+``admin.stats_update``, as before, including its default of ``realtime``.
+These legacy settings are honored even when HTTP is disabled. The core
+``appdaemon.stats_update: none`` always disables collection.
+Restart AppDaemon after changing these settings.
+
+Disabling periodic collection does not remove sensors or disable other
+instrumentation: callback totals and busy gauges still update on callback
+activity, and uptime and plugin performance retain their utility-loop
+schedule. Callback average sensors remain at their initialized values when
+no sample has been collected. Their existing averaging algorithm is unchanged:
+it retains up to ten samples and divides their sum by elapsed scheduler time
+between the first and last samples. Consequently it is not necessarily a
+ten-second rolling average, especially during startup or simulated time.
+The new activity counters, rates, scope and metadata are documented in
+:doc:`RUNTIME_ACTIVITY`.
+
 Minimal example
 ===============
 

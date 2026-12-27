@@ -321,7 +321,13 @@ class AppManagement:
         # create sensors
         await self.add_entity(self.active_apps_sensor, 0, {"friendly_name": "Active Apps"})
         await self.add_entity(self.inactive_apps_sensor, 0, {"friendly_name": "Inactive Apps"})
-        await self.add_entity(self.total_apps_sensor, 0, {"friendly_name": "Total Apps"})
+        await self.add_entity(
+            self.total_apps_sensor, self.configured_app_count(), {"friendly_name": "Total Apps"}
+        )
+
+    def configured_app_count(self) -> int:
+        """Count configured apps, including disabled apps but excluding global modules and sequences."""
+        return sum(isinstance(cfg, AppConfig) for cfg in self.app_config.root.values())
 
     async def increase_active_apps(self, name: str):
         """Marks an app as active and updates the sensors for active/inactive apps."""
@@ -970,6 +976,7 @@ class AppManagement:
                 self.logger.info("App config deleted: %s", name)
 
             self.app_config.root.update(freshly_read_cfg.root)
+            await self.set_state(self.total_apps_sensor, state=self.configured_app_count())
             self.dependency_manager.app_deps.refresh_dep_graph()
 
         if self.AD.plugins.any_plugin_inactive():
@@ -1847,6 +1854,7 @@ class AppManagement:
             # just update the in memory config
             app_config['name'] = app
             self.app_config.root[app] = AppConfig.model_validate(app_config)
+            await self.set_state(self.total_apps_sensor, state=self.configured_app_count())
             await self.create_app_object(app)
             await self.start_app(app)
             return

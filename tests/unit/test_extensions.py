@@ -1031,6 +1031,7 @@ async def test_extension_activation_waits_for_plugins_then_starts_http(tmp_path)
     ad = fake_ad(tmp_path)
     ad.loop = __import__("asyncio").get_running_loop()
     ad.stopping = False
+    ad.admin_loop = type("AdminLoop", (), {"start": lambda self: None})()
     order = []
 
     ad.plugins = type(

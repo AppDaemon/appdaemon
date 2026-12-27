@@ -460,6 +460,7 @@ class ADMain:
                 storage_config=self.model.storage,
                 auth_config=self.model.auth,
             )
+            self.AD.admin_loop.configure_legacy(self.model.admin, self.model.old_admin)
             self.loop.run_until_complete(self.AD.initialize())
             initialized = True
             if self.AD.apps_enabled:

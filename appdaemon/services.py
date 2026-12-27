@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol
 from .auth import AuthContext
 from .authorization import ADMINISTRATOR, SERVICE_CALL, Access, AuthorizationDenied, Policy, authorize, capabilities
 from .exceptions import DomainException, NamespaceException, ServiceException
+from .runtime_activity import SERVICES
 from .utils.functools import has_expanded_kwargs, unwrapped, warning_decorator
 from .utils.threading import run_in_executor
 
@@ -314,4 +315,5 @@ class Services:
             async def safe_service(self: 'Services'):
                 return await coro
 
+            self.AD.activity.record(SERVICES)
             return await safe_service(self)

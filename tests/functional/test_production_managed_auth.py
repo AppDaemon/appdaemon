@@ -18,6 +18,7 @@ from appdaemon.authorization import ADMINISTRATOR, PUBLIC
 from appdaemon.dependency_manager import DependencyManager
 from appdaemon.extensions import ExtensionRecord, PendingHTTPRoute
 from appdaemon.models.config.appdaemon import AuthConfig
+from appdaemon.models.config.dashboard import DashboardConfig
 from appdaemon.models.config.http import HTTPConfig
 from appdaemon.models.config.yaml import MainConfig
 from appdaemon.storage import DatabaseOwnershipError, Storage
@@ -79,6 +80,94 @@ def production_main(tmp_path: Path, logging_obj, loop, *, transport="ws"):
     main.logger = logging.getLogger("test.production")
     main.dep_manager = DependencyManager(python_files=[], config_files=[])
     return main
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.parametrize(("old_admin", "enabled"), [(None, False), ({}, True)])
+def test_headless_main_honors_legacy_statistics_settings(tmp_path, logging_obj, old_admin, enabled):
+    loop = asyncio.new_event_loop()
+    try:
+        main = production_main(tmp_path, logging_obj, loop)
+        main.model.auth = AuthConfig(mode="legacy")
+        main.model.http = None
+        main.model.api = None
+        main.model.admin = {"stats_update": "none"}
+        main.model.old_admin = old_admin
+        main.model.appdaemon.disable_apps = True
+        main.model.appdaemon.admin_delay = timedelta(seconds=0.05)
+        with ExitStack() as stack:
+            main._cleanup_stack = stack
+            with main.run_context(loop):
+                ad = main.AD
+                ad.start()
+
+                async def check():
+                    async with asyncio.timeout(5):
+                        while not ad.utility.startup_complete:
+                            await asyncio.sleep(0.01)
+                        if enabled:
+                            while len(ad.threading.last_callbacks) < 2:
+                                await asyncio.sleep(0.01)
+                    assert ad.http is None
+                    assert (ad.admin_loop.task is not None) is enabled
+
+                loop.run_until_complete(check())
+    finally:
+        loop.close()
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+def test_main_ordered_statistics_feed_without_rest(tmp_path, logging_obj):
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(provision(tmp_path))
+        main = production_main(tmp_path, logging_obj, loop)
+        main.model.api = None
+        main.model.hadashboard = DashboardConfig(config_dir=tmp_path)
+        main.model.appdaemon.disable_apps = True
+        main.model.appdaemon.admin_delay = timedelta(seconds=0.05)
+        with ExitStack() as stack:
+            main._cleanup_stack = stack
+            with main.run_context(loop):
+                ad = main.AD
+                assert ad.http is not None
+                assert ad.http.api is None and ad.http.admin is None and ad.http.old_admin is None
+                ad.start()
+
+                async def check():
+                    base = await server_base(ad)
+                    async with asyncio.timeout(5):
+                        while len(ad.threading.last_callbacks) < 2:
+                            await asyncio.sleep(0.01)
+                    user = await ad.auth.get_user("admin")
+                    _, token = await ad.auth.create_access_token(user["id"], "reader", capabilities={"state.read"})
+                    async with aiohttp.ClientSession() as client:
+                        async with client.get(f"{base}/api/appdaemon/state", headers={"Authorization": f"Bearer {token}"}) as response:
+                            assert response.status == 404
+                        async with client.ws_connect(f"{base}/stream") as ws:
+                            await ws.send_json({"request_type": "hello", "request_id": "hello", "data": {"client_name": "test", "token": token}})
+                            assert (await ws.receive_json(timeout=5))["response_success"]
+                            await ws.send_json({"request_type": "listen_state_feed", "request_id": "feed", "data": {}})
+                            snapshot = await ws.receive_json(timeout=5)
+                            assert snapshot["response_success"]
+                            assert "sensor.callbacks_average_fired" in snapshot["data"]["state"]["admin"]
+                            revision = snapshot["data"]["revision"]
+                            ad.threading.current_callbacks_fired += 1
+                            async with asyncio.timeout(5):
+                                while True:
+                                    update = await ws.receive_json()
+                                    assert update["response_type"] == "state_feed_update"
+                                    change = update["data"]
+                                    assert change["revision"] == revision + 1
+                                    revision = change["revision"]
+                                    if change.get("entity_id") == "sensor.callbacks_average_fired" and change["value"]["state"] > 0:
+                                        break
+
+                loop.run_until_complete(check())
+    finally:
+        loop.close()
 
 
 @pytest.mark.ci

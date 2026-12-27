@@ -128,6 +128,7 @@ class Utility:
         await self.AD.state.add_entity("admin", "sensor.appdaemon_version", __version__)
         await self.AD.state.add_entity("admin", "sensor.appdaemon_uptime", str(datetime.timedelta(0)))
         await self.AD.state.add_entity("admin", "sensor.appdaemon_booted", boot_time_str)
+        await self.AD.activity.initialize()
 
     async def _register_services(self):
         """Register core AppDaemon services for state management, events, sequences, and admin functions."""
@@ -186,6 +187,7 @@ class Utility:
 
         # Start the scheduler
         self.AD.sched.start()
+        self.AD.admin_loop.start()
 
         self.record_progress()
         if self.AD.apps_enabled:

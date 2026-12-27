@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from . import exceptions as ade
 from .models.config.app import AppConfig
 from .models.internal.app_management import ManagedObject
+from .runtime_activity import CALLBACK_COMPLETIONS, CALLBACK_DISPATCHES
 from .utils import parse
 from .utils.datetime import day_of_week
 from .utils.functools import has_expanded_kwargs
@@ -111,7 +112,7 @@ class Threading:
             await self.set_state(f"thread.{thread}", q=qsize)
 
     async def get_callback_update(self):
-        """Updates the sensors with information about how many callbacks have been fired. Called by the :class:`~appdaemon.admin_loop.AdminLoop`
+        """Updates the sensors with information about how many callbacks have been fired. Called by the core statistics loop.
 
         - ``sensor.callbacks_average_fired``
         - ``sensor.callbacks_average_executed``
@@ -465,6 +466,7 @@ class Threading:
 
             await self.add_to_attr(f"{type}_callback.{uuid}", "executed", 1)
             await self.add_to_state("sensor.callbacks_total_executed", 1)
+            self.AD.activity.record(CALLBACK_COMPLETIONS)
             self.current_callbacks_executed += 1
         else:
             await self.add_to_state("sensor.threads_current_busy", 1)
@@ -899,6 +901,7 @@ class Threading:
                 pass
             else:
                 await self.add_to_state("sensor.callbacks_total_fired", 1)
+                self.AD.activity.record(CALLBACK_DISPATCHES)
                 await self.add_to_attr(f"{myargs['type']}_callback.{myargs['id']}", "fired", 1)
             #
             # And Q

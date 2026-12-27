@@ -26,6 +26,7 @@ from .threads import Threading
 from .utility_loop import Utility
 from .extensions import ExtensionManager
 from .housekeeping import Housekeeping
+from .runtime_activity import RuntimeActivity
 
 if TYPE_CHECKING:
     from .http import HTTP
@@ -103,7 +104,7 @@ class AppDaemon:
     utility: Utility
     extensions: ExtensionManager
 
-    admin_loop: "AdminLoop | None" = None
+    admin_loop: "AdminLoop"
     http: "HTTP | None" = None
     global_lock: RLock = RLock()
 
@@ -129,6 +130,7 @@ class AppDaemon:
         self.booted = "booting"
         self.logger = logging.get_logger()
         self.logging.register_ad(self)  # needs to go last to reference the config object
+        self.activity = RuntimeActivity(self)
         self._shutdown_logger = self.logging.get_child("_shutdown")
         self.stop_event = asyncio.Event()
         storage_url = getattr(storage_config, "url", None) if storage_config is not None else None
@@ -182,6 +184,7 @@ class AppDaemon:
         self.threading = Threading(self)
         self.executor = ThreadPoolExecutor(max_workers=self.threadpool_workers)
         self.utility = Utility(self)
+        self.admin_loop = AdminLoop(self)
         self.plugins = PluginManagement(self, self.config.plugins)
         self.extensions = ExtensionManager(self, extension_config)
 
@@ -430,6 +433,7 @@ class AppDaemon:
 
         self._shutdown_logger.info("Stopping AppDaemon")
         self.stopping = True
+        await self.admin_loop.stop()
 
         if self.http is not None:
             await self.http.stop_server()
@@ -492,13 +496,6 @@ class AppDaemon:
     #
 
     def register_http(self, http: "HTTP"):
-        """Sets the ``self.http`` attribute with a :class:`~.http.HTTP` object and starts the admin loop."""
+        """Sets the ``self.http`` attribute with a :class:`~.http.HTTP` object."""
 
         self.http = http
-        # Create admin loop
-
-        if http.old_admin is not None or http.admin is not None:
-            self.logger.debug("Starting admin loop")
-
-            self.admin_loop = AdminLoop(self)
-            self.loop.create_task(self.admin_loop.loop(), name="admin loop")

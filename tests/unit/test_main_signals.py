@@ -36,6 +36,7 @@ def test_signal_handlers_register_only_supported_signals():
 
 def test_initialized_appdaemon_is_stopped_when_http_setup_fails(monkeypatch):
     ad = SimpleNamespace(initialize=AsyncMock(), stop=AsyncMock(), stopping=False, apps_enabled=True, app_management=SimpleNamespace(dependency_manager=None))
+    ad.admin_loop = SimpleNamespace(configure_legacy=MagicMock())
     monkeypatch.setattr(main_module, "AppDaemon", lambda *args, **kwargs: ad)
     monkeypatch.setattr(main_module, "HTTP", MagicMock(side_effect=RuntimeError("HTTP setup failed")))
     main = object.__new__(ADMain)

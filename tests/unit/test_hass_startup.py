@@ -242,6 +242,7 @@ def test_update_namespace_state_recovers_none_and_rejects_none():
 
 def test_stale_snapshot_does_not_overwrite_newer_event():
     state = object.__new__(State)
+    state.AD = MagicMock()
     state.logger = MagicMock()
     state.state = {"default": {"input_boolean.example_flag": {"state": "off"}}}
     state._state_revision = 0

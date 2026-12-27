@@ -122,6 +122,7 @@ class AppDaemonConfig(BaseModel, extra="allow"):
 
     utility_delay: ParsedTimedelta = timedelta(seconds=1)
     admin_delay: ParsedTimedelta = timedelta(seconds=1)
+    stats_update: Literal["realtime", "none"] = "realtime"
     plugin_performance_update: int = 10
     """How often in seconds to update the admin entities with the plugin performance data"""
     max_utility_skew: ParsedTimedelta = timedelta(seconds=2)
