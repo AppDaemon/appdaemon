@@ -40,6 +40,11 @@ occurrences but are published at sampling cadence. Existing
 are unchanged and do not use the standardized window below. Neither a service
 dispatch nor a callback completion establishes successful execution.
 
+The existing ``sensor.threads_current_busy`` counts concurrent non-silent
+callback executions, including async callbacks; it is not a count of distinct
+operating-system threads. ``sensor.threads_max_busy`` retains the peak of that
+gauge. These gauges continue updating when periodic statistics are disabled.
+
 Scope
 -----
 

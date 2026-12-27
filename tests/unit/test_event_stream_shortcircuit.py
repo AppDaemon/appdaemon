@@ -8,7 +8,7 @@ when ``handlers`` is empty. The fix returns before the deepcopy runs.
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from appdaemon.events import Events
+from appdaemon.events import Events, _StateWrittenEvent
 
 pytestmark = [
     pytest.mark.ci,
@@ -55,7 +55,15 @@ async def test_stream_update_skipped_when_no_handlers():
 async def test_stream_update_called_when_handler_present():
     events, ad = _make_events(handlers={"client-1": object()})
     await events.process_event("default", _state_changed_event())
+    ad.state.set_state_simple.assert_called_once_with("default", "sensor.x", {"state": "on"})
     ad.http.stream_update.assert_called_once()
+
+
+async def test_local_state_event_still_reaches_stream_without_rewriting_state():
+    events, ad = _make_events(handlers={"client-1": object()})
+    await events.process_event("default", _StateWrittenEvent(_state_changed_event()))
+    ad.state.set_state_simple.assert_not_called()
+    ad.http.stream_update.assert_awaited_once_with("default", _state_changed_event())
 
 
 async def test_no_op_when_http_disabled():

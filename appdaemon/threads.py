@@ -423,7 +423,10 @@ class Threading:
 
         return warning_step, warning_iterations
 
-    async def update_thread_info(self, thread_id, callback, app, type, uuid, silent, *, app_id: str | None = None):
+    async def update_thread_info(
+        self, thread_id, callback, app, type, uuid, silent, *,
+        app_id: str | None = None, _busy_token: list[bool] | None = None,
+    ):
         self.logger.debug("Update thread info: %s", thread_id)
         if silent is True:
             return
@@ -442,23 +445,26 @@ class Threading:
         now_str = dt_to_str(now, self.AD.tz, round=True)
 
         if callback == "idle":
-            start = str_to_dt(
-                await self.get_state(f"thread.{thread_id}", attribute="time_called")
-            )
-            if start == "never":
-                duration = 0.0
-            else:
-                duration = (now - start).total_seconds()
-
-            if self.AD.real_time and duration >= self.AD.thread_duration_warning_threshold:
-                thread_name = f"thread.{thread_id}"
-                completed_callback = await self.get_state(thread_name)
-                self.logger.warning(
-                    f"Excessive time spent in callback {completed_callback}. "
-                    f"Thread entity: '{thread_name}' - now complete after {format_timedelta(duration)} "
-                    f"(limit={format_timedelta(self.AD.thread_duration_warning_threshold)})"
+            if _busy_token is None or _busy_token[0]:
+                start = str_to_dt(
+                    await self.get_state(f"thread.{thread_id}", attribute="time_called")
                 )
-            await self.add_to_state("sensor.threads_current_busy", -1)
+                if start == "never":
+                    duration = 0.0
+                else:
+                    duration = (now - start).total_seconds()
+
+                if self.AD.real_time and duration >= self.AD.thread_duration_warning_threshold:
+                    thread_name = f"thread.{thread_id}"
+                    completed_callback = await self.get_state(thread_name)
+                    self.logger.warning(
+                        f"Excessive time spent in callback {completed_callback}. "
+                        f"Thread entity: '{thread_name}' - now complete after {format_timedelta(duration)} "
+                        f"(limit={format_timedelta(self.AD.thread_duration_warning_threshold)})"
+                    )
+                await self.add_to_state("sensor.threads_current_busy", -1)
+                if _busy_token is not None:
+                    _busy_token[0] = False
 
             if appentity is not None and self.AD.app_management.get_app_info(app) is appinfo:
                 await self.add_to_attr(appentity, "totalcallbacks", 1)
@@ -470,37 +476,45 @@ class Threading:
             self.current_callbacks_executed += 1
         else:
             await self.add_to_state("sensor.threads_current_busy", 1)
+            if _busy_token is not None:
+                _busy_token[0] = True
             self.current_callbacks_fired += 1
 
-        current_busy: int = await self.get_state("sensor.threads_current_busy")
-        max_busy: int = await self.get_state("sensor.threads_max_busy")
-        if current_busy > max_busy:
-            await self.set_state("sensor.threads_max_busy", state=current_busy)
-            await self.set_state("sensor.threads_max_busy_time", state=now_str)
-            await self.set_state("sensor.threads_last_action_time", state=now_str)
+        updated = False
+        try:
+            current_busy: int = await self.get_state("sensor.threads_current_busy")
+            max_busy: int = await self.get_state("sensor.threads_max_busy")
+            if current_busy > max_busy:
+                await self.set_state("sensor.threads_max_busy", state=current_busy)
+                await self.set_state("sensor.threads_max_busy_time", state=now_str)
+                await self.set_state("sensor.threads_last_action_time", state=now_str)
 
-        # Update thread info
-
-        if thread_id == "async":
-            await self.set_state(
-                f"thread.{thread_id}",
-                q=0,
-                state=callback,
-                time_called=now_str,
-                is_alive=True,
-                pinned_apps=[],
-            )
-        else:
-            await self.set_state(
-                f"thread.{thread_id}",
-                q=self.get_q(thread_id).qsize(),
-                state=callback,
-                time_called=now_str,
-                is_alive=self.get_thread(thread_id).is_alive(),
-                pinned_apps=self.get_pinned_apps(thread_id),
-            )
-        if appentity is not None and self.AD.app_management.get_app_info(app) is appinfo:
-            await self.set_state(appentity, state=callback)
+            if thread_id == "async":
+                await self.set_state(
+                    f"thread.{thread_id}",
+                    q=0,
+                    state=callback,
+                    time_called=now_str,
+                    is_alive=True,
+                    pinned_apps=[],
+                )
+            else:
+                await self.set_state(
+                    f"thread.{thread_id}",
+                    q=self.get_q(thread_id).qsize(),
+                    state=callback,
+                    time_called=now_str,
+                    is_alive=self.get_thread(thread_id).is_alive(),
+                    pinned_apps=self.get_pinned_apps(thread_id),
+                )
+            if appentity is not None and self.AD.app_management.get_app_info(app) is appinfo:
+                await self.set_state(appentity, state=callback)
+            updated = True
+        finally:
+            if not updated and callback != "idle" and (_busy_token is None or _busy_token[0]):
+                await self.add_to_state("sensor.threads_current_busy", -1)
+                if _busy_token is not None:
+                    _busy_token[0] = False
 
     #
     # Pinning
@@ -932,6 +946,7 @@ class Threading:
 
         app = self.AD.app_management.get_app_instance(name, objectid)
         if app is not None:
+            callback_started = False
             try:
                 pos_args = tuple()
                 kwargs = dict()
@@ -977,6 +992,7 @@ class Threading:
 
                 callback = f"{funcref.func.__name__}() in {name}"
                 await self.update_thread_info("async", callback, name, _type, _id, silent, app_id=objectid)
+                callback_started = True
 
                 @ade.wrap_async(error_logger, self.AD.app_dir, callback)
                 async def safe_callback():
@@ -1001,7 +1017,8 @@ class Threading:
                 await safe_callback()
 
             finally:
-                await self.update_thread_info("async", "idle", name, _type, _id, silent, app_id=objectid)
+                if callback_started:
+                    await self.update_thread_info("async", "idle", name, _type, _id, silent, app_id=objectid)
         else:
             if not self.AD.stopping:
                 self.logger.warning("Found stale callback for %s - discarding", name)
@@ -1025,6 +1042,9 @@ class Threading:
 
             app = self.AD.app_management.get_app_instance(name, objectid)
             if app is not None:
+                # The event loop records whether this callback incremented the busy gauge.
+                busy_token = [False]
+                callback_prepared = False
                 try:
                     pos_args = tuple()
                     kwargs = dict()
@@ -1068,8 +1088,12 @@ class Threading:
                             funcref = functools.partial(funcref, *pos_args, kwargs)
 
                     callback = f"{funcref.func.__qualname__} for {name}"
-                    update_coro = self.update_thread_info(thread_id, callback, name, _type, _id, silent, app_id=objectid)
+                    update_coro = self.update_thread_info(
+                        thread_id, callback, name, _type, _id, silent,
+                        app_id=objectid, _busy_token=busy_token,
+                    )
                     run_coroutine_threadsafe(self, update_coro)
+                    callback_prepared = True
 
                     @ade.wrap_sync(error_logger, self.AD.app_dir, callback)
                     def safe_callback():
@@ -1094,8 +1118,12 @@ class Threading:
                     safe_callback()
 
                 finally:
-                    update_coro = self.update_thread_info(thread_id, "idle", name, _type, _id, silent, app_id=objectid)
-                    run_coroutine_threadsafe(self, update_coro)
+                    if callback_prepared:
+                        update_coro = self.update_thread_info(
+                            thread_id, "idle", name, _type, _id, silent,
+                            app_id=objectid, _busy_token=busy_token,
+                        )
+                        run_coroutine_threadsafe(self, update_coro)
                     q.task_done()  # Have this in multiple places to ensure it gets called even if an exception is raised
             else:
                 if not self.AD.stopping:

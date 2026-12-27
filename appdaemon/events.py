@@ -297,9 +297,8 @@ class Events:
 
                     entity_id = data["data"]["entity_id"]
 
-                    self.AD.state.set_state_simple(
-                        namespace, entity_id, data["data"]["new_state"], _skip_activity=state_written
-                    )
+                    if not state_written:
+                        self.AD.state.set_state_simple(namespace, entity_id, data["data"]["new_state"])
 
                     if self.AD.apps_enabled and namespace != "admin":
                         await self.AD.state.process_state_callbacks(namespace, data)
