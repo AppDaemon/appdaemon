@@ -216,6 +216,12 @@ class JSONFormatter(AppNameFormatter):
         return json.dumps(entry, ensure_ascii=False)
 
 
+def log_event_filter(record: LogRecord) -> bool:
+    """Drops messages below ``INFO`` about processing a log event, if a message below ``INFO`` led to it."""
+    levels = log_event_processing.get()
+    return record.levelno >= logging.INFO or levels is None or levels[0] >= logging.INFO
+
+
 class LogSubscriptionHandler(StreamHandler):
     """Handle apps that subscribe to logs.
 
@@ -229,13 +235,17 @@ class LogSubscriptionHandler(StreamHandler):
         self.type = type
 
     def emit(self, record):
-        if log_event_processing.get():
+        levels = log_event_processing.get()
+        lowest, highest = levels or (record.levelno, -1)
+        # If a message below INFO led here, more severe messages than any so far are sent. The levels only rise, so
+        # that can't loop while the context is kept.
+        if levels and (lowest >= logging.INFO or record.levelno <= highest):
             app = log_event_app.get()
             # App loggers are children named after the app, including custom and error logs.
-            if app is None or not (record.name.endswith(f".{app}") or f".{app}." in record.name):
+            if max(record.levelno, lowest) < logging.INFO or app is None or not (record.name.endswith(f".{app}") or f".{app}." in record.name):
                 return
         logger = self.AD.logging.get_logger()
-        token = log_event_processing.set(True)
+        token = log_event_processing.set((min(record.levelno, lowest), max(record.levelno, highest)))
         app_token = log_event_app.set(None)
         try:
             if self.AD is not None and self.AD.callbacks is not None and self.AD.events is not None and self.AD.thread_async is not None:
@@ -539,7 +549,7 @@ class Logging(metaclass=Singleton):
             return None
         return self.config[log]["logger"]
 
-    def get_child(self, name: str) -> Logger:
+    def get_child(self, name: str, is_app: bool = False) -> Logger:
         """Creates a logger with the name ``AppDaemon.<name>``. Automatically adds a :class:`~DuplicateFilter` with the config options from ``main_log``:
 
         - filter_threshold
@@ -548,11 +558,14 @@ class Logging(metaclass=Singleton):
 
         Args:
             name (str): Child name for the logger.
+            is_app (bool, optional): Whether the logger belongs to an app, whose messages are always written.
 
         Returns:
             Logger: Child logger
         """
         logger = self.get_logger().getChild(name)
+        if not is_app:
+            logger.addFilter(log_event_filter)
         logger.addFilter(
             DuplicateFilter(
                 logger,

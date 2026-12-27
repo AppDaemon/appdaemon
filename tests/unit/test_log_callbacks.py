@@ -513,7 +513,7 @@ async def test_user_constraint_logs_are_not_suppressed(asynchronous):
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             ad.executor = executor
-            token = log_event_processing.set(True)
+            token = log_event_processing.set((stdlib_logging.INFO, stdlib_logging.INFO))
             try:
                 assert await worker.check_constraint("test_constraint", "value", app)
             finally:
