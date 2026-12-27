@@ -18,7 +18,7 @@ from appdaemon.extensions import ExtensionRecord
 from appdaemon.http import HTTP
 from appdaemon.models.config import MainConfig
 from appdaemon.models.config.appdaemon import AppDaemonConfig, AuthConfig
-from appdaemon.runtime_activity import CALLBACK_COMPLETIONS, CALLBACK_DISPATCHES, EVENTS, SERVICES, STATE_CHANGES, STATE_UPDATES
+from appdaemon.runtime_activity import CALLBACK_COMPLETIONS, CALLBACK_DISPATCHES, EVENTS, SERVICES, STATE_CHANGES, STATE_EVENTS, STATE_UPDATES
 from appdaemon.storage import Storage
 
 pytestmark = [pytest.mark.ci, pytest.mark.functional, pytest.mark.asyncio]
@@ -227,6 +227,43 @@ async def test_publication_does_not_create_activity(tmp_path, logging_obj):
         await asyncio.sleep(0.2)
         after = ad.activity.snapshot()[0]
         assert after == before
+
+
+async def test_state_event_metrics_count_stream_eligible_events_without_clients(tmp_path, logging_obj):
+    async with isolated_ad(tmp_path, logging_obj) as ad:
+        ad.start()
+        await wait_until(lambda: ad.utility.startup_complete)
+        before = ad.activity.snapshot()[0][STATE_EVENTS]
+        created = {
+            "event_type": "state_changed",
+            "data": {"entity_id": "sensor.metric", "old_state": None, "new_state": {"state": "on"}},
+        }
+        await ad.events.process_event("default", created)
+        metadata = {
+            "event_type": "state_changed",
+            "data": {
+                "entity_id": "sensor.metric",
+                "old_state": {"state": "on", "last_updated": "old"},
+                "new_state": {"state": "on", "last_updated": "new"},
+            },
+        }
+        await ad.events.process_event("default", metadata)
+        unchanged = {
+            "event_type": "state_changed",
+            "data": {"entity_id": "sensor.metric", "old_state": {"state": "on"}, "new_state": {"state": "on"}},
+        }
+        await ad.events.process_event("default", unchanged)
+        await ad.events.process_event("admin", created)
+        await ad.events.process_event("default", {
+            "event_type": "state_changed",
+            "data": {"entity_id": "sensor.metric", "old_state": {"state": "on"}, "new_state": None},
+        })
+        expected = before + 3
+        assert ad.activity.snapshot()[0][STATE_EVENTS] == expected
+        await wait_until(lambda: ad.state.state["admin"]["sensor.activity_state_events_total"]["state"] == expected)
+        await asyncio.sleep(0.15)
+        assert ad.activity.snapshot()[0][STATE_EVENTS] == expected
+        assert ad.state.state["admin"]["sensor.activity_state_events_per_second"]["state"] is not None
 
 
 async def test_event_classification_includes_plugins_and_excludes_bookkeeping(tmp_path, logging_obj):

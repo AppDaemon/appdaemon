@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .plugin_management import PluginBase
 from .authorization import is_administrative_event
-from .runtime_activity import EVENTS
+from .runtime_activity import EVENTS, STATE_EVENTS
 from .utils import parse
 from .utils.functools import _sanitize_kwargs
 from .utils.misc import callback_kwargs_metadata
@@ -26,6 +26,10 @@ class EventCallback(Protocol):
 
 class _StateWrittenEvent(dict[str, Any]):
     """Mark a local state replay without changing the event payload."""
+
+
+class _InstrumentationStateEvent(_StateWrittenEvent):
+    """Mark a core instrumentation publication without changing its payload."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -262,6 +266,7 @@ class Events:
 
         try:
             state_written = isinstance(data, _StateWrittenEvent)
+            instrumentation = isinstance(data, _InstrumentationStateEvent)
             if state_written:
                 data = dict(data)
             # if data["event_type"] == "__AD_ENTITY_REMOVED":
@@ -318,6 +323,17 @@ class Events:
                 # Process callbacks
                 await self.process_event_callbacks(namespace, data)
 
+            unchanged_state = None
+            if (
+                data["event_type"] == "state_changed"
+                and not instrumentation
+                and (activity := self.AD.activity).active
+                and "old_state" in data["data"]
+            ):
+                unchanged_state = data["data"]["new_state"] == data["data"]["old_state"]
+                if not unchanged_state:
+                    activity.record(STATE_EVENTS)
+
             #
             # Send to the stream
             #
@@ -333,7 +349,9 @@ class Events:
                     return
 
                 if data["event_type"] == "state_changed":
-                    if data["data"]["new_state"] == data["data"]["old_state"]:
+                    if unchanged_state is None:
+                        unchanged_state = data["data"]["new_state"] == data["data"]["old_state"]
+                    if unchanged_state:
                         # Nothing changed so don't send
                         return
 

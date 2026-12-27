@@ -3,7 +3,7 @@ Runtime activity sensors
 
 The core statistics collector publishes these entities in the ``admin``
 namespace. Their states are process-local snapshots, not a persistent history.
-The six activity totals are integers and the six activity rates are floating-point
+The activity totals are integers and the activity rates are floating-point
 occurrences per second. States are ``null`` until the first sample, or while
 collection is disabled.
 
@@ -22,6 +22,9 @@ collection is disabled.
    * - ``sensor.activity_events_total``
      - ``sensor.activity_events_per_second``
      - An included non-state event is processed.
+   * - ``sensor.activity_state_events_total``
+     - ``sensor.activity_state_events_per_second``
+     - An eligible ``state_changed`` event is processed.
    * - ``sensor.activity_service_calls_total``
      - ``sensor.activity_service_calls_per_second``
      - A registered service invocation is dispatched.
@@ -66,6 +69,17 @@ Scope
   ``service_deregistered`` are excluded. All events and state writes in
   ``admin`` are excluded, including application-originated ones. This avoids
   counting operational sensor updates and their bookkeeping.
+* State events count valid ``state_changed`` events in all namespaces after
+  event callbacks, once per event independently of HTTP,
+  connected subscribers and their authorization. Events require an entity ID,
+  an old state and a non-null new state different from it, using the
+  same whole-payload equality as stream suppression. They include creation and
+  metadata-only changes, but exclude removals, malformed events and unchanged
+  payloads. Core runtime activity and threading instrumentation publications,
+  and the core uptime sensor publication, are excluded to avoid self-generated
+  activity. Other admin namespace events are included. This is an event rate,
+  not a count of per-client deliveries, and can differ from state-update and
+  state-change rates.
 * Service calls include internal, application and authorized external calls in
   every namespace, including ``admin``. Calls are counted after a registered
   service is resolved and prepared for dispatch; unknown services and denied

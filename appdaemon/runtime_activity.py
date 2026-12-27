@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     from .appdaemon import AppDaemon
 
-STATE_CHANGES, STATE_UPDATES, EVENTS, SERVICES, CALLBACK_DISPATCHES, CALLBACK_COMPLETIONS = range(6)
+STATE_CHANGES, STATE_UPDATES, EVENTS, SERVICES, CALLBACK_DISPATCHES, CALLBACK_COMPLETIONS, STATE_EVENTS = range(7)
 
 METRICS = (
     ("state_changes", "Existing entity state value changed.",
@@ -23,6 +23,8 @@ METRICS = (
      "Legacy callback accounting; excludes silent callbacks."),
     ("callback_completions", "A non-silent callback reached completion bookkeeping.",
      "Legacy callback accounting; excludes silent callbacks; not a success count."),
+    ("state_events", "A state_changed event was eligible for stream notification.",
+     "All namespaces; excludes core instrumentation publications, removals, malformed events and unchanged old/new payloads."),
 )
 
 BUCKET_NS = 100_000_000

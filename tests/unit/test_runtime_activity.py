@@ -10,7 +10,9 @@ from appdaemon.runtime_activity import (
     CALLBACK_COMPLETIONS,
     CALLBACK_DISPATCHES,
     EVENTS,
+    METRICS,
     STATE_CHANGES,
+    STATE_EVENTS,
     STATE_UPDATES,
     RuntimeActivity,
 )
@@ -81,6 +83,19 @@ async def test_initialized_and_disabled_sensors_are_not_zero_rates():
     assert all(call.args[3]["collection_status"] == "disabled" for call in disabled.AD.state.add_entity.await_args_list)
 
 
+async def test_state_event_counter_and_rate_use_the_existing_window():
+    metrics, clock = activity()
+    await metrics.initialize()
+    metrics.record(STATE_EVENTS)
+    metrics.record(STATE_EVENTS)
+    clock.advance(1_000_000_000)
+    await metrics.publish()
+    published = {call.args[2]: call.kwargs for call in metrics.AD.state.set_state.await_args_list}
+    assert published["sensor.activity_state_events_total"]["state"] == 2
+    assert published["sensor.activity_state_events_per_second"]["state"] == 2
+    assert published["sensor.activity_state_events_per_second"]["attributes"]["window_seconds"] == 1
+
+
 async def test_state_comparisons_and_thread_safe_bounded_storage():
     metrics, clock = activity()
     await metrics.initialize()
@@ -100,7 +115,7 @@ async def test_state_comparisons_and_thread_safe_bounded_storage():
         clock.advance(100_000_000)
         metrics.record(EVENTS)
     assert len(metrics.buckets) == len(metrics.bucket_ids) == BUCKET_COUNT
-    assert sum(len(bucket) for bucket in metrics.buckets) == BUCKET_COUNT * 6
+    assert sum(len(bucket) for bucket in metrics.buckets) == BUCKET_COUNT * len(METRICS)
 
 
 async def test_comparison_error_marks_collection_degraded():
@@ -146,16 +161,16 @@ async def test_callback_totals_match_rates_and_survive_bucket_eviction():
 async def test_evicted_bucket_totals_survive_multiple_wraps_and_delayed_sampling():
     metrics, clock = activity()
     await metrics.initialize()
-    expected = [0] * 6
+    expected = [0] * len(METRICS)
     for step in range(BUCKET_COUNT * 4):
-        metric = step % 6
+        metric = step % len(METRICS)
         metrics.record(metric)
         expected[metric] += 1
         clock.advance(100_000_000)
     clock.advance(30_000_000_000)
     totals, counts, _ = metrics.snapshot()
     assert totals == expected
-    assert counts == [0] * 6
+    assert counts == [0] * len(METRICS)
 
 
 async def test_concurrent_recording_across_bucket_evictions():

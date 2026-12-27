@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, overload
 
 from . import exceptions as ade
-from .events import _StateWrittenEvent
+from .events import _InstrumentationStateEvent, _StateWrittenEvent
 from .state_feed import StateFeed
 from .types import TimeDeltaLike
 from .utils import parse
@@ -887,7 +887,15 @@ class State:
             self.state[namespace][entity] = new_state
             # Fire the event locally
             self.logger.debug("sending event locally")
-            data = _StateWrittenEvent({
+            event_class = (
+                _InstrumentationStateEvent
+                if namespace == "admin" and (
+                    name in ("_runtime_activity", "_threading")
+                    or (name == "_utility" and entity == "sensor.appdaemon_uptime")
+                )
+                else _StateWrittenEvent
+            )
+            data = event_class({
                 "event_type": "state_changed",
                 "data": {"entity_id": entity, "new_state": new_state, "old_state": old_state},
             })
