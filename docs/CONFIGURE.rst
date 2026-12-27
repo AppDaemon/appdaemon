@@ -422,6 +422,8 @@ The directives are as follows:
   This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. journald starts a new entry at each newline or NUL character, and after ``LineMax`` bytes, so each of those parts is prefixed: every line of a traceback carries the level, and a line longer than journald's default ``LineMax`` (48K) is broken there.
   Only valid when ``filename`` is ``STDOUT`` or ``STDERR``. Log callbacks receive lines without the prefix.
 
+Diagnostics generated internally while processing a log event, including core API calls made by a log callback, remain in the configured logs but are not emitted as further log events. Application logger records remain eligible for subscriptions, subject to the existing log-loop avoidance rules.
+
 Note: Filter parameters are set globally, but are applied to individual apps and modules within AppDaemon. This means that log messages interspersed from different apps or from AppDaemon itself even though different, will not reset the filtering of log messages from an individual app if they carry on repeating.
 
 In the above example, a user-defined log called ``test_log`` has also been created this can be accessed from apps directly from its logger object, or from the self.log call as follows:

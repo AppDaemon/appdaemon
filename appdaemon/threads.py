@@ -21,6 +21,7 @@ from .models.internal.app_management import ManagedObject
 from .utils import parse
 from .utils.datetime import day_of_week
 from .utils.functools import has_expanded_kwargs
+from .utils.log_context import LOG_EVENT_CONTEXT_KEY, log_event_app, log_event_processing
 from .utils.misc import deepcopy as ad_deepcopy
 from .utils.state import check_state
 from .utils.str import dt_to_str, format_timedelta, str_to_dt
@@ -640,7 +641,25 @@ class Threading:
         unconstrained = True
         if hasattr(app, "constraints") and key in app.constraints:
             method = getattr(app, key)
-            unconstrained = await run_async_sync_func(self, method, value)
+            if log_event_processing.get() and not inspect.iscoroutinefunction(method):
+                def call_constraint():
+                    token = log_event_processing.set(True)
+                    app_token = log_event_app.set(app.name)
+                    try:
+                        return method(value)
+                    finally:
+                        log_event_app.reset(app_token)
+                        log_event_processing.reset(token)
+
+                unconstrained = await run_async_sync_func(self, call_constraint)
+            elif log_event_processing.get():
+                token = log_event_app.set(app.name)
+                try:
+                    unconstrained = await run_async_sync_func(self, method, value)
+                finally:
+                    log_event_app.reset(token)
+            else:
+                unconstrained = await run_async_sync_func(self, method, value)
 
         return unconstrained
 
@@ -870,6 +889,8 @@ class Threading:
         # Callback level constraints
         #
         myargs = ad_deepcopy(args)
+        if log_event_processing.get():
+            myargs[LOG_EVENT_CONTEXT_KEY] = True
         if "kwargs" in myargs:
             for arg in myargs["kwargs"].keys():
                 constrained = await self.check_constraint(
@@ -995,7 +1016,12 @@ class Threading:
                             case _:
                                 raise ade.AppCallbackFail(*pos_args) from exc
 
-                await safe_callback()
+                token = log_event_app.set(name) if log_event_processing.get() else None
+                try:
+                    await safe_callback()
+                finally:
+                    if token is not None:
+                        log_event_app.reset(token)
 
             finally:
                 await self.update_thread_info("async", "idle", name, _type, _id, silent, app_id=objectid)
@@ -1021,6 +1047,7 @@ class Threading:
                     return
 
             app = self.AD.app_management.get_app_instance(name, objectid)
+            log_token = log_event_processing.set(bool(args.get(LOG_EVENT_CONTEXT_KEY)))
             if app is not None:
                 try:
                     pos_args = tuple()
@@ -1088,16 +1115,27 @@ class Threading:
                                 case _:
                                     raise ade.AppCallbackFail(*exc_args) from exc
 
-                    safe_callback()
+                    token = log_event_app.set(name) if log_event_processing.get() else None
+                    try:
+                        safe_callback()
+                    finally:
+                        if token is not None:
+                            log_event_app.reset(token)
 
                 finally:
-                    update_coro = self.update_thread_info(thread_id, "idle", name, _type, _id, silent, app_id=objectid)
-                    run_coroutine_threadsafe(self, update_coro)
-                    q.task_done()  # Have this in multiple places to ensure it gets called even if an exception is raised
+                    try:
+                        update_coro = self.update_thread_info(thread_id, "idle", name, _type, _id, silent, app_id=objectid)
+                        run_coroutine_threadsafe(self, update_coro)
+                        q.task_done()  # Have this in multiple places to ensure it gets called even if an exception is raised
+                    finally:
+                        log_event_processing.reset(log_token)
             else:
-                if not self.AD.stopping:
-                    self.logger.warning(f"Found stale callback for {name} - discarding")
-                q.task_done()
+                try:
+                    if not self.AD.stopping:
+                        self.logger.warning(f"Found stale callback for {name} - discarding")
+                    q.task_done()
+                finally:
+                    log_event_processing.reset(log_token)
 
         self.logger.debug("Shutdown worker thread queue %s", thread_id)
 

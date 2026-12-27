@@ -228,7 +228,8 @@ async def test_callback_failure_omits_arguments_but_preserves_error(
         "old_state": "old-state-secret",
         "new_state": "new-state-secret",
     }
-    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.INFO, logger="Error")
+    caplog.set_level(logging.DEBUG, logger="Error.demo")
     if asynchronous:
         await threading.async_worker(args)
     else:
