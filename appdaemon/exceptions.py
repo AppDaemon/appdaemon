@@ -88,6 +88,8 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
                 assert app_dir is not None, "app_dir is required to format exception block"
                 if isinstance(exc, AppCallbackFail):
                     logger.debug("Callback arguments: args=%s kwargs=%s", exc.funcref.args, exc.funcref.keywords)
+                elif isinstance(exc, (BadSequenceStepDefinition, SequenceStepExecutionFail)):
+                    logger.debug("Sequence step: %s", exc.step)
                 for i, line in enumerate(str(exc).splitlines()):
                     if i == 0:
                         logger.error(f"{indent}{exc.__class__.__name__}: {line}")
@@ -308,15 +310,23 @@ class AppCallbackFail(AppDaemonException):
     funcref: functools.partial
 
     def __str__(self, base: str | None = None):
-        return base or f"Callback failed for app '{self.app_name}'"
+        base = base or f"Callback failed for app '{self.app_name}'"
+
+        # Callbacks without **kwargs get them as a dict in the last positional argument
+        kwargs = self.funcref.keywords or next(iter(self.funcref.args[-1:]), None)
+        if isinstance(kwargs, dict) and (names := [str(key) for key in kwargs if not str(key).startswith("__")]):
+            base += f"\nkwargs: {', '.join(names)}"
+
+        return base
 
 
 @dataclass
 class StateCallbackFail(AppCallbackFail):
     entity: str
+    attribute: str | None = None
 
     def __str__(self):
-        res = super().__str__(f"State callback failed for '{self.entity}' from '{self.app_name}'")
+        res = super().__str__(f"State callback failed for '{self.entity}' from '{self.app_name}'\nattribute: {self.attribute}")
 
         # Type errors are a special case where we can give some more advice about how the callback should be written
         if isinstance(self.__cause__, TypeError):
@@ -344,11 +354,11 @@ class EventCallbackFail(AppCallbackFail):
     event: str | None = None
 
     def __str__(self):
-        res = super().__str__(f"Scheduled callback failed for app '{self.app_name}'")
+        res = super().__str__(f"Event callback failed for '{self.event}' from '{self.app_name}'")
 
         if isinstance(self.__cause__, TypeError):
             res += f"\n{self.__cause__}"
-            res += "\nState callbacks should have the following signature:"
+            res += "\nEvent callbacks should have the following signature:"
             res += "\n  my_callback(self, event_name, data, **kwargs):"
             res += "\nSee https://appdaemon.readthedocs.io/en/latest/APPGUIDE.html#event-callbacks for more information"
         return res
@@ -630,13 +640,22 @@ class BadSequenceStepDefinition(AppDaemonException):
     step: Any
 
     def __str__(self):
-        return f"Bad sequence step definition: {self.step}"
+        step = list(self.step) if isinstance(self.step, dict) else type(self.step).__name__
+        return f"Bad sequence step definition: {step}"
 
 
 @dataclass
 class SequenceStepExecutionFail(AppDaemonException):
     n: int
     step: Any
+
+    def __str__(self):
+        match self.step:
+            case object(domain=domain, service=service):
+                step = f"{domain}/{service}"
+            case _:
+                step = type(self.step).__name__
+        return f"Failed to execute step {self.n}: {step}"
 
 
 @dataclass

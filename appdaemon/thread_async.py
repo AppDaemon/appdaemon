@@ -51,11 +51,12 @@ class ThreadAsync:
                         self.logger.debug("thread_async loop, args=%s", args)
                         asyncio.create_task(function(*myargs, **mykwargs))
                     case _:
-                        self.logger.warning("Unexpected args format: %s", args)
+                        self.logger.warning("Unexpected args format: %s", type(args).__name__)
+                        self.logger.debug("args: %s", args)
             except Exception:
                 self.logger.error("-" * 60)
                 self.logger.error("Unexpected error during thread_async() loop()")
-                self.logger.error("args: %s", args)
+                self.logger.debug("args: %s", args)
                 self.logger.error("-" * 60)
                 self.logger.error(traceback.format_exc())
                 self.logger.error("-" * 60)

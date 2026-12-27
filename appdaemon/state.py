@@ -759,7 +759,7 @@ class State:
         match StateServices(service):
             case StateServices.SET | StateServices.ADD_ENTITY | StateServices.REMOVE_ENTITY:  # fmt: skip
                 if entity_id is None:
-                    self.logger.warning("Entity not specified in %s service call: %s", service, kwargs)
+                    self.logger.warning("Entity not specified in %s service call for namespace '%s', other arguments: %s", service, namespace, list(kwargs))
                     return
                 match service:
                     case StateServices.SET:
@@ -772,7 +772,7 @@ class State:
                         return await self.add_entity(namespace, entity_id, state, attributes)
             case StateServices.ADD_NAMESPACE | StateServices.REMOVE_NAMESPACE:
                 if namespace is None:
-                    self.logger.warning("Namespace not specified in %s service call: %s", service, kwargs)
+                    self.logger.warning("Namespace not specified in %s service call, other arguments: %s", service, list(kwargs))
                     return
                 match service:
                     case StateServices.ADD_NAMESPACE:

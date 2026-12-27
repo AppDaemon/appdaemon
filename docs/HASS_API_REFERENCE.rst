@@ -543,14 +543,14 @@ to use it. For example, this service call will fail because it has ``bogus_arg=4
 
 .. code:: text
 
-    WARNING HASS: Error with websocket result: invalid_format: must contain at least one of temperature, target_temp_high, target_temp_low.: request={'id': 1, 'type': 'call_service', 'domain': 'climate', 'service': 'set_temperature'}
+    WARNING HASS: Error with websocket result: invalid_format: must contain at least one of temperature, target_temp_high, target_temp_low.: request={'id': 1, 'type': 'call_service', 'domain': 'climate', 'service': 'set_temperature', 'service_data': ['bogus_arg'], 'target': {'entity_id': 'climate.living_room'}}
     INFO my_app: Service call failed on the Home Assistant side, and took 8.583ms
 
 By default, AppDaemon will log warnings for any service call that fails. If you prefer to do error checking yourself on
 a per-call basis you can set the ``suppress_log_messages`` argument to ``True`` when using
 :py:meth:`call_service <appdaemon.plugins.hass.hassapi.Hass.call_service>`, or you can suppress log messages globally by
 setting ``suppress_log_messages`` to true in the plugin configuration.
-Warnings include request identifiers, not service data. Home Assistant's error
+Warnings identify the request and name its arguments, but leave out their values. Home Assistant's error
 message can still contain sensitive information, and ``DEBUG`` logging can
 include complete requests.
 

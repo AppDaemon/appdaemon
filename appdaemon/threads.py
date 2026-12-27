@@ -1012,7 +1012,7 @@ class Threading:
                             case "scheduler":
                                 raise ade.SchedulerCallbackFail(*pos_args) from exc
                             case "state":
-                                raise ade.StateCallbackFail(*pos_args, args["entity"]) from exc
+                                raise ade.StateCallbackFail(*pos_args, args["entity"], args["attribute"]) from exc
                             case _:
                                 raise ade.AppCallbackFail(*pos_args) from exc
 
@@ -1111,7 +1111,7 @@ class Threading:
                                 case "scheduler":
                                     raise ade.SchedulerCallbackFail(*exc_args) from exc
                                 case "state":
-                                    raise ade.StateCallbackFail(*exc_args, args["entity"]) from exc
+                                    raise ade.StateCallbackFail(*exc_args, args["entity"], args["attribute"]) from exc
                                 case _:
                                     raise ade.AppCallbackFail(*exc_args) from exc
 
@@ -1186,7 +1186,7 @@ class Threading:
                     error_logger = logging.getLogger("Error.{}".format(name))
                     error_logger.error("-" * 60)
                     error_logger.error("Unexpected error in worker for App %s:", name)
-                    error_logger.error("Worker Args: %s", args)
+                    error_logger.debug("Worker Args: %s", args)
                     error_logger.error("-" * 60)
                     error_logger.error(traceback.format_exc())
                     error_logger.error("-" * 60)

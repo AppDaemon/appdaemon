@@ -305,8 +305,7 @@ class MqttPlugin(PluginBase):
                         )
                     else:
                         self.logger.warning(
-                            "Publishing Payload %s to Topic %s was not Successful",
-                            payload,
+                            "Publishing to Topic %s was not Successful",
                             topic,
                         )
 

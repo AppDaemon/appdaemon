@@ -11,6 +11,7 @@
 - Streamlined annoying thread count messages
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
+- Payloads and argument values, which can contain secrets, are only logged at DEBUG when a Home Assistant request, callback, event, sequence or MQTT publish fails. Warnings and errors identify what failed instead #2753
 
 **Breaking Changes**
 

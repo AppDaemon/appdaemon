@@ -1731,7 +1731,7 @@ class ADAPI:
 
         """
         if kwargs:
-            self.logger.warning(f"Extra kwargs passed to get_state, will be ignored: {kwargs}")
+            self.logger.warning(f"Extra kwargs passed to get_state, will be ignored: {', '.join(kwargs)}")
 
         namespace = namespace if namespace is not None else self.namespace
         return await self.AD.state.get_state(

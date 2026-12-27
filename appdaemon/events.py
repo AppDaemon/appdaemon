@@ -1,5 +1,4 @@
 import datetime
-import json
 import traceback
 import uuid
 from collections.abc import Callable, Iterable
@@ -249,7 +248,12 @@ class Events:
                     if self.AD.apps_enabled and namespace != "admin":
                         await self.AD.state.process_state_callbacks(namespace, data)
                 else:
-                    self.logger.warning("Malformed 'state_changed' event: %s", data["data"])
+                    self.logger.warning(
+                        "Malformed 'state_changed' event for entity '%s', has keys: %s",
+                        data["data"].get("entity_id"),
+                        list(data["data"]),
+                    )
+                    self.logger.debug("Malformed event data: %s", data["data"])
                     return
 
             # Check for log callbacks and exit to prevent loops
@@ -294,11 +298,12 @@ class Events:
                 await self.AD.http.stream_update(namespace, mydata)
 
         except Exception:
+            event_type = data.get("event_type") if isinstance(data, dict) else None
             self.logger.error("-" * 60)
-            self.logger.error("Unexpected error during process_event()")
+            self.logger.error("Unexpected error during process_event() for event type '%s'", event_type)
             self.logger.error("-" * 60)
             self.logger.error(traceback.format_exc())
-            self.logger.error(json.dumps(data, indent=4))
+            self.logger.debug("Event: %s", data)
             self.logger.error("-" * 60)
         finally:
             if token is not None:

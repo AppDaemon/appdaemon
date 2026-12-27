@@ -45,6 +45,14 @@ class HASSWebsocketEvent(BaseModel):
     data: dict
 
 
+def name_field(key: str, value: Any) -> Any:
+    """Describe a field of a request without its value, unless it's an ID. A dict becomes its keys, and any other value its type."""
+    # Anyone who knows a webhook ID can trigger the webhook
+    if str(key).endswith("_id") and key != "webhook_id" and isinstance(value, (str, list)):
+        return value
+    return list(value) if isinstance(value, dict) else f"<{type(value).__name__}>"
+
+
 @dataclass
 class StartupWaitCondition:
     """Class to wrap a startup condition.
@@ -430,11 +438,15 @@ class HassPlugin(PluginBase):
 
         future = self.AD.loop.create_future()
         request_context = {"id": request["id"]}
+        identifiers = ("type", "domain", "service", "event_type")
         request_context.update(
             (key, value)
-            for key in ("type", "domain", "service", "event_type")
+            for key in identifiers
             if isinstance(value := request.get(key), str)
         )
+        request_context.update((key, name_field(key, value)) for key, value in request.items() if key not in ("id", *identifiers))
+        if isinstance(target := request.get("target"), dict):
+            request_context["target"] = {key: name_field(key, value) for key, value in target.items()}
         self._result_futures[self.id] = future
         self._silent_results[self.id] = silent
         self._request_context[self.id] = request_context
@@ -1011,7 +1023,7 @@ class HassPlugin(PluginBase):
 
         match result:
             case ClientResponseError(message=str(msg)):
-                self.logger.error("Error getting history: %s", msg)
+                self.logger.error("Error getting history for '%s': %s", filter_entity_id, msg)
             case list():
                 # nested comprehension to convert the datetimes for convenience
                 return [

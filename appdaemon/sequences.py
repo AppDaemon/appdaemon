@@ -126,7 +126,10 @@ class Sequences:
                     try:
                         cfg = Sequence(name=seq_eid, namespace=namespace, steps=sequence)
                     except ValidationError as e:
-                        self.logger.error(f"Error creating inline sequence:\n{e}")
+                        # The text of the exception includes the input values, which can contain secrets
+                        errors = (f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors())
+                        self.logger.error("Error creating inline sequence for '%s':\n%s", calling_app, "\n".join(errors))
+                        self.logger.debug("Inline sequence: %s", sequence)
                         return
         except Exception as e:
             raise ade.SequenceExecutionFail(sequence) from e
