@@ -5,7 +5,6 @@ Custom exceptions used by AppDaemon and helper functions to format them in the l
 import asyncio
 import functools
 import inspect
-import json
 import logging
 import sys
 import traceback
@@ -87,6 +86,8 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
                 validation_block(chain[0], exc, logger, indent)
             case AppDaemonException():
                 assert app_dir is not None, "app_dir is required to format exception block"
+                if isinstance(exc, AppCallbackFail):
+                    logger.debug("Callback arguments: args=%s kwargs=%s", exc.funcref.args, exc.funcref.keywords)
                 for i, line in enumerate(str(exc).splitlines()):
                     if i == 0:
                         logger.error(f"{indent}{exc.__class__.__name__}: {line}")
@@ -307,15 +308,7 @@ class AppCallbackFail(AppDaemonException):
     funcref: functools.partial
 
     def __str__(self, base: str | None = None):
-        base = base or f"Callback failed for app '{self.app_name}'"
-
-        if args := self.funcref.args:
-            base += f"\nargs: {args}"
-
-        if kwargs := self.funcref.keywords:
-            base += f"\nkwargs: {json.dumps(kwargs, indent=4, default=str)}"
-
-        return base
+        return base or f"Callback failed for app '{self.app_name}'"
 
 
 @dataclass

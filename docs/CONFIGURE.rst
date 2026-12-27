@@ -373,6 +373,13 @@ The 4 built-in *system* logs are the following:
 
 All 4 logs have defaults, so they do not need to be specified, but if any parameters are defined, they will override the defaults.
 
+Home Assistant request failures and callback errors omit request payloads and callback
+arguments from warning and error messages. These details can appear at ``DEBUG``
+level, so enable debug logging only when needed and protect the resulting logs.
+Home Assistant error messages, application exceptions, source lines and other
+application-generated log messages can themselves contain sensitive data at any
+level; review and restrict access to logs accordingly.
+
 A simple logs section might look like this:
 
 .. code:: yaml
