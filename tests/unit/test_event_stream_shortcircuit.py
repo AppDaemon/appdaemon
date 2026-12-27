@@ -118,3 +118,12 @@ async def test_disabled_statistics_do_not_count_state_events():
     ad.activity.active = False
     await events.process_event("default", _state_changed_event())
     ad.activity.record.assert_not_called()
+
+
+async def test_classified_event_can_report_processing_failures():
+    events, ad = _make_events({"client-1": object()})
+    producer = events.register_external_event("default", "example")
+    ad.http.stream_update.side_effect = RuntimeError("delivery failed")
+    await producer.emit({"value": 1})
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        await producer.emit({"value": 1}, _raise_errors=True)

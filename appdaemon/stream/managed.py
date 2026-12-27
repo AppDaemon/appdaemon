@@ -546,6 +546,11 @@ class ManagedRequestHandler(RequestHandler):
             self._authorization = (context.effective_capabilities, identity["is_administrator"])
             self.adstream._register(self)
             self.access.info("New Stream client connected")
-            return {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1"], "auth": identity}
+            return {
+                "version": utils.__version__,
+                "stream_version": STREAM_PROTOCOL_VERSION,
+                "features": ["ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1", "admin_mutations_v1"],
+                "auth": identity,
+            }
         finally:
             self.AD.auth.rate_limiter.release()

@@ -713,6 +713,8 @@ class State:
         state: Any | None = None,
         attributes: dict | None = None,
         replace: bool = False,
+        _literal_state: bool = False,
+        _replace_empty: bool = False,
         **kwargs
     ):  # fmt: skip
         self.logger.debug(f"parse_state: {entity}, {kwargs}")
@@ -723,13 +725,13 @@ class State:
             # Its a new state entry
             new_state = {"attributes": {}}
 
-        if state is not None:
+        if state is not None or _literal_state:
             new_state["state"] = state
 
         new_attrs = attributes or dict()
         new_attrs.update(kwargs)
 
-        if new_attrs:
+        if new_attrs or (replace and _replace_empty):
             if replace:
                 new_state["attributes"] = new_attrs
             else:
@@ -819,6 +821,9 @@ class State:
         namespace: str,
         entity: str,
         _silent: bool = False,
+        *,
+        _literal_state: bool = False,
+        _replace_empty: bool = False,
         **kwargs: Any
     ) -> dict[str, Any]:  # fmt: skip
         ...
@@ -829,6 +834,9 @@ class State:
         namespace: str,
         entity: str,
         _silent: bool = False,
+        *,
+        _literal_state: bool = False,
+        _replace_empty: bool = False,
         **kwargs: Any
     ) -> dict[str, Any]:
         """Sets the internal state of an entity.
@@ -849,7 +857,9 @@ class State:
             old_state = deepcopy(self.state[namespace][entity])
         else:
             old_state = {"state": None, "attributes": {}}
-        new_state = self.parse_state(namespace, entity, **kwargs)
+        new_state = self.parse_state(
+            namespace, entity, _literal_state=_literal_state, _replace_empty=_replace_empty, **kwargs
+        )
         now = await self.AD.sched.get_now()
         new_state["last_changed"] = dt_to_str(now, self.AD.tz, round=True)
         self.logger.debug("Old state: %s", old_state)

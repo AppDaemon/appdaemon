@@ -41,9 +41,9 @@ class ExternalEventProducer:
     namespace: str
     event: str
 
-    async def emit(self, data: dict[str, Any]) -> None:
+    async def emit(self, data: dict[str, Any], *, _raise_errors: bool = False) -> None:
         await self._events.process_event(
-            self.namespace, {"event_type": self.event, "data": data}, _external_producer=self
+            self.namespace, {"event_type": self.event, "data": data}, _external_producer=self, _raise_errors=_raise_errors
         )
 
 
@@ -253,7 +253,9 @@ class Events:
                 # This is the case for the admin namespace, and any other namespaces that do not have a plugin.
                 return await self.AD.events.process_event(namespace, {"event_type": event, "data": kwargs})
 
-    async def process_event(self, namespace: str, data: dict[str, Any], *, _external_producer: ExternalEventProducer | None = None):
+    async def process_event(
+        self, namespace: str, data: dict[str, Any], *, _external_producer: ExternalEventProducer | None = None, _raise_errors: bool = False
+    ):
         """Processes an event that has been received either locally or from a plugin.
 
         Args:
@@ -379,6 +381,8 @@ class Events:
             self.logger.error(traceback.format_exc())
             self.logger.error(json.dumps(data, indent=4))
             self.logger.error("-" * 60)
+            if _raise_errors:
+                raise
         finally:
             if token is not None:
                 log_event_processing.reset(token)

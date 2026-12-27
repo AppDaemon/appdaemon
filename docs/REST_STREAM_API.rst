@@ -273,7 +273,7 @@ An interactive administrator is unrestricted, but an administrator-owned
 token is never an administrator, even when assigned every capability.
 Authorization failures are audited without request payloads or credentials.
 
-The capability registry contains ``state.read``, ``event.listen``,
+The capability registry contains ``state.read``, ``state.write``, ``event.listen``, ``event.fire``,
 ``service.call``, ``logs.read`` (including audit logs), and the reserved
 ``auth.manage``. The latter does not itself expose remote administration.
 Policy classifications are public, authenticated, capability-protected or
@@ -305,6 +305,8 @@ REST/stream service discovery   Administrator
 REST/stream service invocation  ``service.call`` and service-specific policy;
                                 unclassified services require administrator
 REST/stream event firing        Administrator
+Admin stream state mutations    ``state.write``; see ``admin_mutations_v1``
+Admin stream ordinary events    ``event.fire``; see ``admin_mutations_v1``
 Extension discovery             Administrator
 App endpoints and routes        Administrator by default; trusted registration
                                 may specify another policy
@@ -569,6 +571,52 @@ Before introducing a future incompatible version, an explicit negotiation or
 equivalent compatibility mechanism must be designed to protect legacy
 clients, particularly those that do not inspect protocol versions. Optional
 protocol negotiation is not currently implemented.
+
+Admin state and event mutations
+-------------------------------
+
+Managed WebSocket servers advertise ``admin_mutations_v1``. Clients must
+feature-detect it; these requests are unavailable to legacy principals.
+Existing ``fire_event`` remains administrator-only and unchanged.
+
+``admin_mutation_targets`` requires ``state.read``; ``admin_event_targets``
+requires ``event.listen``. Both return ``{"namespaces": [...]}``, with each
+entry containing ``name``, ``plugin_backed``, ``state_write``,
+``state_remove`` and ``event_fire``. Support can change, so the server checks
+again on every mutation. Local namespaces support all three operations except
+the reserved ``admin`` and ``rules`` namespaces. The built-in Home Assistant
+plugin supports state writes; plugin removal and event firing, and operations
+for other plugins, are unavailable because their current APIs cannot reliably
+acknowledge failure. This does not change existing plugin APIs.
+The event-target response also includes ``reserved_events``; event types
+beginning with ``__AD_`` are reserved as well.
+
+``admin_set_state`` requires ``state.write`` and accepts ``namespace``,
+``entity_id``, ``state`` (any JSON value), ``attributes`` (an object),
+``mode`` (``merge`` or ``replace``), ``create`` (boolean), and ``expected``.
+For creation, ``expected`` is null and ``create`` is true; for an update,
+``expected`` is the complete previously observed entity and ``create`` is
+false. Merge updates only supplied top-level attribute keys; replace removes
+omitted keys, including when the supplied object is empty.
+``admin_remove_state`` also requires ``state.write`` and takes ``namespace``,
+``entity_id`` and the complete ``expected`` entity. An entity ID is
+``domain.entity``, with alphanumeric/underscore domain and
+alphanumeric/underscore/hyphen entity. A changed or missing entity produces
+``error_code: conflict``. Local operations compare and update without yielding
+to another event-loop task. Home Assistant does not offer an atomic
+compare-and-set; changes arriving after the comparison can be overwritten.
+
+``admin_fire_event`` requires ``event.fire`` and accepts ``namespace``,
+``event`` and optional object ``data``. Administrative, internal and
+``state_changed`` events are prohibited. The ordinary event is published as
+a classified event, so authorized ``event.listen`` subscribers can receive it.
+
+Successful requests return ``{"accepted": true}``, not an optimistic state
+snapshot; clients should observe the ordered state feed. A transport failure,
+timeout, malformed acknowledgment or ``outcome_unknown`` error does not prove
+whether the operation occurred. Clients must not automatically retry these
+mutations. Scoped tokens are checked using their current effective
+capabilities, and failed authorization is audited.
 
 listen_state
 ------------

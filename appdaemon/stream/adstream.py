@@ -1,20 +1,27 @@
 import asyncio
+import json
+import re
 import threading
 import uuid
+from copy import deepcopy
 from typing import Any, Awaitable, Callable, cast
 
+from aiohttp import ClientResponseError
 from sqlalchemy.exc import SQLAlchemyError
 
 import appdaemon.utils as utils
 from appdaemon.authorization import (
     ADMINISTRATOR,
+    ADMINISTRATIVE_EVENTS,
     AUTHENTICATED,
     EVENT_LISTEN,
+    EVENT_FIRE,
     INTERACTIVE,
     LOGS_READ,
     PUBLIC,
     SERVICE_CALL,
     STATE_READ,
+    STATE_WRITE,
     AuthenticationRequired,
     AuthorizationDenied,
     authorize,
@@ -39,6 +46,11 @@ STREAM_POLICIES = {
     "list_dashes": ADMINISTRATOR,
     "get_logs": LOGS_READ,
     "fire_event": ADMINISTRATOR,
+    "admin_mutation_targets": STATE_READ,
+    "admin_event_targets": EVENT_LISTEN,
+    "admin_set_state": STATE_WRITE,
+    "admin_remove_state": STATE_WRITE,
+    "admin_fire_event": EVENT_FIRE,
     "call_service": SERVICE_CALL,
     "get_state": STATE_READ,
     "listen_state": STATE_READ,
@@ -48,6 +60,12 @@ STREAM_POLICIES = {
     "listen_event": EVENT_LISTEN,
     "cancel_listen_event": AUTHENTICATED,
 }
+
+
+class MutationError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class ADStream:
@@ -318,7 +336,10 @@ class RequestHandler:
                 operation=f"stream.{msg['request_type']}",
                 source=self.source,
                 audit=msg["request_type"] != "auth_manage",
-                legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] != "auth_manage",
+                legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] not in {
+                    "auth_manage", "admin_mutation_targets", "admin_set_state", "admin_remove_state", "admin_fire_event",
+                    "admin_event_targets",
+                },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
             data = await handler(request_data, request_id)
@@ -333,6 +354,8 @@ class RequestHandler:
                 await audit_denial(self.AD.auth, self.auth_context, request_data, self.source, "forbidden")
             return await self._response_error(msg, "forbidden", error_code="forbidden")
         except ManagementError as error:
+            return await self._response_error(msg, str(error), error_code=error.code)
+        except MutationError as error:
             return await self._response_error(msg, str(error), error_code=error.code)
         except SQLAlchemyError as error:
             self.logger.error("Stream authorization failed: %s", type(error).__name__)
@@ -469,6 +492,141 @@ class RequestHandler:
         event_data = data.get("data", {})
 
         return await self.AD.events.fire_event(data["namespace"], data["event"], **event_data)
+
+    def _mutation_namespace(self, data):
+        if not isinstance(data, dict):
+            raise MutationError("invalid_argument", "Expected an object.")
+        namespace = data.get("namespace")
+        if not isinstance(namespace, str) or not namespace or namespace not in self.AD.state.state:
+            raise MutationError("invalid_argument", "Select an existing namespace.")
+        if namespace in ("admin", "rules"):
+            raise MutationError("unsupported", "The namespace is reserved for AppDaemon.")
+        return namespace
+
+    def _mutation_operations(self, namespace):
+        plugin = self.AD.plugins.get_plugin_object(namespace)
+        if namespace in ("admin", "rules"):
+            return {"state_write": False, "state_remove": False, "event_fire": False}
+        if plugin is None:
+            return {"state_write": True, "state_remove": True, "event_fire": True}
+        from appdaemon.plugins.hass.hassplugin import HassPlugin
+
+        return {"state_write": type(plugin) is HassPlugin, "state_remove": False, "event_fire": False}
+
+    def _mutation_entity(self, data):
+        namespace = self._mutation_namespace(data)
+        entity = data.get("entity_id")
+        if not isinstance(entity, str) or len(entity) > 256 or not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_-]+", entity):
+            raise MutationError("invalid_argument", "Entity ID must have the form domain.entity.")
+        if "expected" not in data:
+            raise MutationError("invalid_argument", "The previously observed entity is required.")
+        expected = data["expected"]
+        if expected is not None and not isinstance(expected, dict):
+            raise MutationError("invalid_argument", "Invalid previously observed entity.")
+        current = self.AD.state.get_entity(namespace, entity, self.client_name) if self.AD.state.entity_exists(namespace, entity) else None
+        try:
+            matches = json.dumps(current, sort_keys=True, allow_nan=False) == json.dumps(expected, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            raise MutationError("invalid_argument", "The entity contains values that cannot be compared as JSON.") from None
+        if not matches:
+            raise MutationError("conflict", "The entity changed. Refresh its details and try again.")
+        return namespace, entity, current
+
+    async def admin_mutation_targets(self, data, request_id):
+        return {
+            "namespaces": [
+                {"name": name, "plugin_backed": self.AD.plugins.get_plugin_object(name) is not None, **self._mutation_operations(name)}
+                for name in sorted(self.AD.state.state)
+            ]
+        }
+
+    async def admin_event_targets(self, data, request_id):
+        targets = await self.admin_mutation_targets(data, request_id)
+        targets["reserved_events"] = sorted(ADMINISTRATIVE_EVENTS | {"state_changed"})
+        return targets
+
+    async def admin_set_state(self, data, request_id):
+        namespace, entity, current = self._mutation_entity(data)
+        if "state" not in data or not isinstance(data.get("attributes"), dict):
+            raise MutationError("invalid_argument", "A state and an attributes object are required.")
+        try:
+            json.dumps([data["state"], data["attributes"]], allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            raise MutationError("invalid_argument", "State and attributes must contain valid JSON values.") from None
+        mode = data.get("mode")
+        if mode not in ("merge", "replace"):
+            raise MutationError("invalid_argument", "Attribute mode must be merge or replace.")
+        if not isinstance(data.get("create"), bool) or data["create"] != (current is None):
+            raise MutationError("conflict", "The entity no longer has the expected existence.")
+        if not self._mutation_operations(namespace)["state_write"]:
+            raise MutationError("unsupported", "State writes are not supported reliably in this namespace.")
+        plugin = self.AD.plugins.get_plugin_object(namespace)
+        if plugin is not None:
+            attributes = deepcopy(current.get("attributes", {})) if current is not None and mode == "merge" else {}
+            attributes.update(data["attributes"])
+            try:
+                await plugin.set_plugin_state(namespace, entity, state=data["state"], attributes=attributes)
+            except ClientResponseError as error:
+                if 400 <= error.status < 500 and error.status != 408:
+                    raise MutationError("rejected", f"The plugin rejected the state update (HTTP {error.status}).") from None
+                self.logger.warning("Plugin state update outcome is unknown: %s", type(error).__name__)
+                raise MutationError("outcome_unknown", "The plugin did not confirm the update; check the entity before retrying.") from None
+            except Exception as error:
+                self.logger.warning("Plugin state update outcome is unknown: %s", type(error).__name__)
+                raise MutationError("outcome_unknown", "The plugin did not confirm the update; check the entity before retrying.") from None
+            return {"accepted": True, "plugin_backed": True}
+        try:
+            await self.AD.state.set_state(
+                name="_admin_stream",
+                namespace=namespace,
+                entity=entity,
+                state=data["state"],
+                attributes=data["attributes"],
+                replace=mode == "replace",
+                _literal_state=True,
+                _replace_empty=True,
+            )
+        except Exception as error:
+            self.logger.warning("State update outcome is unknown: %s", type(error).__name__)
+            raise MutationError("outcome_unknown", "The state update could not be confirmed; check before retrying.") from None
+        return {"accepted": True}
+
+    async def admin_remove_state(self, data, request_id):
+        namespace, entity, current = self._mutation_entity(data)
+        if not self._mutation_operations(namespace)["state_remove"]:
+            raise MutationError("unsupported", "Entity removal is not supported reliably in this namespace.")
+        if current is None:
+            raise MutationError("conflict", "The entity no longer exists.")
+        try:
+            await self.AD.state.remove_entity_simple(namespace, entity)
+        except Exception as error:
+            self.logger.warning("State removal outcome is unknown: %s", type(error).__name__)
+            raise MutationError("outcome_unknown", "Entity removal could not be confirmed; check before retrying.") from None
+        return {"accepted": True}
+
+    async def admin_fire_event(self, data, request_id):
+        namespace = self._mutation_namespace(data)
+        if not self._mutation_operations(namespace)["event_fire"]:
+            raise MutationError("unsupported", "Event firing is not supported reliably in this namespace.")
+        event = data.get("event")
+        payload = data.get("data", {})
+        if not isinstance(event, str) or not event.strip() or len(event) > 256 or "*" in event or any(ord(char) < 32 for char in event):
+            raise MutationError("invalid_argument", "Enter an exact event type.")
+        if event == "state_changed" or is_administrative_event(namespace, event):
+            raise MutationError("unsupported", "Administrative and state events cannot be fired with event.fire.")
+        if not isinstance(payload, dict):
+            raise MutationError("invalid_argument", "Event data must be an object.")
+        try:
+            json.dumps(payload, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            raise MutationError("invalid_argument", "Event data must contain valid JSON values.") from None
+        producer = self.AD.events.register_external_event(namespace, event)
+        try:
+            await producer.emit(payload, _raise_errors=True)
+        except Exception as error:
+            self.logger.warning("Event delivery outcome is unknown: %s", type(error).__name__)
+            raise MutationError("outcome_unknown", "Event delivery could not be confirmed; check before retrying.") from None
+        return {"accepted": True}
 
     async def call_service(self, data, request_id):
         if not self.authed:

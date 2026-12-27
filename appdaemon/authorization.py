@@ -38,7 +38,9 @@ def capabilities(*names: str) -> Policy:
 
 
 STATE_READ = capabilities("state.read")
+STATE_WRITE = capabilities("state.write")
 EVENT_LISTEN = capabilities("event.listen")
+EVENT_FIRE = capabilities("event.fire")
 LOGS_READ = capabilities("logs.read")
 SERVICE_CALL = capabilities("service.call")
 

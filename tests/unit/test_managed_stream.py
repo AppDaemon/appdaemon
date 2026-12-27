@@ -295,6 +295,94 @@ async def test_ordered_state_feed_tracks_real_state_mutations_over_websocket(tmp
             assert updates[2]["data"]["value"]["attributes"]["level"] == 2
 
 
+async def test_admin_mutation_capabilities_and_scoped_tokens(tmp_path):
+    from appdaemon.plugins.hass.hassplugin import HassPlugin
+
+    async with managed_server(tmp_path) as (auth, stream, client):
+        state = object.__new__(State)
+        state.AD = stream.AD
+        state.AD.loop = asyncio.get_running_loop()
+        state.logger = logging.getLogger("test-mutation")
+        state.state = {"default": {}, "admin": {}, "rules": {}}
+        state._state_revision = 0
+        state._state_revisions = {}
+        state._state_feed = StateFeed(state.logger)
+        state.AD.plugins.get_plugin_object.return_value = None
+        state.AD.sched.get_now = AsyncMock(return_value=datetime.now(UTC))
+        state.AD.tz = UTC
+        stream.AD.state = state
+        stream.AD.events.register_external_event.return_value.emit = AsyncMock()
+        await auth.create_user("writer", "Writer")
+        await auth.create_group("writers", "Writers")
+        group_id = (await auth.get_group("writers"))["id"]
+        user_id = (await auth.get_user("writer"))["id"]
+        for capability in ("state.read", "state.write", "event.listen", "event.fire"):
+            await auth.assign_group_capability(group_id, capability)
+        await auth.add_user_to_group(user_id, group_id)
+        _, state_token = await auth.create_access_token(user_id, "state", capabilities={"state.read", "state.write"})
+        _, event_token = await auth.create_access_token(user_id, "events", capabilities={"event.listen", "event.fire"})
+        _, read_token = await auth.create_access_token(user_id, "reader", capabilities={"state.read", "event.listen"})
+        create = {"namespace": "default", "entity_id": "sensor.example", "expected": None,
+                  "create": True, "state": None, "attributes": {"one": 1, "two": 2}, "mode": "replace"}
+        fire = {"namespace": "default", "event": "example", "data": {"nested": [True, None]}}
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "read", "token": read_token})
+            assert "admin_mutations_v1" in hello["data"]["features"]
+            assert (await message(socket, "admin_set_state", create))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_fire_event", fire))["error_code"] == "forbidden"
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "state", "token": state_token})
+            assert (await message(socket, "admin_fire_event", fire))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_set_state", create))["response_success"]
+            entity = state.get_entity("default", "sensor.example")
+            assert entity["state"] is None
+            assert entity["attributes"] == {"one": 1, "two": 2}
+            async with client.ws_connect("/stream") as concurrent:
+                await message(concurrent, "hello", {"client_name": "concurrent", "token": state_token})
+                first = {**create, "expected": entity, "create": False, "state": "first"}
+                second = {**first, "state": "second"}
+                results = await asyncio.gather(message(socket, "admin_set_state", first), message(concurrent, "admin_set_state", second))
+                assert sum(result["response_success"] for result in results) == 1
+                assert next(result for result in results if not result["response_success"])["error_code"] == "conflict"
+            entity = state.get_entity("default", "sensor.example")
+            update = {**create, "expected": entity, "create": False, "state": 1,
+                      "attributes": {"two": 3}, "mode": "merge"}
+            assert (await message(socket, "admin_set_state", update))["response_success"]
+            changed = state.get_entity("default", "sensor.example")
+            assert changed["attributes"] == {"one": 1, "two": 3}
+            assert (await message(socket, "admin_set_state", update))["error_code"] == "conflict"
+            replace = {**update, "expected": changed, "state": None, "attributes": {}, "mode": "replace"}
+            assert (await message(socket, "admin_set_state", replace))["response_success"]
+            changed = state.get_entity("default", "sensor.example")
+            assert changed["state"] is None and changed["attributes"] == {}
+            assert (await message(socket, "admin_remove_state", {"namespace": "default", "entity_id": "sensor.example", "expected": changed}))["response_success"]
+            assert not state.entity_exists("default", "sensor.example")
+            assert (await message(socket, "admin_set_state", {**create, "namespace": "admin"}))["error_code"] == "unsupported"
+            plugin = object.__new__(HassPlugin)
+            plugin.set_plugin_state = AsyncMock(return_value={"state": "new", "attributes": {"one": 1}})
+            state.state["hass"] = {"sensor.example": {"entity_id": "sensor.example", "state": "old", "attributes": {"one": 1}}}
+            state.AD.plugins.get_plugin_object.side_effect = lambda name: plugin if name == "hass" else None
+            observed = state.get_entity("hass", "sensor.example")
+            plugin_update = {**update, "namespace": "hass", "expected": observed}
+            assert (await message(socket, "admin_set_state", plugin_update))["response_success"]
+            plugin.set_plugin_state.assert_awaited_once_with("hass", "sensor.example", state=1, attributes={"one": 1, "two": 3})
+            assert state.get_entity("hass", "sensor.example") == observed
+            assert (await message(socket, "admin_remove_state", {"namespace": "hass", "entity_id": "sensor.example", "expected": observed}))["error_code"] == "unsupported"
+            plugin.set_plugin_state.side_effect = TimeoutError()
+            assert (await message(socket, "admin_set_state", plugin_update))["error_code"] == "outcome_unknown"
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "events", "token": event_token})
+            assert (await message(socket, "admin_set_state", create))["error_code"] == "forbidden"
+            targets = await message(socket, "admin_event_targets")
+            assert targets["response_success"]
+            assert "state_changed" in targets["data"]["reserved_events"]
+            assert (await message(socket, "admin_fire_event", fire))["response_success"]
+            stream.AD.events.register_external_event.return_value.emit.assert_awaited_once_with(fire["data"], _raise_errors=True)
+            assert (await message(socket, "admin_fire_event", {**fire, "event": "state_changed"}))["error_code"] == "unsupported"
+            stream.AD.events.register_external_event.return_value.emit.side_effect = RuntimeError("failed")
+            assert (await message(socket, "admin_fire_event", fire))["error_code"] == "outcome_unknown"
+
+
 async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp_path):
     from appdaemon.extensions import ExtensionManager, ExtensionManifest, ExtensionRecord, WebManifest
 

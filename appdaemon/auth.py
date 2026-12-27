@@ -215,7 +215,9 @@ Index("ix_auth_sessions_last_activity_at", AuthSession.last_activity_at)
 INITIAL_CAPABILITIES = {
     "auth.manage": ("Authentication administration", "Authentication and authorization administration"),
     "state.read": ("State read", "Entity state retrieval and subscriptions"),
+    "state.write": ("State write", "Entity creation, updates and removal"),
     "event.listen": ("Event listen", "Event subscriptions"),
+    "event.fire": ("Event fire", "Fire ordinary events"),
     "service.call": ("Service call", "Service invocation"),
     "logs.read": ("Log read", "AppDaemon log access, including audit records"),
 }
