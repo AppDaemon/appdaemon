@@ -403,7 +403,13 @@ async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp
             {"id": "state", "label": "State", "group": "Tools", "path": "/state", "order": 20, "capabilities": ["state.read"]},
             {"id": "both", "label": "Both", "group": "Tools", "path": "/both", "order": 30, "capabilities": ["state.read", "logs.read"]},
         ]}, "example", web_manifest)
-        manifest = ExtensionManifest(id="example", manifest_version=1, web=web_manifest, navigation=navigation)
+        configuration = manager._parse_configuration({"configuration": {"version": 1, "items": [
+            {"id": "settings", "label": "Settings", "children": [
+                {"id": "state", "label": "State", "path": "/state", "capabilities": ["state.read"]},
+                {"id": "logs", "label": "Logs", "path": "/logs", "capabilities": ["logs.read"]},
+            ]},
+        ]}}, "example", web_manifest)
+        manifest = ExtensionManifest(id="example", manifest_version=1, web=web_manifest, navigation=navigation, configuration=configuration)
         manager.records = {"example": ExtensionRecord(id="example", name="Example", version="1", status="active", manifest=manifest)}
         stream.AD.extensions = manager
 
@@ -424,12 +430,14 @@ async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp
             assert "ui_contributions" in hello["data"]["features"]
             result = await message(socket, "get_ui_contributions")
             assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state", "example:both"]
+            assert [item["id"] for item in result["data"]["configuration"]["items"][0]["children"]] == ["example:logs", "example:state"]
             await auth.remove_group_capability((await auth.get_group("readers"))["id"], "logs.read")
             assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "reader", "token": reader_token}))["response_success"]
             result = await message(socket, "get_ui_contributions")
             assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state"]
+            assert [item["id"] for item in result["data"]["configuration"]["items"][0]["children"]] == ["example:state"]
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "scoped administrator", "token": admin_token}))["response_success"]
             result = await message(socket, "get_ui_contributions")
@@ -440,7 +448,9 @@ async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp
             result = await message(socket, "get_ui_contributions")
             assert [item["id"] for item in result["data"]["navigation"]] == ["example:public", "example:state", "example:both"]
             manager.records["example"].status = "disabled"
-            assert (await message(socket, "get_ui_contributions"))["data"] == {"navigation": []}
+            assert (await message(socket, "get_ui_contributions"))["data"] == {
+                "navigation": [], "configuration": {"version": 1, "items": []}
+            }
 
 
 async def test_unauthenticated_connections_are_bounded_and_expire(tmp_path):

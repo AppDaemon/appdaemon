@@ -6,7 +6,7 @@ from logging import Logger
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from .auth import AuthContext
-from .authorization import ADMINISTRATOR, SERVICE_CALL, Access, AuthorizationDenied, Policy, authorize, capabilities
+from .authorization import ADMINISTRATOR, SERVICE_CALL, Access, AuthorizationDenied, Policy, authorize, authorize_runtime, capabilities
 from .exceptions import DomainException, NamespaceException, ServiceException
 from .runtime_activity import SERVICES
 from .utils.functools import has_expanded_kwargs, unwrapped, warning_decorator
@@ -219,6 +219,52 @@ class Services:
         with self.services_lock:
             self.services[namespace][domain][service]["__external_policy"] = policy
 
+    @staticmethod
+    def _external_policy(policy: Policy) -> Policy:
+        if policy.access is Access.CAPABILITIES:
+            return capabilities("service.call", *policy.capabilities)
+        if policy.access is Access.ADMINISTRATOR:
+            return ADMINISTRATOR
+        return SERVICE_CALL
+
+    @staticmethod
+    def _plugin_callback(callback: Callable, plugin: object) -> bool:
+        visited: set[int] = set()
+        while id(callback) not in visited:
+            visited.add(id(callback))
+            if getattr(callback, "__self__", None) is plugin:
+                return True
+            wrapped = callback.func if isinstance(callback, functools.partial) else getattr(callback, "__wrapped__", None)
+            if wrapped is None:
+                return False
+            callback = wrapped
+        return False
+
+    def list_external_services(self, context: AuthContext) -> list[dict[str, Any]]:
+        """List services visible to a managed identity without invoking them."""
+        administrator = authorize_runtime(self.AD.auth, context, ADMINISTRATOR)
+        can_call = authorize_runtime(self.AD.auth, context, SERVICE_CALL)
+        result = []
+        with self.services_lock:
+            for namespace, domains in self.services.items():
+                for domain, services in domains.items():
+                    for service, definition in services.items():
+                        policy = self._external_policy(definition.get("__external_policy", ADMINISTRATOR))
+                        allowed = can_call and authorize_runtime(self.AD.auth, context, policy)
+                        if not administrator and not allowed:
+                            continue
+                        item = {"namespace": namespace, "domain": domain, "service": service, "can_call": allowed}
+                        plugin = self.AD.plugins.get_plugin_object(namespace)
+                        if plugin is not None and getattr(definition["callback"], "__self__", None) is plugin:
+                            from appdaemon.plugins.hass.hassplugin import HassPlugin
+
+                            if type(plugin) is HassPlugin and getattr(definition["callback"], "__func__", None) is HassPlugin.call_plugin_service:
+                                metadata = plugin.services.get(domain, {}).get(service)
+                                if isinstance(metadata, dict):
+                                    item["metadata"] = metadata
+                        result.append(item)
+        return result
+
     async def call_service_external(
         self,
         context: AuthContext,
@@ -228,23 +274,48 @@ class Services:
         data: dict[str, Any] | None = None,
         *,
         source: str | None = None,
+        report_outcome: bool = False,
     ) -> Any:
         """Authorize an external invocation against the exact registered service."""
         with self.services_lock:
             definition = self.services.get(namespace, {}).get(domain, {}).get(service)
             policy = definition.get("__external_policy", ADMINISTRATOR) if definition is not None else ADMINISTRATOR
-        if policy.access is Access.CAPABILITIES:
-            required = capabilities("service.call", *policy.capabilities)
-        elif policy.access is Access.ADMINISTRATOR:
-            required = ADMINISTRATOR
-        else:
-            required = SERVICE_CALL
+        required = self._external_policy(policy)
+        await authorize(self.AD.auth, context, SERVICE_CALL, operation="service.invoke", source=source)
         await authorize(self.AD.auth, context, required, operation="service.invoke", source=source)
+        if data is not None and "namespace" in data and data["namespace"] != namespace:
+            await authorize(self.AD.auth, context, ADMINISTRATOR, operation="service.namespace_override", source=source)
         with self.services_lock:
             current = self.services.get(namespace, {}).get(domain, {}).get(service)
             if current is not definition or (current is not None and current.get("__external_policy", ADMINISTRATOR) != policy):
                 raise AuthorizationDenied
-            return await self.call_service(namespace, domain, service, data)
+            if not report_outcome:
+                return await self.call_service(namespace, domain, service, data)
+            plugin = self.AD.plugins.get_plugin_object(namespace)
+            callback = definition["callback"]
+            try:
+                result = await self.call_service(namespace, domain, service, data, raise_errors=True)
+            except (TimeoutError, ConnectionError) as error:
+                self.logger.warning("Service callback outcome is unknown: %s", type(error).__name__)
+                return {"outcome": "unknown", "result": None}
+            except Exception as error:
+                self.logger.warning("Service callback failed: %s", type(error).__name__)
+                return {"outcome": "failed", "result": None}
+            if plugin is not None and self._plugin_callback(callback, plugin):
+                from appdaemon.plugins.hass.hassplugin import HassPlugin
+
+                if (
+                    type(plugin) is HassPlugin
+                    and getattr(callback, "__self__", None) is plugin
+                    and getattr(callback, "__func__", None) is HassPlugin.call_plugin_service
+                    and (domain, service) not in {("database", "history"), ("render", "template")}
+                    and isinstance(result, dict)
+                    and result.get("ad_status") == "OK"
+                    and isinstance(result.get("success"), bool)
+                ):
+                    return {"outcome": "success" if result["success"] else "rejected", "result": result}
+                return {"outcome": "unknown", "result": result}
+            return {"outcome": "success", "result": result}
 
     async def call_service(
         self,
@@ -252,6 +323,8 @@ class Services:
         domain: str,
         service: str,
         data: dict[str, Any] | None = None,  # Don't expand with **data
+        *,
+        raise_errors: bool = False,
     ) -> Any:
         self.logger.debug(
             "call_service: namespace=%s domain=%s service=%s data=%s",
@@ -316,4 +389,6 @@ class Services:
                 return await coro
 
             self.AD.activity.record(SERVICES)
+            if raise_errors:
+                return await coro
             return await safe_service(self)

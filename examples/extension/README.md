@@ -24,6 +24,14 @@ The manifest also contributes an Example navigation link, discoverable through
 the stream by authenticated users with `state.read`. The link's visibility does
 not restrict access to the public example page or its endpoints.
 
+The versioned configuration contribution adds General and Advanced pages with
+different visibility capabilities. General stores a greeting in the extension's
+private storage: reading requires `state.read` and saving requires `state.write`.
+It works independently at `/example/configuration.html` and, when hosted in
+Admin, uses the scoped JSON message-port bridge. The static pages contain no
+privileged data; the configuration API enforces authorization separately. This
+example requires a core release supporting configuration contributions.
+
 ## Development
 
 ```bash

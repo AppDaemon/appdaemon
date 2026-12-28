@@ -301,7 +301,8 @@ Outbound state changes          ``state.read``; state subscriptions only
 Other outbound events           ``event.listen`` only for trusted classified
                                 producers; otherwise administrator
 Administrative events           Administrator, except classified log events
-REST/stream service discovery   Administrator
+REST/stream service discovery   Administrator; see ``admin_services_v1`` for
+                                managed capability-filtered discovery
 REST/stream service invocation  ``service.call`` and service-specific policy;
                                 unclassified services require administrator
 REST/stream event firing        Administrator
@@ -336,10 +337,36 @@ Trusted code may explicitly register a service policy:
 All externally invoked services additionally require ``service.call``.
 Use ``ADMINISTRATOR`` for an administrator-only service or ``PUBLIC`` as the
 additional policy to require only ``service.call``. Policies are attached to a
-specific registration and must be reassigned after replacement. Apps may use
+specific registration and must be reassigned after replacement. A managed
+external request without administrator authority, including a scoped token
+owned by an administrator, cannot override the registered service namespace
+using a ``namespace`` payload field; administrators and trusted internal
+service calls retain this capability. Apps may use
 ``set_external_endpoint_policy(handle, policy, route=True)`` for a web route,
 or omit ``route=True`` for an API endpoint. An explicit ``PUBLIC`` policy permits
 anonymous managed access; invalid supplied managed credentials still fail.
+
+Managed streams advertising ``admin_services_v1`` accept ``get_services``
+with ``{"admin_v1": true}``. Administrators see registered services; other
+identities see only services they can currently invoke. Each item contains
+``namespace``, ``domain``, ``service`` and ``can_call``; Home Assistant
+service metadata is included as ``metadata`` when available. Invocation uses
+``call_service`` with ``admin_v1: true``, separate ``namespace``, ``domain``,
+``service`` and object-valued ``data`` fields. Authorization is checked again
+at invocation. ``__name`` is reserved and rejected; ``namespace`` retains its
+documented namespace-override semantics and is subject to the restriction
+above. Other parameters, including ``service``, are forwarded to the service.
+
+The invocation response is an object containing ``outcome`` and ``result``.
+``success`` means the callback completed, or Home Assistant acknowledged the
+request; it does not mean a physical device reached a requested state. A
+successful result can be JSON null. ``rejected`` indicates an explicit Home
+Assistant rejection, while ``unknown`` indicates that plugin confirmation was
+not available. Callback exceptions other than connection errors and timeouts
+return ``failed`` and can follow side effects. Lost connections, timeouts and
+unrepresentable responses also leave the outcome unknown. Clients must not
+automatically retry service invocations. The original discovery and invocation
+forms are unchanged.
 
 Trusted apps, plugins, core code and extensions can register an exact general
 event producer. Ordinary events, including externally fired events, do not gain

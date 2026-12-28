@@ -3,7 +3,7 @@ id = "example"
 name = "Example Extension"
 description = "Reference AppDaemon extension"
 manifest_version = 1
-compatible_appdaemon = ">=4.6.0"
+compatible_appdaemon = ">=5.0.0"
 
 [web]
 path = "/example"
@@ -20,6 +20,30 @@ path = "/"
 group = "Extensions"
 order = 20
 capabilities = ["state.read"]
+
+[ui.configuration]
+version = 1
+
+[[ui.configuration.items]]
+id = "settings"
+label = "Example settings"
+icon = "settings"
+order = 30
+
+[[ui.configuration.items.children]]
+id = "general"
+label = "General"
+path = "/configuration.html"
+order = 10
+capabilities = ["state.read"]
+api = [{ path = "/api/configuration", methods = ["GET", "POST"] }]
+
+[[ui.configuration.items.children]]
+id = "advanced"
+label = "Advanced"
+path = "/advanced.html"
+order = 20
+capabilities = ["logs.read"]
 
 [metadata]
 documentation = "https://appdaemon.readthedocs.io/"

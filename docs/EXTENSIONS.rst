@@ -106,9 +106,102 @@ as text and should treat unrecognized icon identifiers as a fallback icon.
 ``get_ui_contributions`` discovers these items over the stream; it does not
 reveal the administrator-only extension registry. See :doc:`REST_STREAM_API`.
 Navigation is advisory, not authorization: each destination and backend
-operation must enforce its own policy. Only static navigation is supported;
-dynamic entries, actions and other UI contribution types are reserved for
-future contracts.
+operation must enforce its own policy.
+
+Configuration contributions (version 1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Extensions may contribute a tree to a host's Configuration navigation without
+depending on Admin. This is additive to manifest schema version 1. It requires a
+core release implementing configuration contributions; older core releases
+reject this new ``[ui.configuration]`` section.
+
+.. code-block:: toml
+
+   [ui.configuration]
+   version = 1
+
+   [[ui.configuration.items]]
+   id = "settings"
+   label = "Example settings"
+   icon = "settings"
+   order = 30
+
+   [[ui.configuration.items.children]]
+   id = "general"
+   label = "General"
+   labels = { de = "Allgemein" }
+   path = "/configuration.html"
+   capabilities = ["state.read"]
+   api = [{ path = "/api/configuration", methods = ["GET", "POST"] }]
+
+Each node has a unique extension-local ``id`` throughout the tree. Core scopes
+it as ``extension-id:local-id``; ``admin`` and ``appdaemon`` are reserved
+configuration owners. Nodes use the navigation label, icon, order, path and
+capability rules above. ``labels`` optionally maps locale tags to plain-text
+labels; hosts prefer an exact locale, then its language, then ``label``.
+``children`` can nest at most eight levels, with at most 200 nodes in total.
+A node needs a ``path``, children, or both. A node's required capabilities
+apply to its entire subtree. Core omits unauthorized nodes, empty categories,
+and contributions from inactive extensions. Invalid configuration metadata is
+logged and ignored without disabling the extension or other contributions.
+
+The authenticated ``get_ui_contributions`` response includes
+``configuration = {version: 1, items: [...]}`` alongside the existing
+``navigation`` array. Paths are resolved under the extension web root and
+IDs are scoped by core. Older clients may ignore this additive field; clients
+must ignore unsupported configuration versions. Visibility is not
+authorization: extension endpoints must independently enforce their own
+authentication, capability policies, validation and storage rules.
+
+Hosting and API bridge
+~~~~~~~~~~~~~~~~~~~~~~
+
+Admin renders built-in pages natively. Extension pages are hosted in a sandboxed
+frame without same-origin access, top-navigation or popups; they remain
+independently accessible at their normal extension routes. Admin passes
+``locale`` and ``theme`` query parameters as hints, not translated data.
+Extensions own their presentation, catalogs and font choices. Changing these
+preferences reloads the frame and can discard unsaved edits. Browser frame
+restrictions or a page's own security policy may prevent rendering; a standalone
+link is always available. Admin checks initial page availability, but browsers
+do not reliably expose every frame load failure.
+
+An embedded page cannot use the host origin's APIs directly. For explicitly
+declared extension-owned JSON endpoints, a version-1 message-port bridge is
+available. Each page's optional ``api`` array contains at most 16 exact
+extension-relative paths, each with a nonempty distinct ``methods`` array
+selected from ``GET``, ``POST``, ``PUT``, ``PATCH`` and ``DELETE``. Declare only
+the operations the page needs. No other paths, query strings, redirects, custom
+headers or host APIs are exposed. Request and response JSON are limited to
+64 KiB, and only one request can be in flight per frame.
+
+The frame URL fragment contains ``ad-config=<nonce>``. The page creates a
+``MessageChannel`` and transfers one port to its parent with a message
+``{type: "appdaemon.configuration.connect", version: 1, nonce}``. Use the
+page URL's origin as the parent target origin. Admin accepts only the current
+frame, its ephemeral nonce, and an opaque-origin message. On the retained port,
+Admin sends ``{type: "connected", version: 1}``; the page sends
+``{type: "request", id, method, path, bodyJson?}``, where ``id`` is 1–64 ASCII
+letters, digits, ``_`` or ``-`` and ``path`` exactly matches a declared
+extension-relative API path. ``bodyJson`` is a JSON text string; ``GET`` has no
+body. Responses contain ``{type: "response", id, status, json}`` with JSON text
+or ``{type: "response", id, error}``. The bridge validates JSON syntax without
+reserializing extension payloads, preserving JSON numeric precision. Errors
+include ``not_allowed``, ``invalid_request``, ``busy`` and ``request_failed``.
+Non-JSON error responses and HTTP 204 have ``json: null``. The bridge
+does not expose response headers, session credentials or CSRF tokens; Admin
+adds its own CSRF protection to mutation requests. The example extension
+demonstrates both this bridge and direct standalone access.
+
+The nonce is an ephemeral frame-channel binding, not an AppDaemon credential;
+it is never sent to the server. Admin sends no referrer and revokes the bridge
+on navigation, unmount or reconnection. Pages should use sidebar links for
+navigation rather than navigating their frame. Sandboxing is defense in depth,
+not complete security isolation: installed Python extensions execute with
+AppDaemon's privileges, and browser/resource attacks remain possible.
+Extensions must not return credentials or tokens through their own APIs, and
+must not rely on the bridge or hidden navigation for authorization.
 
 Lifecycle
 ---------

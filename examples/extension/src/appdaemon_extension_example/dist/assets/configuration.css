@@ -1,0 +1,5 @@
+:root { color-scheme: light; font-family: system-ui, sans-serif; }
+:root[data-theme="flight-deck"] { color-scheme: dark; }
+body { margin: 0; padding: 1rem; background: Canvas; color: CanvasText; }
+form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+input, button { font: inherit; }

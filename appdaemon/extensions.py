@@ -57,6 +57,25 @@ class NavigationContribution:
     capabilities: frozenset[str] = frozenset()
 
 
+@dataclass(frozen=True)
+class ConfigurationAPI:
+    path: str
+    methods: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ConfigurationContribution:
+    id: str
+    label: str
+    labels: dict[str, str]
+    path: str | None
+    order: int
+    icon: str | None
+    capabilities: frozenset[str]
+    api: tuple[ConfigurationAPI, ...]
+    children: tuple[ConfigurationContribution, ...]
+
+
 @dataclass
 class ExtensionManifest:
     id: str
@@ -67,6 +86,7 @@ class ExtensionManifest:
     web: WebManifest | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     navigation: tuple[NavigationContribution, ...] = ()
+    configuration: tuple[ConfigurationContribution, ...] = ()
 
 
 @dataclass
@@ -344,6 +364,11 @@ class ExtensionManager:
         dist = ep.dist
         distribution_name = dist.metadata.get("Name") or ep.name
         package_version = dist.version or "unknown"
+        try:
+            configuration = self._parse_configuration(raw.get("ui"), extension_id, web_manifest)
+        except ValueError as exc:
+            self.logger.warning("Ignoring invalid configuration contribution from extension %s: %s", extension_id, exc)
+            configuration = ()
         manifest = ExtensionManifest(
             id=extension_id,
             manifest_version=manifest_version,
@@ -353,6 +378,7 @@ class ExtensionManager:
             web=web_manifest,
             metadata=raw.get("metadata", {}) if isinstance(raw.get("metadata", {}), dict) else {},
             navigation=self._parse_navigation(raw.get("ui"), extension_id, web_manifest),
+            configuration=configuration,
         )
 
         record = ExtensionRecord(
@@ -392,7 +418,7 @@ class ExtensionManager:
     ) -> tuple[NavigationContribution, ...]:
         if ui is None:
             return ()
-        if not isinstance(ui, dict) or set(ui) - {"navigation"}:
+        if not isinstance(ui, dict) or set(ui) - {"navigation", "configuration"}:
             raise ValueError("Manifest [ui] contains unsupported contribution types")
         entries = ui.get("navigation", [])
         if not isinstance(entries, list):
@@ -431,6 +457,116 @@ class ExtensionManager:
             seen.add(item_id)
             result.append(NavigationContribution(item_id, label, path, group, order, icon, frozenset(required)))
         return tuple(result)
+
+    def _parse_configuration(
+        self, ui: Any, extension_id: str, web: WebManifest | None
+    ) -> tuple[ConfigurationContribution, ...]:
+        if ui is None or not isinstance(ui, dict) or "configuration" not in ui:
+            return ()
+        config = ui["configuration"]
+        if not isinstance(config, dict) or set(config) != {"version", "items"} or type(config["version"]) is not int or config["version"] != 1:
+            raise ValueError("Unsupported configuration contribution version or fields")
+        if web is None or extension_id in {"admin", "appdaemon"} or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", extension_id) or not self._safe_navigation_path(web.path, absolute=True):
+            raise ValueError("Configuration requires a safe web root and extension id")
+        registered = {item["id"] for item in self.ad.auth.list_capabilities()}
+        seen: set[str] = set()
+
+        def valid_label(value: Any) -> bool:
+            return isinstance(value, str) and 0 < len(value) <= 80 and value.strip() == value and not any(
+                ord(ch) < 32 or ord(ch) == 127 or ch in "<>&" for ch in value
+            )
+
+        def parse_items(entries: Any, depth: int) -> tuple[ConfigurationContribution, ...]:
+            if not isinstance(entries, list) or depth > 8:
+                raise ValueError("Invalid configuration hierarchy")
+            result = []
+            for entry in entries:
+                if not isinstance(entry, dict) or set(entry) - {"id", "label", "labels", "icon", "path", "order", "capabilities", "api", "children"}:
+                    raise ValueError("Invalid configuration contribution fields")
+                item_id, label = entry.get("id"), entry.get("label")
+                labels, icon, path = entry.get("labels", {}), entry.get("icon"), entry.get("path")
+                order, required = entry.get("order", 0), entry.get("capabilities", [])
+                if not isinstance(item_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", item_id) or item_id in seen or len(seen) >= 200:
+                    raise ValueError("Invalid or duplicate configuration id")
+                seen.add(item_id)
+                if not valid_label(label) or not isinstance(labels, dict) or any(
+                    not isinstance(locale, str) or not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", locale) or not valid_label(value)
+                    for locale, value in labels.items()
+                ):
+                    raise ValueError("Invalid configuration label")
+                if icon is not None and (not isinstance(icon, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", icon)):
+                    raise ValueError("Invalid configuration icon")
+                if path is not None and (not isinstance(path, str) or not self._safe_navigation_path(path)):
+                    raise ValueError("Invalid configuration destination")
+                if type(order) is not int or not -100000 <= order <= 100000:
+                    raise ValueError("Invalid configuration order")
+                if not isinstance(required, list) or not all(isinstance(cap, str) and cap in registered for cap in required) or len(set(required)) != len(required):
+                    raise ValueError("Invalid configuration capabilities")
+                api_raw = entry.get("api", [])
+                if not isinstance(api_raw, list) or len(api_raw) > 16 or (api_raw and path is None):
+                    raise ValueError("Invalid configuration API declarations")
+                api: list[ConfigurationAPI] = []
+                api_paths: set[str] = set()
+                for endpoint in api_raw:
+                    if not isinstance(endpoint, dict) or set(endpoint) != {"path", "methods"}:
+                        raise ValueError("Invalid configuration API declaration")
+                    api_path, methods = endpoint["path"], endpoint["methods"]
+                    if (
+                        not isinstance(api_path, str) or not self._safe_navigation_path(api_path)
+                        or api_path == "/" or api_path.strip("/") in api_paths
+                        or not isinstance(methods, list) or not methods
+                        or not all(method in ("GET", "POST", "PUT", "PATCH", "DELETE") for method in methods)
+                        or len(set(methods)) != len(methods)
+                    ):
+                        raise ValueError("Invalid configuration API route or methods")
+                    api_paths.add(api_path.strip("/"))
+                    api.append(ConfigurationAPI(api_path, tuple(methods)))
+                raw_children = entry.get("children", [])
+                if not isinstance(raw_children, list):
+                    raise ValueError("Invalid configuration hierarchy")
+                children = parse_items(raw_children, depth + 1) if raw_children else ()
+                if not path and not children:
+                    raise ValueError("Configuration category has no content")
+                result.append(ConfigurationContribution(item_id, label, labels, path, order, icon, frozenset(required), tuple(api), children))
+            return tuple(result)
+
+        return parse_items(config["items"], 1)
+
+    def ui_configuration(self, capabilities: frozenset[str]) -> list[dict[str, Any]]:
+        def visible(items: tuple[ConfigurationContribution, ...], record: ExtensionRecord) -> list[dict[str, Any]]:
+            result = []
+            for item in items:
+                if not item.capabilities <= capabilities:
+                    continue
+                children = visible(item.children, record)
+                if item.path is None and not children:
+                    continue
+                contribution: dict[str, Any] = {
+                    "id": f"{record.id}:{item.id}",
+                    "label": item.label,
+                    "labels": item.labels,
+                    "order": item.order,
+                    "capabilities": sorted(item.capabilities),
+                    "children": children,
+                }
+                if item.path is not None:
+                    assert record.manifest is not None and record.manifest.web is not None
+                    contribution["path"] = f"{record.manifest.web.path.rstrip('/')}/{item.path.lstrip('/')}"
+                    contribution["root"] = record.manifest.web.path
+                    contribution["api"] = [
+                        {"path": f"{record.manifest.web.path.rstrip('/')}/{endpoint.path.lstrip('/')}", "methods": list(endpoint.methods)}
+                        for endpoint in item.api
+                    ]
+                if item.icon is not None:
+                    contribution["icon"] = item.icon
+                result.append(contribution)
+            return sorted(result, key=lambda item: (item["order"], item["id"]))
+
+        contributions = []
+        for record in self.records.values():
+            if record.status == "active" and record.manifest is not None and record.manifest.web is not None:
+                contributions.extend(visible(record.manifest.configuration, record))
+        return sorted(contributions, key=lambda item: (item["order"], item["id"]))
 
     @staticmethod
     def _safe_navigation_path(path: str, *, absolute: bool = False) -> bool:

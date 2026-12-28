@@ -4,6 +4,7 @@ import threading
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import wraps
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -311,6 +312,154 @@ async def test_service_policies_and_shared_side_effect_boundary(tmp_path):
             assert called.await_count == 2
         await ad.services.call_service("default", "example", "safe", {})
         assert called.await_count == 3
+
+
+async def test_external_service_namespace_override_requires_administrator(tmp_path):
+    async with server(tmp_path) as (ad, _, client):
+        await ad.auth.bootstrap_administrator("admin", "x" * 15)
+        await ad.auth.create_group("admin-call", "Admin call")
+        await ad.auth.assign_group_capability((await ad.auth.get_group("admin-call"))["id"], "service.call")
+        await ad.auth.add_user_to_group((await ad.auth.get_user("admin"))["id"], (await ad.auth.get_group("admin-call"))["id"])
+        _, scoped_admin = await ad.auth.create_access_token((await ad.auth.get_user("admin"))["id"], "scoped", capabilities={"service.call"})
+        token = await make_token(ad.auth, "caller", {"service.call"})
+        called = AsyncMock(return_value="done")
+
+        async def service_callback(*args, **kwargs):
+            return await called(*args, **kwargs)
+
+        ad.services.register_service("default", "example", "safe", service_callback, silent=True)
+        ad.services.set_external_service_policy("default", "example", "safe", capabilities("service.call"))
+        url = "/api/appdaemon/service/default/example/safe"
+        assert (await client.post(url, headers=headers(token), json={"namespace": "other"})).status == 403
+        assert (await client.post(url, headers=headers(token), json={"json_args": '{"namespace":"other"}'})).status == 403
+        assert (await client.post(url, headers=headers(scoped_admin), json={"namespace": "other"})).status == 403
+        called.assert_not_awaited()
+        assert (await client.post(url, headers=headers(token), json={"namespace": "default"})).status == 200
+        assert called.await_count == 1
+
+        async with client.ws_connect("/stream") as socket:
+            assert (await request(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
+            payload = {"namespace": "default", "service": "example/safe", "data": {"namespace": "other"}}
+            assert (await request(socket, "call_service", payload))["error_code"] == "forbidden"
+            assert called.await_count == 1
+            payload["data"]["namespace"] = "default"
+            assert (await request(socket, "call_service", payload))["response_success"]
+            assert called.await_count == 2
+
+        await ad.services.call_service("default", "example", "safe", {"namespace": "other"})
+        assert called.await_count == 3
+        assert called.await_args.args[0] == "other"
+
+        _, cookie = await ad.auth.login("admin", "x" * 15)
+        client.session.cookie_jar.update_cookies({"ad_session": cookie}, response_url=client.make_url("/"))
+        csrf = await client.get("/api/appdaemon/auth/csrf")
+        response = await client.post(
+            url,
+            headers={"Origin": str(client.make_url("/")).rstrip("/"), "X-CSRF-Token": (await csrf.json())["csrf_token"]},
+            json={"namespace": "other"},
+        )
+        assert response.status == 200
+        assert called.await_count == 4
+        assert called.await_args.args[0] == "other"
+
+
+async def test_negotiated_service_discovery_and_invocation(tmp_path):
+    async with server(tmp_path) as (ad, _, client):
+        await ad.auth.bootstrap_administrator("admin", "x" * 15)
+        caller = await make_token(ad.auth, "caller", {"service.call"})
+        reader = await make_token(ad.auth, "reader", {"state.read"})
+        called = AsyncMock()
+
+        async def service_callback(namespace, domain, name, data):
+            await called(namespace, domain, name, data)
+            if name == "fail":
+                raise ValueError("private failure")
+            if name == "timeout":
+                raise TimeoutError("uncertain")
+
+        for namespace, name in (("default", "safe"), ("other", "private"), ("default", "fail"), ("default", "timeout")):
+            ad.services.register_service(namespace, "example", name, service_callback, silent=True)
+        for name in ("safe", "fail", "timeout"):
+            ad.services.set_external_service_policy("default", "example", name, PUBLIC)
+
+        async with client.ws_connect("/stream") as socket:
+            hello = await request(socket, "hello", {"client_name": "client", "token": caller})
+            assert "admin_services_v1" in hello["data"]["features"]
+            visible = await request(socket, "get_services", {"admin_v1": True})
+            assert {(item["namespace"], item["service"]) for item in visible["data"]} == {("default", "safe"), ("default", "fail"), ("default", "timeout")}
+            assert all(item["can_call"] for item in visible["data"])
+            assert (await request(socket, "get_services"))["error_code"] == "forbidden"
+            payload = {"admin_v1": True, "namespace": "default", "domain": "example", "service": "safe", "data": {"service": "literal", "nested": [1, {"x": None}]}}
+            result = await request(socket, "call_service", payload)
+            assert result["data"] == {"outcome": "success", "result": None}
+            assert called.await_args.args[3] == {"service": "literal", "nested": [1, {"x": None}]}
+            assert "data" not in result["request"]
+            payload["service"] = "fail"
+            failed = await request(socket, "call_service", payload)
+            assert failed["data"] == {"outcome": "failed", "result": None}
+            assert "private failure" not in str(failed)
+            payload["service"] = "timeout"
+            assert (await request(socket, "call_service", payload))["data"]["outcome"] == "unknown"
+            payload["service"] = "private"
+            payload["namespace"] = "other"
+            assert (await request(socket, "call_service", payload))["error_code"] == "forbidden"
+            assert called.await_count == 3
+            payload.update(namespace="default", service="safe", data={"namespace": "other"})
+            assert (await request(socket, "call_service", payload))["error_code"] == "forbidden"
+            payload["data"] = {"__name": "untrusted"}
+            assert (await request(socket, "call_service", payload))["error_code"] == "invalid_argument"
+            assert called.await_count == 3
+
+        async with client.ws_connect("/stream") as socket:
+            assert (await request(socket, "hello", {"client_name": "reader", "token": reader}))["response_success"]
+            assert (await request(socket, "get_services", {"admin_v1": True}))["data"] == []
+
+        _, cookie = await ad.auth.login("admin", "x" * 15)
+        client.session.cookie_jar.update_cookies({"ad_session": cookie}, response_url=client.make_url("/"))
+        async with client.ws_connect("/stream", headers={"Origin": str(client.make_url("/")).rstrip("/")}) as socket:
+            assert (await request(socket, "hello", {"client_name": "admin"}))["response_success"]
+            visible = await request(socket, "get_services", {"admin_v1": True})
+            assert len(visible["data"]) == 4
+
+
+async def test_negotiated_hass_acknowledgements_and_metadata(tmp_path):
+    from appdaemon.plugins.hass.hassplugin import HassPlugin
+
+    async with server(tmp_path) as (ad, _, client):
+        token = await make_token(ad.auth, "caller", {"service.call"})
+        plugin = HassPlugin.__new__(HassPlugin)
+        plugin.config = MagicMock(namespace="default")
+        plugin.connect_event = asyncio.Event()
+        plugin.logger = MagicMock()
+        plugin.services = {"light": {"turn_on": {"description": "Turn on", "fields": {"brightness": {"description": "Level"}}}}}
+        plugin.websocket_send_json = AsyncMock()
+        ad.plugins.get_plugin_object.return_value = plugin
+        ad.services.register_service("default", "light", "turn_on", plugin.call_plugin_service, silent=True)
+        ad.services.set_external_service_policy("default", "light", "turn_on", PUBLIC)
+
+        @wraps(plugin.call_plugin_service)
+        async def wrapped(*args, **kwargs):
+            return await plugin.call_plugin_service(*args, **kwargs)
+
+        ad.services.register_service("default", "light", "wrapped", wrapped, silent=True)
+        ad.services.set_external_service_policy("default", "light", "wrapped", PUBLIC)
+        payload = {"admin_v1": True, "namespace": "default", "domain": "light", "service": "turn_on", "data": {}}
+        async with client.ws_connect("/stream") as socket:
+            assert (await request(socket, "hello", {"client_name": "client", "token": token}))["response_success"]
+            visible = await request(socket, "get_services", {"admin_v1": True})
+            assert visible["data"][0]["metadata"] == plugin.services["light"]["turn_on"]
+            assert (await request(socket, "call_service", payload))["data"]["outcome"] == "unknown"
+            plugin.websocket_send_json.assert_not_awaited()
+            plugin.connect_event.set()
+            plugin.websocket_send_json.return_value = {"success": True, "ad_status": "OK", "result": None}
+            assert (await request(socket, "call_service", payload))["data"]["outcome"] == "success"
+            plugin.websocket_send_json.return_value = {"success": False, "ad_status": "OK"}
+            assert (await request(socket, "call_service", payload))["data"]["outcome"] == "rejected"
+            plugin.websocket_send_json.return_value = {"success": False, "ad_status": "TIMEOUT"}
+            assert (await request(socket, "call_service", payload))["data"]["outcome"] == "unknown"
+            plugin.websocket_send_json.return_value = {"success": True, "ad_status": "OK", "result": None}
+            payload["service"] = "wrapped"
+            assert (await request(socket, "call_service", payload))["data"]["outcome"] == "unknown"
 
 
 async def test_outbound_event_classification_and_producer_provenance(tmp_path):

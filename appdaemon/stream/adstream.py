@@ -269,6 +269,8 @@ class RequestHandler:
 
     @staticmethod
     def _response_request(msg):
+        if msg.get("request_type") == "call_service" and isinstance(msg.get("data"), dict) and msg["data"].get("admin_v1") is True:
+            return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
         if msg.get("request_type") not in ("hello", "get_auth_context", "auth_manage"):
             return msg
         return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
@@ -377,6 +379,8 @@ class RequestHandler:
 
     @staticmethod
     def _request_policy(request_type, request_data):
+        if request_type == "get_services" and isinstance(request_data, dict) and request_data.get("admin_v1") is True:
+            return AUTHENTICATED
         if request_type == "auth_manage" and isinstance(request_data, dict):
             operation = request_data.get("operation")
             if isinstance(operation, str) and operation in SELF_OPERATIONS:
@@ -450,12 +454,19 @@ class RequestHandler:
             context = await context.current_validator()
         if context is None:
             raise AuthenticationRequired
-        return {"navigation": self.AD.extensions.ui_navigation(context.effective_capabilities)}
+        return {
+            "navigation": self.AD.extensions.ui_navigation(context.effective_capabilities),
+            "configuration": {"version": 1, "items": self.AD.extensions.ui_configuration(context.effective_capabilities)},
+        }
 
     async def get_services(self, data, request_id):
         if not self.authed:
             raise RequestHandlerException("unauthorized")
 
+        if isinstance(data, dict) and data.get("admin_v1") is True:
+            if self.auth_context is None or self.auth_context.method.startswith("legacy."):
+                raise AuthorizationDenied
+            return self.AD.services.list_external_services(self.auth_context)
         return self.AD.services.list_services()
 
     async def list_dashes(self, data, request_id):
@@ -621,6 +632,37 @@ class RequestHandler:
     async def call_service(self, data, request_id):
         if not self.authed:
             raise RequestHandlerException("unauthorized")
+
+        if isinstance(data, dict) and data.get("admin_v1") is True:
+            if self.auth_context is None or self.auth_context.method.startswith("legacy."):
+                raise AuthorizationDenied
+            namespace = data.get("namespace")
+            domain = data.get("domain")
+            service = data.get("service")
+            service_data = data.get("data", {})
+            if not all(isinstance(item, str) and item for item in (namespace, domain, service)) or not isinstance(service_data, dict):
+                raise MutationError("invalid_argument", "Invalid service or parameters.")
+            if "__name" in service_data:
+                raise MutationError("invalid_argument", "The __name parameter is reserved.")
+            try:
+                json.dumps(service_data, allow_nan=False)
+            except (TypeError, ValueError, RecursionError):
+                raise MutationError("invalid_argument", "Parameters must contain valid JSON values.") from None
+            try:
+                result = await self.AD.services.call_service_external(
+                    self.auth_context, namespace, domain, service, service_data,
+                    source=self.source, report_outcome=True,
+                )
+            except (AuthenticationRequired, AuthorizationDenied, SQLAlchemyError):
+                raise
+            except Exception as error:
+                self.logger.warning("Service request outcome is unknown: %s", type(error).__name__)
+                return {"outcome": "unknown", "result": None}
+            try:
+                json.dumps(result, allow_nan=False)
+            except (TypeError, ValueError, RecursionError):
+                return {"outcome": "unknown", "result": None}
+            return result
 
         if "namespace" not in data:
             raise RequestHandlerException("invalid namespace")

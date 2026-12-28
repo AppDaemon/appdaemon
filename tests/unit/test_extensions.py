@@ -535,6 +535,87 @@ def test_navigation_requires_web_root_and_unique_ids(tmp_path):
         manager._parse_navigation({"navigation": [item]}, "example", WebManifest("/example/../other", "dist"))
 
 
+def test_configuration_contributions_are_nested_filtered_and_active_only(tmp_path):
+    from types import SimpleNamespace
+
+    from appdaemon.extensions import ExtensionManifest, WebManifest
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=lambda: [{"id": "state.read"}, {"id": "logs.read"}])
+    manager = make_manager(ad, [])
+    web_manifest = WebManifest("/example", "dist")
+    ui = {"configuration": {"version": 1, "items": [
+        {"id": "root", "label": "Settings", "children": [
+            {"id": "general", "label": "General", "labels": {"de": "Allgemein"}, "path": "/general", "capabilities": ["state.read"], "api": [{"path": "/api/config", "methods": ["GET", "POST"]}]},
+            {"id": "advanced", "label": "Advanced", "path": "/advanced", "capabilities": ["logs.read"]},
+        ]}
+    ]}}
+    parsed = manager._parse_configuration(ui, "example", web_manifest)
+    manifest = ExtensionManifest(id="example", manifest_version=1, web=web_manifest, configuration=parsed)
+    manager.records = {"example": ExtensionRecord(id="example", name="Example", version="1", status="active", manifest=manifest)}
+    assert manager.ui_configuration(frozenset()) == []
+    visible = manager.ui_configuration(frozenset({"state.read"}))
+    assert visible[0]["id"] == "example:root"
+    assert visible[0]["children"] == [{
+        "id": "example:general", "label": "General", "labels": {"de": "Allgemein"},
+        "path": "/example/general", "root": "/example",
+        "api": [{"path": "/example/api/config", "methods": ["GET", "POST"]}],
+        "order": 0, "capabilities": ["state.read"], "children": [],
+    }]
+    manager.records["example"].status = "disabled"
+    assert manager.ui_configuration(frozenset({"state.read", "logs.read"})) == []
+
+
+def test_invalid_configuration_does_not_disable_extension(tmp_path, caplog):
+    from types import SimpleNamespace
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=lambda: [{"id": "state.read"}])
+    manager = make_manager(ad, [])
+    package = tmp_path / "example_package"
+    package.mkdir()
+    (package / "dist").mkdir()
+    (package / "dist" / "index.html").write_text("ok", encoding="utf-8")
+    (package / "manifest.toml").write_text(
+        '[extension]\nid="example"\nmanifest_version=1\n'
+        '[web]\npath="/example"\ndirectory="dist"\n'
+        '[[ui.navigation]]\nid="main"\nlabel="Main"\ngroup="Tools"\npath="/"\n'
+        '[ui.configuration]\nversion=1\n'
+        '[[ui.configuration.items]]\nid="bad"\nlabel="Bad"\npath="/../admin"\n',
+        encoding="utf-8",
+    )
+    entry = EntryPoint("example", "example_package:extension", "appdaemon.extensions")._for(FakeDistribution(tmp_path))
+    record = manager._discover_entry_point(entry)
+    assert record.manifest.configuration == ()
+    assert len(record.manifest.navigation) == 1
+    assert record.status == "disabled"
+    assert "Ignoring invalid configuration contribution" in caplog.text
+
+
+@pytest.mark.parametrize("item", [
+    {"id": "bad", "label": "Bad", "path": "/../admin"},
+    {"id": "bad", "label": "Bad", "path": "//host"},
+    {"id": "bad", "label": "Bad", "path": "/%2e%2e/admin"},
+    {"id": "bad", "label": "Bad", "children": "invalid"},
+    {"id": "bad", "label": "Bad", "path": "/", "capabilities": ["unknown"]},
+    {"id": "bad", "label": "Bad", "path": "/", "api": [{"path": "/../admin", "methods": ["GET"]}]},
+    {"id": "bad", "label": "Bad", "path": "/", "api": [{"path": "/api", "methods": ["CONNECT"]}]},
+    {"id": "bad", "label": "Bad", "api": [{"path": "/api", "methods": ["GET"]}], "children": [{"id": "child", "label": "Child", "path": "/"}]},
+    {"id": "bad", "label": "Bad", "children": [{"id": "bad", "label": "Again", "path": "/"}]},
+    {"id": "bad", "label": "Bad"},
+])
+def test_configuration_rejects_malformed_trees(tmp_path, item):
+    from types import SimpleNamespace
+
+    from appdaemon.extensions import WebManifest
+
+    ad = fake_ad(tmp_path)
+    ad.auth = SimpleNamespace(list_capabilities=lambda: [{"id": "state.read"}])
+    manager = make_manager(ad, [])
+    with pytest.raises(ValueError):
+        manager._parse_configuration({"configuration": {"version": 1, "items": [item]}}, "example", WebManifest("/example", "dist"))
+
+
 @pytest.mark.asyncio
 async def test_public_static_routes_ignore_invalid_credentials_but_protected_routes_do_not(tmp_path):
     from datetime import UTC, datetime, timedelta
