@@ -55,6 +55,7 @@ class Threading:
     """
 
     last_stats_time: datetime.datetime = datetime.datetime.min
+    last_overdue_check: datetime.datetime = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     last_callbacks: deque[dict[str, Any]]
 
     _roundrobin_cycle: Iterable[str]
@@ -376,7 +377,10 @@ class Threading:
                 raise RuntimeError(f"Invalid thread id {tid} for app '{args['name']}'")
 
     async def check_overdue_and_dead_threads(self):
-        if self.AD.real_time is True and self.AD.thread_duration_warning_threshold != 0:
+        threshold = self.AD.thread_duration_warning_threshold
+        if self.AD.real_time is True and threshold != 0:
+            now = await self.AD.sched.get_now()
+            last_check, self.last_overdue_check = self.last_overdue_check, now
             for thread_id in self.threads:
                 if not self.get_thread(thread_id).is_alive():
                     self.logger.critical("Thread %s has died", thread_id)
@@ -384,16 +388,19 @@ class Threading:
                     self.logger.critical("Thread will be restarted")
                     id = thread_id.split("-")[1]
                     await self.add_thread(silent=False, id=id)
-                if await self.get_state(f"thread.{thread_id}") != "idle":
+                callback = await self.get_state(f"thread.{thread_id}")
+                if callback != "idle":
                     start = datetime.datetime.fromisoformat(
                         await self.get_state(f"thread.{thread_id}", attribute="time_called")
                     )
-                    dur = (await self.AD.sched.get_now() - start).total_seconds()
-                    if dur >= self.AD.thread_duration_warning_threshold and dur % self.AD.thread_duration_warning_threshold == 0:
+                    dur = (now - start).total_seconds()
+                    last_dur = (last_check - start).total_seconds()
+                    # Warn if at least one more threshold interval has passed since the last check
+                    if dur // threshold > max(last_dur // threshold, 0):
                         self.logger.warning(
                             "Excessive time spent in callback: %s - %s",
-                            await self.get_state(f"thread.{thread_id}", attribute="callback"),
-                            dur,
+                            callback,
+                            format_timedelta(dur),
                         )
 
     async def check_q_size(self, warning_step, warning_iterations):
