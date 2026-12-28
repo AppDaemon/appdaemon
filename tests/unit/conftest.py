@@ -110,6 +110,9 @@ def make_logging() -> Iterator[Callable[[dict], Logging]]:
 
     for obj in created:
         for cfg in obj.config.values():
+            if history_handler := cfg.get("history_handler"):
+                logging.getLogger(cfg["name"]).removeHandler(history_handler)
+                history_handler.close()
             if handler := cfg.get("handler"):
                 logging.getLogger(cfg["name"]).removeHandler(handler)
                 handler.close()

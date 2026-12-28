@@ -16,6 +16,7 @@ from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import Singleton, callback_kwargs_metadata
 from .utils.misc import deepcopy as ad_deepcopy
 from .utils.threading import run_in_executor
+from .log_history import HistoryHandler, LogHistory
 
 if TYPE_CHECKING:
     from .adapi import ADAPI
@@ -295,6 +296,7 @@ class Logging(metaclass=Singleton):
 
     def __init__(self, config: Optional[Dict] = None, log_level: str = "INFO"):
         configure_utf8_streams()
+        self.log_history = LogHistory()
         self.AD = None
         self.tz = None
 
@@ -425,6 +427,8 @@ class Logging(metaclass=Singleton):
                     )
                 self.config[log]["handler"] = handler
                 handler.setFormatter(formatter if level_prefix is None else SyslogLevelPrefixFormatter(formatter))
+                self.config[log]["history_handler"] = HistoryHandler(self.log_history, log)
+                logger.addHandler(self.config[log]["history_handler"])
                 logger.addHandler(handler)
 
         # Setup any aliases
@@ -575,6 +579,21 @@ class Logging(metaclass=Singleton):
             logger.setLevel(self.AD.loglevel)
 
         return logger
+
+    def get_log_sources(self):
+        sources = []
+        for log, config in self.config.items():
+            canonical = log
+            visited = set()
+            while canonical in self.config and "alias" in self.config[canonical] and canonical not in visited:
+                visited.add(canonical)
+                canonical = self.config[canonical]["alias"]
+            sources.append({
+                "id": log,
+                "name": config.get("name") or log,
+                "canonical_id": canonical if canonical in self.config and canonical not in visited else None,
+            })
+        return sources
 
     async def get_admin_logs(self, maxlines=100):
         return await run_in_executor(self, self._get_admin_logs, maxlines)

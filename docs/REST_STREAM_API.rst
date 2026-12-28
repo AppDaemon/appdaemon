@@ -123,6 +123,49 @@ The optional ``data.features`` array advertises additive operations. Older
 servers omit it. ``ui_contributions`` advertises ``get_ui_contributions``;
 the stream protocol version remains 1.
 
+get_log_sources
+---------------
+
+Managed WebSocket servers advertising ``log_sources_v1`` support
+``get_log_sources``, which requires ``logs.read`` and an empty data object.
+The response is a list of configured logical sources with ``id``, ``name``,
+and ``canonical_id`` fields. Aliases refer to their canonical source ID;
+``canonical_id`` is null if an alias cannot be resolved. Discovery does not
+open log files or report their paths. When no name is configured, ``name`` is
+the source ID. Discovery does not indicate whether a
+destination is currently readable. This feature advertises discovery only;
+it does not advertise structured history or a live synchronization contract.
+
+Structured log feed
+-------------------
+
+Managed WebSocket servers advertising ``structured_logs_v1`` support
+``listen_log_feed``, ``cancel_log_feed`` and ``get_log_file``. All three
+require ``logs.read``. A connection can have one log feed, shared across
+sources. The feed snapshots a bounded in-memory ring at subscription time and
+then sends ``log_feed_update`` notifications using the subscription request
+ID. The snapshot and each update contain a server ``epoch``, a global
+``sequence``, ``records``, a ``gap`` flag and the number of records
+``evicted``. Each record contains its canonical ``source``, UTC ``timestamp``,
+``level``, literal Python ``logger``, ``message``, ``exception``, ``stack``,
+``sequence`` and ``truncated`` flag.
+
+To resume, pass the last processed ``epoch`` and ``after`` sequence to
+``listen_log_feed``. If the epoch changed, records were lost, or the cursor
+is no longer retained, ``gap`` is true and the returned records are the
+currently retained snapshot. Clients must replace their prior retained
+snapshot in that case. No replay is promised across a restart or beyond the
+ring's 4,000-record and 4 MiB limits. Oversized record fields are truncated.
+History begins when the current logging subsystem starts and does not include
+older file contents.
+
+``get_log_file`` takes a configured source ID and optional ``max_bytes`` from
+1 through 262144 (default 65536). It returns the tail of the current regular
+file as raw UTF-8 text with a ``truncated`` flag. Console destinations and
+unavailable files return an error. File history is not parsed into records and
+has no synchronization boundary with the live feed. Source IDs never specify
+paths. ``cancel_log_feed`` takes the feed ``handle`` returned by subscription.
+
 get_ui_contributions
 --------------------
 

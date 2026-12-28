@@ -4,7 +4,9 @@ import asyncio
 import heapq
 import itertools
 import json
+import os
 import re
+import stat
 import uuid
 from contextvars import ContextVar
 from typing import Callable
@@ -14,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from appdaemon import auth as auth_module
 from appdaemon.exceptions import RequestHandlerException
-from appdaemon.authorization import AUTHENTICATED, PUBLIC, STATE_READ, authorize_runtime
+from appdaemon.authorization import AUTHENTICATED, LOGS_READ, PUBLIC, STATE_READ, authorize_runtime
 from appdaemon.auth import RuntimeAuthorizationChange
 from appdaemon.stream.auth_management import audit_denial
 from appdaemon.http_auth import SESSION_COOKIE, ManagedHTTPAuth, _SESSION_PATTERN, _TOKEN_PATTERN
@@ -239,6 +241,7 @@ class ManagedRequestHandler(RequestHandler):
         self._active_requests = set()
         self._identity_refresh_pending = False
         self._state_feeds = {}
+        self._log_feeds = {}
         self.stream.compress = False
         self.stream.max_outbound_bytes = adstream.max_outbound_bytes
         self._handshake_timer = asyncio.get_running_loop().call_later(adstream.handshake_timeout, self._authentication_timeout)
@@ -320,6 +323,7 @@ class ManagedRequestHandler(RequestHandler):
         self.subscriptions["state"].clear()
         self.subscriptions["event"].clear()
         self._clear_state_feeds()
+        self._clear_log_feeds()
         self.adstream._unregister(self)
         for task in tuple(self._pending_deliveries):
             task.cancel()
@@ -337,8 +341,8 @@ class ManagedRequestHandler(RequestHandler):
             if self.stream.ws is not None:
                 try:
                     async with asyncio.timeout(2):
-                        code = 1001 if reason == "shutdown" else 1013 if reason == "state_feed_resync" else 1008
-                        await self.stream.ws.close(code=code, message=b"state_feed_resync" if code == 1013 else b"")
+                        code = 1001 if reason == "shutdown" else 1013 if reason in ("state_feed_resync", "log_feed_resync") else 1008
+                        await self.stream.ws.close(code=code, message=reason.encode("ascii") if code == 1013 else b"")
                 except TimeoutError:
                     self.logger.warning("Timed out closing stream connection")
                     transport = getattr(self.stream.request, "transport", None)
@@ -348,6 +352,7 @@ class ManagedRequestHandler(RequestHandler):
     async def _on_disconnect(self):
         self.adstream._unregister(self)
         self._clear_state_feeds()
+        self._clear_log_feeds()
         for task in tuple(self._pending_deliveries):
             task.cancel()
         await super()._on_disconnect()
@@ -363,6 +368,76 @@ class ManagedRequestHandler(RequestHandler):
             self.AD.state._state_feed.unsubscribe(subscription)
             if task is not None and task is not asyncio.current_task():
                 task.cancel()
+
+    async def get_log_sources(self, data, request_id):
+        if not isinstance(data, dict) or data:
+            raise RequestHandlerException("log source discovery requires empty data")
+        return self.AD.logging.get_log_sources()
+
+    async def get_log_file(self, data, request_id):
+        if not isinstance(data, dict) or set(data) - {"source", "max_bytes"}:
+            raise RequestHandlerException("invalid log file request")
+        source = data.get("source")
+        limit = data.get("max_bytes", 65536)
+        if not isinstance(source, str) or not source or type(limit) is not int or not 1 <= limit <= 262144:
+            raise RequestHandlerException("invalid log file request")
+        sources = {item["id"]: item["canonical_id"] for item in self.AD.logging.get_log_sources()}
+        canonical = sources.get(source)
+        if canonical is None:
+            raise RequestHandlerException("log source is unavailable")
+        filename = self.AD.logging.config[canonical]["filename"]
+        if filename in ("STDOUT", "STDERR"):
+            raise RequestHandlerException("file history is unavailable for this log source")
+
+        def read_file():
+            fd = os.open(filename, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError("not a regular file")
+                offset = max(0, info.st_size - limit)
+                os.lseek(fd, offset, os.SEEK_SET)
+                return {"source": canonical, "text": os.read(fd, limit).decode("utf-8", errors="replace"), "truncated": offset > 0}
+            finally:
+                os.close(fd)
+
+        try:
+            return await asyncio.to_thread(read_file)
+        except OSError:
+            raise RequestHandlerException("log file is unavailable") from None
+
+    def _clear_log_feeds(self):
+        for handle in tuple(self._log_feeds):
+            self._remove_log_feed(handle)
+
+    def _remove_log_feed(self, handle):
+        entry = self._log_feeds.pop(handle, None)
+        if entry is not None:
+            subscription, task = entry
+            self.AD.logging.log_history.unsubscribe(subscription)
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+
+    async def listen_log_feed(self, data, request_id):
+        if not isinstance(data, dict) or set(data) - {"epoch", "after"} or not isinstance(request_id, str) or not request_id:
+            raise RequestHandlerException("invalid log feed request")
+        epoch, after = data.get("epoch"), data.get("after")
+        if (epoch is None) != (after is None) or (
+            epoch is not None and (not isinstance(epoch, str) or not epoch or type(after) is not int or not 0 <= after <= 9007199254740991)
+        ):
+            raise RequestHandlerException("invalid log feed cursor")
+        if self._log_feeds:
+            raise RequestHandlerException("log feed subscription limit reached")
+        handle = uuid.uuid4().hex
+        subscription, snapshot = self.AD.logging.log_history.subscribe(epoch, after)
+        self._log_feeds[handle] = (subscription, None)
+        return {"handle": handle, **snapshot}
+
+    async def cancel_log_feed(self, data, request_id):
+        if not isinstance(data, dict) or set(data) != {"handle"} or not isinstance(data["handle"], str) or data["handle"] not in self._log_feeds:
+            raise RequestHandlerException("invalid log feed handle")
+        self._remove_log_feed(data["handle"])
+        return True
 
     async def listen_state_feed(self, data, request_id):
         if not isinstance(data, dict) or data or not isinstance(request_id, str) or not request_id:
@@ -383,6 +458,29 @@ class ManagedRequestHandler(RequestHandler):
         return True
 
     async def _response_success(self, msg, data=None):
+        if msg["request_type"] == "listen_log_feed":
+            handle = data["handle"]
+            try:
+                await self.stream.sendclient(
+                    {"response_type": "listen_log_feed", "response_id": msg["request_id"],
+                     "response_success": True, "data": data, "request": self._response_request(msg)},
+                    guard=lambda: not self._invalidated and authorize_runtime(self.AD.auth, self.auth_context, LOGS_READ, legacy_allowed=True),
+                    strict=True,
+                )
+                if not authorize_runtime(self.AD.auth, self.auth_context, LOGS_READ, legacy_allowed=True):
+                    self._invalidate("credential_invalid")
+                    return
+                if handle in self._log_feeds and not self._invalidated:
+                    subscription, _ = self._log_feeds[handle]
+                    task = asyncio.create_task(self._deliver_log_feed(handle, subscription, msg["request_id"], data["epoch"], data["sequence"]))
+                    self._log_feeds[handle] = (subscription, task)
+                    self._pending_deliveries.add(task)
+                    task.add_done_callback(self._delivery_finished)
+            except Exception as error:
+                self.logger.error("Log feed snapshot delivery failed: %s", type(error).__name__)
+                self._remove_log_feed(handle)
+                self._invalidate("log_feed_resync")
+            return
         if msg["request_type"] != "listen_state_feed":
             return await super()._response_success(msg, data)
         handle = data["handle"]
@@ -427,6 +525,26 @@ class ManagedRequestHandler(RequestHandler):
         except Exception as error:
             self.logger.error("State feed delivery failed: %s", type(error).__name__)
             self._invalidate("state_feed_resync")
+
+    async def _deliver_log_feed(self, handle, subscription, request_id, epoch, sequence):
+        try:
+            while True:
+                update = await subscription.get(epoch, sequence)
+                await self.stream.sendclient(
+                    {"response_type": "log_feed_update", "response_id": request_id, "data": {"handle": handle, **update}},
+                    guard=lambda: not self._invalidated and handle in self._log_feeds
+                    and authorize_runtime(self.AD.auth, self.auth_context, LOGS_READ, legacy_allowed=True),
+                    strict=True,
+                )
+                if not authorize_runtime(self.AD.auth, self.auth_context, LOGS_READ, legacy_allowed=True):
+                    self._invalidate("credential_invalid")
+                    return
+                epoch, sequence = update["epoch"], update["sequence"]
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.logger.error("Log feed delivery failed: %s", type(error).__name__)
+            self._invalidate("log_feed_resync")
 
     async def _event(self, data, producer=None):
         policy = PUBLIC
@@ -549,7 +667,7 @@ class ManagedRequestHandler(RequestHandler):
             return {
                 "version": utils.__version__,
                 "stream_version": STREAM_PROTOCOL_VERSION,
-                "features": ["ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1", "admin_mutations_v1", "admin_services_v1"],
+                "features": ["ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1", "admin_mutations_v1", "admin_services_v1", "log_sources_v1", "structured_logs_v1"],
                 "auth": identity,
             }
         finally:

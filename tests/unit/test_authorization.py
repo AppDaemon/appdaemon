@@ -16,6 +16,7 @@ from appdaemon.events import Events
 from appdaemon.extensions import ExtensionManager, ExtensionRecord, PendingHTTPRoute
 from appdaemon.http import HTTP
 from appdaemon.http_auth import ManagedHTTPAuth
+from appdaemon.log_history import LogHistory
 from appdaemon.services import Services
 from appdaemon.storage import Storage
 from appdaemon.stream.managed import ManagedADStream, ManagedRequestHandler
@@ -267,6 +268,109 @@ async def test_nonadministrator_session_and_log_access(tmp_path):
             handler = next(iter(http.stream.handlers.values()))
             await handler._event({"namespace": "admin", "event_type": "__AD_LOG_EVENT", "data": {"message": "audit"}})
             assert (await socket.receive_json(timeout=3))["data"]["data"]["message"] == "audit"
+
+
+async def test_log_source_discovery_requires_logs_read(tmp_path):
+    async with server(tmp_path) as (ad, _, client):
+        sources = [{"id": "custom_log", "name": "Custom", "canonical_id": "custom_log"}]
+        ad.logging.get_log_sources.return_value = sources
+        denied = await make_token(ad.auth, "event-reader", {"event.listen"})
+        allowed = await make_token(ad.auth, "log-reader", {"logs.read"})
+        async with client.ws_connect("/stream") as socket:
+            hello = await request(socket, "hello", {"client_name": "client", "token": denied})
+            assert "log_sources_v1" in hello["data"]["features"]
+            response = await request(socket, "get_log_sources")
+            assert not response["response_success"]
+            ad.logging.get_log_sources.assert_not_called()
+        async with client.ws_connect("/stream") as socket:
+            await request(socket, "hello", {"client_name": "client", "token": allowed})
+            response = await request(socket, "get_log_sources")
+            assert response["response_success"]
+            assert response["data"] == sources
+            response = await request(socket, "get_log_sources", {"unexpected": True})
+            assert not response["response_success"]
+            group = await ad.auth.get_group("log-reader-group")
+            await ad.auth.remove_group_capability(group["id"], "logs.read")
+            await socket.receive(timeout=3)
+            assert socket.closed
+        async with client.ws_connect("/stream") as socket:
+            await request(socket, "hello", {"client_name": "client", "token": allowed})
+            response = await request(socket, "get_log_sources")
+            assert not response["response_success"]
+
+
+async def test_log_feed_and_file_history_authorization(tmp_path):
+    async with server(tmp_path) as (ad, _, client):
+        path = tmp_path / "custom.log"
+        path.write_text("first\nsecond\n", encoding="utf-8")
+        ad.logging.log_history = LogHistory()
+        ad.logging.config = {"custom": {"filename": str(path)}}
+        ad.logging.get_log_sources.return_value = [{"id": "custom", "name": "Custom", "canonical_id": "custom"}]
+        allowed = await make_token(ad.auth, "feed-reader", {"logs.read"})
+        denied = await make_token(ad.auth, "feed-denied", {"event.listen"})
+        async with client.ws_connect("/stream") as socket:
+            await request(socket, "hello", {"client_name": "client", "token": denied})
+            assert not (await request(socket, "listen_log_feed"))["response_success"]
+            assert not (await request(socket, "get_log_file", {"source": "custom"}))["response_success"]
+        async with client.ws_connect("/stream") as socket:
+            await request(socket, "hello", {"client_name": "client", "token": allowed})
+            result = await request(socket, "get_log_file", {"source": "custom", "max_bytes": 7})
+            assert result["data"]["text"] == "second\n"
+            assert result["data"]["truncated"]
+            assert not (await request(socket, "get_log_file", {"source": str(path)}))["response_success"]
+            result = await request(socket, "listen_log_feed")
+            assert result["response_success"]
+            ad.logging.log_history.append("custom", logging.LogRecord("custom.logger", logging.INFO, __file__, 1, "hello", (), None))
+            update = await socket.receive_json(timeout=3)
+            assert update["response_type"] == "log_feed_update"
+            assert update["data"]["records"][0]["message"] == "hello"
+            group = await ad.auth.get_group("feed-reader-group")
+            await ad.auth.remove_group_capability(group["id"], "logs.read")
+            await socket.receive(timeout=3)
+            assert socket.closed
+
+
+async def test_live_feed_receives_actual_console_logging(tmp_path, make_logging, capsys):
+    logs = make_logging({"main_log": {"filename": "STDOUT"}})
+    async with server(tmp_path) as (ad, _, client):
+        ad.logging.log_history = logs.log_history
+        token = await make_token(ad.auth, "real-log-reader", {"logs.read"})
+        async with client.ws_connect("/stream") as socket:
+            await request(socket, "hello", {"client_name": "client", "token": token})
+            snapshot = await request(socket, "listen_log_feed")
+            logs.config["main_log"]["logger"].warning("live first\nlive second")
+            event = await socket.receive_json(timeout=3)
+            assert event["data"]["sequence"] > snapshot["data"]["sequence"]
+            assert event["data"]["records"][-1]["message"] == "live first\nlive second"
+            assert "live first\nlive second" in capsys.readouterr().out
+
+
+async def test_log_file_read_is_invalidated_during_revocation(tmp_path):
+    async with server(tmp_path) as (ad, _, client):
+        path = tmp_path / "private.log"
+        path.write_text("private fixture", encoding="utf-8")
+        ad.logging.config = {"custom": {"filename": str(path)}}
+        ad.logging.get_log_sources.return_value = [{"id": "custom", "name": "Custom", "canonical_id": "custom"}]
+        token = await make_token(ad.auth, "file-reader", {"logs.read"})
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed_read(fn):
+            started.set()
+            await release.wait()
+            return fn()
+
+        async with client.ws_connect("/stream") as socket:
+            await request(socket, "hello", {"client_name": "client", "token": token})
+            with patch("appdaemon.stream.managed.asyncio.to_thread", side_effect=delayed_read):
+                await socket.send_json({"request_type": "get_log_file", "request_id": "file", "data": {"source": "custom"}})
+                await asyncio.wait_for(started.wait(), 3)
+                group = await ad.auth.get_group("file-reader-group")
+                await ad.auth.remove_group_capability(group["id"], "logs.read")
+                release.set()
+                message = await socket.receive(timeout=3)
+                assert message.type.name in {"CLOSE", "CLOSED"}
+                assert "private fixture" not in str(message.data)
 
 
 async def test_storage_errors_fail_closed_without_side_effects(tmp_path, caplog):
