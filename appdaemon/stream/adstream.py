@@ -508,7 +508,7 @@ class RequestHandler:
         if namespace in ("admin", "rules"):
             return {"state_write": False, "state_remove": False, "event_fire": False}
         if plugin is None:
-            return {"state_write": True, "state_remove": True, "event_fire": True}
+            return {"state_write": True, "state_remove": False, "event_fire": True}
         from appdaemon.plugins.hass.hassplugin import HassPlugin
 
         return {"state_write": type(plugin) is HassPlugin, "state_remove": False, "event_fire": False}
@@ -592,17 +592,7 @@ class RequestHandler:
         return {"accepted": True}
 
     async def admin_remove_state(self, data, request_id):
-        namespace, entity, current = self._mutation_entity(data)
-        if not self._mutation_operations(namespace)["state_remove"]:
-            raise MutationError("unsupported", "Entity removal is not supported reliably in this namespace.")
-        if current is None:
-            raise MutationError("conflict", "The entity no longer exists.")
-        try:
-            await self.AD.state.remove_entity_simple(namespace, entity)
-        except Exception as error:
-            self.logger.warning("State removal outcome is unknown: %s", type(error).__name__)
-            raise MutationError("outcome_unknown", "Entity removal could not be confirmed; check before retrying.") from None
-        return {"accepted": True}
+        raise MutationError("unsupported", "Entity removal through Admin is disabled.")
 
     async def admin_fire_event(self, data, request_id):
         namespace = self._mutation_namespace(data)

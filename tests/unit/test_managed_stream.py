@@ -329,6 +329,7 @@ async def test_admin_mutation_capabilities_and_scoped_tokens(tmp_path):
             hello = await message(socket, "hello", {"client_name": "read", "token": read_token})
             assert "admin_mutations_v1" in hello["data"]["features"]
             assert (await message(socket, "admin_set_state", create))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_remove_state", create))["error_code"] == "forbidden"
             assert (await message(socket, "admin_fire_event", fire))["error_code"] == "forbidden"
         async with client.ws_connect("/stream") as socket:
             await message(socket, "hello", {"client_name": "state", "token": state_token})
@@ -355,8 +356,12 @@ async def test_admin_mutation_capabilities_and_scoped_tokens(tmp_path):
             assert (await message(socket, "admin_set_state", replace))["response_success"]
             changed = state.get_entity("default", "sensor.example")
             assert changed["state"] is None and changed["attributes"] == {}
-            assert (await message(socket, "admin_remove_state", {"namespace": "default", "entity_id": "sensor.example", "expected": changed}))["response_success"]
-            assert not state.entity_exists("default", "sensor.example")
+            targets = await message(socket, "admin_mutation_targets")
+            assert all(not target["state_remove"] for target in targets["data"]["namespaces"])
+            revision = state._state_revision
+            assert (await message(socket, "admin_remove_state", {"namespace": "default", "entity_id": "sensor.example", "expected": changed}))["error_code"] == "unsupported"
+            assert state.get_entity("default", "sensor.example") == changed
+            assert state._state_revision == revision
             assert (await message(socket, "admin_set_state", {**create, "namespace": "admin"}))["error_code"] == "unsupported"
             plugin = object.__new__(HassPlugin)
             plugin.set_plugin_state = AsyncMock(return_value={"state": "new", "attributes": {"one": 1}})
@@ -368,8 +373,11 @@ async def test_admin_mutation_capabilities_and_scoped_tokens(tmp_path):
             plugin.set_plugin_state.assert_awaited_once_with("hass", "sensor.example", state=1, attributes={"one": 1, "two": 3})
             assert state.get_entity("hass", "sensor.example") == observed
             assert (await message(socket, "admin_remove_state", {"namespace": "hass", "entity_id": "sensor.example", "expected": observed}))["error_code"] == "unsupported"
+            assert state.get_entity("hass", "sensor.example") == observed
             plugin.set_plugin_state.side_effect = TimeoutError()
             assert (await message(socket, "admin_set_state", plugin_update))["error_code"] == "outcome_unknown"
+            await state.remove_entity_simple("default", "sensor.example")
+            assert not state.entity_exists("default", "sensor.example")
         async with client.ws_connect("/stream") as socket:
             await message(socket, "hello", {"client_name": "events", "token": event_token})
             assert (await message(socket, "admin_set_state", create))["error_code"] == "forbidden"
