@@ -8,7 +8,7 @@
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
 - Fix the `TypeError` raised in the utility loop instead of the thread starvation warning
-- Fix the warning for a callback that is still running after `thread_duration_warning_threshold`, which was never logged
+- Fix the warning for a callback that is still running after `thread_duration_warning_threshold`, which was never logged. A threshold of `0` now also turns off the warning for a completed callback
 - Streamlined annoying thread count messages
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event

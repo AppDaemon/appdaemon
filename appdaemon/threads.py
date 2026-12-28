@@ -457,13 +457,14 @@ class Threading:
             else:
                 duration = (now - start).total_seconds()
 
-            if self.AD.real_time and duration >= self.AD.thread_duration_warning_threshold:
+            threshold = self.AD.thread_duration_warning_threshold
+            if self.AD.real_time and threshold != 0 and duration >= threshold:
                 thread_name = f"thread.{thread_id}"
                 completed_callback = await self.get_state(thread_name)
                 self.logger.warning(
                     f"Excessive time spent in callback {completed_callback}. "
                     f"Thread entity: '{thread_name}' - now complete after {format_timedelta(duration)} "
-                    f"(limit={format_timedelta(self.AD.thread_duration_warning_threshold)})"
+                    f"(limit={format_timedelta(threshold)})"
                 )
             await self.add_to_state("sensor.threads_current_busy", -1)
 

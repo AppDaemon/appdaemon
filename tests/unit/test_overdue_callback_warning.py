@@ -61,7 +61,6 @@ class OverdueHarness:
     async def finish(self, at: float, thread_id: str = "thread-0"):
         self.now = at
         await self.threading.update_thread_info(thread_id, "idle", "blocker", "scheduler", "uuid", False)
-        self.threading.logger.warning.reset_mock()  # Only the warnings for running callbacks are tested here
 
     async def check(self, *times: float) -> list[float]:
         """Runs the check at each of the times, and returns the times that logged a warning."""
@@ -182,3 +181,11 @@ async def test_not_checked(make_harness, kwargs):
     harness = await make_harness(**kwargs)
     await harness.start(0)
     assert await harness.check(10.1, 20.1) == []
+
+
+@pytest.mark.parametrize("threshold, count", [(0, 0), (10, 1)], ids=["disabled", "default"])
+async def test_completed_callback_warning(make_harness, threshold: float, count: int):
+    harness = await make_harness(threshold=threshold)
+    await harness.start(0)
+    await harness.finish(12)
+    assert harness.threading.logger.warning.call_count == count
