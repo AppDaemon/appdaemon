@@ -846,7 +846,7 @@ class Threading:
 
         return executed
 
-    async def dispatch_worker(self, name: str, args: dict[str, Any]):
+    async def dispatch_worker(self, name: str, args: dict[str, Any], *, before_enqueue: Callable[[], bool] | None = None):
         """Apply any constraints and if they pass, dispatch the callback to the worker thread by using the ``select_q``
         method."""
 
@@ -904,6 +904,20 @@ class Threading:
                 unconstrained = all((unconstrained, state_unconstrained))
 
         if unconstrained:
+            if before_enqueue is not None:
+                # The guard and queue insertion must not yield to the event loop.
+                if not before_enqueue():
+                    return False
+                if asyncio.iscoroutinefunction(myargs["function"]):
+                    future = asyncio.ensure_future(self.async_worker(myargs))
+                    self.AD.futures.add_future(name, future)
+                else:
+                    self.select_q(myargs)
+                if args["kwargs"].get("__silent") is not True:
+                    await self.add_to_state("sensor.callbacks_total_fired", 1)
+                    self.AD.activity.record(CALLBACK_DISPATCHES)
+                    await self.add_to_attr(f"{myargs['type']}_callback.{myargs['id']}", "fired", 1)
+                return True
             #
             # It's going to happen
             #

@@ -43,6 +43,8 @@ EVENT_LISTEN = capabilities("event.listen")
 EVENT_FIRE = capabilities("event.fire")
 LOGS_READ = capabilities("logs.read")
 SERVICE_CALL = capabilities("service.call")
+SCHEDULER_INVOKE = capabilities("scheduler.invoke")
+CALLBACK_INVOKE = capabilities("callback.invoke")
 
 ADMINISTRATIVE_EVENTS = frozenset(
     {

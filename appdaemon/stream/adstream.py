@@ -14,12 +14,14 @@ from appdaemon.authorization import (
     ADMINISTRATOR,
     ADMINISTRATIVE_EVENTS,
     AUTHENTICATED,
+    CALLBACK_INVOKE,
     EVENT_LISTEN,
     EVENT_FIRE,
     INTERACTIVE,
     LOGS_READ,
     PUBLIC,
     SERVICE_CALL,
+    SCHEDULER_INVOKE,
     STATE_READ,
     STATE_WRITE,
     AuthenticationRequired,
@@ -47,6 +49,10 @@ STREAM_POLICIES = {
     "get_logs": LOGS_READ,
     "get_log_sources": LOGS_READ,
     "get_log_file": LOGS_READ,
+    "admin_runtime_inspection": STATE_READ,
+    "admin_scheduler_clock": STATE_READ,
+    "admin_invoke_scheduler": SCHEDULER_INVOKE,
+    "admin_invoke_callback": CALLBACK_INVOKE,
     "listen_log_feed": LOGS_READ,
     "cancel_log_feed": LOGS_READ,
     "fire_event": ADMINISTRATOR,
@@ -344,7 +350,7 @@ class RequestHandler:
                 audit=msg["request_type"] != "auth_manage",
                 legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] not in {
                     "auth_manage", "admin_mutation_targets", "admin_set_state", "admin_remove_state", "admin_fire_event",
-                    "admin_event_targets",
+                    "admin_event_targets", "admin_runtime_inspection", "admin_scheduler_clock", "admin_invoke_scheduler", "admin_invoke_callback",
                 },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
@@ -395,6 +401,26 @@ class RequestHandler:
 
     async def auth_manage(self, data, request_id):
         return await execute_auth_management(self.AD.auth, self.auth_context, data, source=self.source)
+
+    async def admin_runtime_inspection(self, data, request_id):
+        if data != {}:
+            raise MutationError("invalid_argument", "Runtime inspection takes no arguments.")
+        from appdaemon.stream.runtime_inspection import snapshot
+        return await snapshot(self.AD)
+
+    async def admin_scheduler_clock(self, data, request_id):
+        if data != {}:
+            raise MutationError("invalid_argument", "Scheduler clock takes no arguments.")
+        from appdaemon.stream.runtime_inspection import scheduler_clock
+        return await scheduler_clock(self.AD)
+
+    async def admin_invoke_scheduler(self, data, request_id):
+        from appdaemon.stream.runtime_inspection import invoke
+        return await invoke(self, "scheduler", data, SCHEDULER_INVOKE)
+
+    async def admin_invoke_callback(self, data, request_id):
+        from appdaemon.stream.runtime_inspection import invoke
+        return await invoke(self, "callback", data, CALLBACK_INVOKE)
 
     async def hello(self, data, request_id):
         if not isinstance(data, dict):

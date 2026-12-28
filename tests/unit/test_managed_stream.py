@@ -20,6 +20,7 @@ from appdaemon.state_feed import StateFeed
 from appdaemon.storage import Storage
 from appdaemon.stream.managed import ManagedADStream
 from appdaemon.stream_client import AuthenticationError, StreamClient
+from appdaemon.threads import Threading
 from sqlalchemy import event as sqlalchemy_event
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
@@ -75,6 +76,180 @@ async def http_login(client):
 async def message(socket, kind, data=None, request_id="1"):
     await socket.send_json({"request_type": kind, "request_id": request_id, "data": data or {}})
     return await socket.receive_json(timeout=5)
+
+
+async def test_scheduler_clock_is_authorized_and_distinguishes_simulated_time(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        ad = stream.AD
+        ad.sched.get_now = AsyncMock(return_value=datetime(2030, 1, 1, tzinfo=UTC))
+        ad.sched.realtime = True
+        await auth.create_user("clock_user", "Clock user")
+        await auth.create_group("clock_readers", "Clock readers")
+        group_id = (await auth.get_group("clock_readers"))["id"]
+        user_id = (await auth.get_user("clock_user"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, reader = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        _, denied = await auth.create_access_token(user_id, "denied", capabilities=set())
+
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "clock", "token": reader})
+            assert "admin_scheduler_clock_v1" in hello["data"]["features"]
+            result = await message(socket, "admin_scheduler_clock")
+            assert result["data"] == {
+                "scheduler_time": "2030-01-01T00:00:00+00:00", "mode": "realtime", "rate": 1,
+            }
+            ad.sched.realtime = False
+            result = await message(socket, "admin_scheduler_clock")
+            assert result["data"]["mode"] == "simulated"
+            assert result["data"]["rate"] is None
+            assert (await message(socket, "admin_scheduler_clock", {"unexpected": True}))["error_code"] == "invalid_argument"
+
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "denied", "token": denied})
+            assert (await message(socket, "admin_scheduler_clock"))["error_code"] == "forbidden"
+
+
+async def test_runtime_inspection_and_guarded_manual_scheduler_dispatch(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        ad = stream.AD
+        app, handle, generation = "fixture_app", "a" * 32, "b" * 32
+        callback_handle = "c" * 32
+        def callback(**kwargs):
+            return None
+        entry = {
+            "id": generation, "callback": callback, "timestamp": datetime(2030, 1, 1, 0, 1, tzinfo=UTC),
+            "type": None, "repeat": False, "pin_app": False, "pin_thread": None, "kwargs": {"message": "fixture"},
+        }
+        ad.sched.schedule = {app: {handle: entry}}
+        ad.sched.get_now = AsyncMock(return_value=datetime(2030, 1, 1, tzinfo=UTC))
+        ad.callbacks.callbacks = {app: {callback_handle: {"id": generation, "type": "state", "namespace": "fixture"}}}
+        ad.callbacks.callbacks_lock = asyncio.Lock()
+        instance = object()
+        live = {"generation": generation}
+        ad.app_management.get_app_instance.side_effect = lambda name, ident: instance if name == app and ident == live["generation"] else None
+        ad.app_management.app_config.root = {}
+        dispatcher = object.__new__(Threading)
+        dispatcher.AD = ad
+        dispatcher.logger = MagicMock()
+        dispatcher.get_state = AsyncMock(return_value="idle")
+        dispatcher.check_constraint = AsyncMock(return_value=True)
+        dispatcher.check_time_constraint = AsyncMock(return_value=True)
+        dispatcher.check_days_constraint = AsyncMock(return_value=True)
+        dispatcher.add_to_state = AsyncMock()
+        dispatcher.add_to_attr = AsyncMock()
+        dispatcher.select_q = MagicMock()
+        ad.threading = dispatcher
+
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("operators", "Operators")
+        group_id = (await auth.get_group("operators"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        for capability in ("state.read", "scheduler.invoke", "callback.invoke"):
+            await auth.assign_group_capability(group_id, capability)
+        await auth.add_user_to_group(user_id, group_id)
+        _, reader = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        operator_token, operator = await auth.create_access_token(user_id, "operator", capabilities={"state.read", "scheduler.invoke", "callback.invoke"})
+        _, scheduler_only = await auth.create_access_token(user_id, "scheduler-only", capabilities={"scheduler.invoke"})
+
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": reader})
+            inspection = await message(socket, "admin_runtime_inspection")
+            assert inspection["data"]["scheduler"][0]["remaining_seconds"] == 60
+            assert inspection["data"]["callbacks"][0]["namespace"] == "fixture"
+            assert inspection["data"]["callbacks"][0]["reason"] == "context_unavailable"
+            identity = {"app": app, "handle": handle, "generation": generation}
+            assert (await message(socket, "admin_invoke_scheduler", identity))["error_code"] == "forbidden"
+            dispatcher.select_q.assert_not_called()
+
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "scheduler-only", "token": scheduler_only})
+            assert (await message(socket, "admin_runtime_inspection"))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_invoke_callback", {"app": app, "handle": callback_handle, "generation": generation}))["error_code"] == "forbidden"
+
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "operator", "token": operator})
+            assert "admin_runtime_inspection_v1" in hello["data"]["features"]
+            identity = {"app": app, "handle": handle, "generation": generation}
+            result = await message(socket, "admin_invoke_scheduler", identity)
+            assert result["data"] == {"outcome": "queued", "reason": ""}
+            assert dispatcher.select_q.call_args.args[0]["function"] is callback
+            assert ad.sched.schedule[app][handle] is entry
+            assert entry["timestamp"] == datetime(2030, 1, 1, 0, 1, tzinfo=UTC)
+            assert entry["repeat"] is False
+            assert entry["kwargs"] == {"message": "fixture"}
+            entry["repeat"] = True
+            assert (await message(socket, "admin_invoke_scheduler", identity))["data"]["outcome"] == "queued"
+            assert entry["repeat"] is True
+            assert entry["timestamp"] == datetime(2030, 1, 1, 0, 1, tzinfo=UTC)
+            entry["repeat"] = False
+            async def async_callback(**kwargs):
+                return None
+
+            dispatcher.async_worker = AsyncMock()
+            entry["callback"] = async_callback
+            assert (await message(socket, "admin_invoke_scheduler", identity))["data"]["outcome"] == "queued"
+            await asyncio.sleep(0)
+            dispatcher.async_worker.assert_awaited_once()
+            ad.futures.add_future.assert_called_once()
+            entry["callback"] = callback
+            assert (await message(socket, "admin_invoke_callback", {**identity, "handle": callback_handle}))["data"]["reason"] == "context_unavailable"
+            assert callback_handle in ad.callbacks.callbacks[app]
+            assert (await message(socket, "admin_invoke_scheduler", {**identity, "callback": "arbitrary"}))["error_code"] == "invalid_argument"
+            dispatcher.select_q.reset_mock()
+            entry["kwargs"]["__event_handle"] = callback_handle
+            assert (await message(socket, "admin_invoke_scheduler", identity))["data"]["reason"] == "internal_schedule"
+            del entry["kwargs"]["__event_handle"]
+            dispatcher.check_time_constraint.return_value = False
+            assert (await message(socket, "admin_invoke_scheduler", identity))["data"]["outcome"] == "rejected"
+            dispatcher.select_q.assert_not_called()
+            dispatcher.check_time_constraint.return_value = True
+
+            for change in ("registration", "application"):
+                entered, proceed = asyncio.Event(), asyncio.Event()
+
+                async def wait_constraint(*args, entered=entered, proceed=proceed):
+                    entered.set()
+                    await proceed.wait()
+                    return True
+
+                dispatcher.check_time_constraint.side_effect = wait_constraint
+                pending = asyncio.create_task(message(socket, "admin_invoke_scheduler", identity))
+                await entered.wait()
+                if change == "registration":
+                    ad.sched.schedule[app].pop(handle)
+                else:
+                    live["generation"] = "d" * 32
+                proceed.set()
+                assert (await pending)["data"]["outcome"] == "rejected"
+                dispatcher.select_q.assert_not_called()
+                ad.sched.schedule[app][handle] = entry
+                live["generation"] = generation
+            dispatcher.check_time_constraint.side_effect = None
+            dispatcher.add_to_state.side_effect = RuntimeError("bookkeeping failed")
+            assert (await message(socket, "admin_invoke_scheduler", identity))["data"]["outcome"] == "unknown"
+            dispatcher.select_q.assert_called_once()
+            dispatcher.add_to_state.side_effect = None
+            dispatcher.select_q.reset_mock()
+
+            from appdaemon.authorization import SCHEDULER_INVOKE
+            from appdaemon.stream.runtime_inspection import invoke
+
+            handler = next(item for item in stream.handlers.values() if item.client_name == "operator")
+            entered, proceed = asyncio.Event(), asyncio.Event()
+
+            async def wait_for_revocation(*args):
+                entered.set()
+                await proceed.wait()
+                return True
+
+            dispatcher.check_time_constraint.side_effect = wait_for_revocation
+            pending = asyncio.create_task(invoke(handler, "scheduler", identity, SCHEDULER_INVOKE))
+            await entered.wait()
+            await auth.revoke_access_token(operator_token.id)
+            proceed.set()
+            assert (await pending)["outcome"] == "rejected"
+            dispatcher.select_q.assert_not_called()
 
 
 async def test_ordered_state_feed_authorization_delivery_and_cleanup(tmp_path):

@@ -110,6 +110,7 @@ class _AuditAction(str, Enum):
     STREAM_INVALIDATED = "auth.stream.invalidated"
     RUNTIME_RECOVERY = "auth.runtime.recovery"
     MANAGEMENT_REJECTED = "auth.management.rejected"
+    RUNTIME_MANUAL_INVOKE = "runtime.manual.invoke"
 
 
 user_group = Table(
@@ -220,6 +221,8 @@ INITIAL_CAPABILITIES = {
     "event.fire": ("Event fire", "Fire ordinary events"),
     "service.call": ("Service call", "Service invocation"),
     "logs.read": ("Log read", "AppDaemon log access, including audit records"),
+    "scheduler.invoke": ("Scheduler invocation", "Manually dispatch scheduled callbacks"),
+    "callback.invoke": ("Callback invocation", "Manually dispatch registered callbacks"),
 }
 
 ADMINISTRATORS_GROUP_ID = "00000000-0000-4000-8000-000000000001"
@@ -836,6 +839,18 @@ class AuthManager:
             source=source,
             failure_category="insufficient_permissions",
             metadata=self._audit_identity(context),
+        )
+
+    async def audit_manual_invocation(self, context: AuthContext, *, kind: str, handle: str, outcome: str, source: str | None = None) -> None:
+        await self._audit(
+            self.storage,
+            _AuditAction.RUNTIME_MANUAL_INVOKE,
+            outcome="success" if outcome == "queued" else "failure",
+            actor=context.principal,
+            method=context.method,
+            target=handle,
+            source=source,
+            metadata={**self._audit_identity(context), "kind": kind, "dispatch_outcome": outcome},
         )
 
     def _audit_identity(self, context: AuthContext | None) -> dict[str, str]:

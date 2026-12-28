@@ -667,7 +667,11 @@ class ManagedRequestHandler(RequestHandler):
             return {
                 "version": utils.__version__,
                 "stream_version": STREAM_PROTOCOL_VERSION,
-                "features": ["ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1", "admin_mutations_v1", "admin_services_v1", "log_sources_v1", "structured_logs_v1"],
+                "features": [
+                    "ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1",
+                    "admin_mutations_v1", "admin_services_v1", "log_sources_v1",
+                    "structured_logs_v1", "admin_runtime_inspection_v1", "admin_scheduler_clock_v1",
+                ],
                 "auth": identity,
             }
         finally:
