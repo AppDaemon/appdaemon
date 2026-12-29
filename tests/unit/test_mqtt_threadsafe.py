@@ -23,6 +23,7 @@ async def test_message_from_paho_thread_wakes_idle_loop():
     plugin.AD = MagicMock(loop=asyncio.get_running_loop())
     plugin.logger = MagicMock()
     plugin.update_perf = MagicMock()
+    plugin.record_payload = MagicMock()
     plugin.mqtt_wildcards = []
     plugin.mqtt_binary_topics = []
     plugin.config = SimpleNamespace(event_name="MQTT_MESSAGE")
@@ -43,6 +44,8 @@ async def test_message_from_paho_thread_wakes_idle_loop():
     await asyncio.wait_for(received.wait(), timeout=3)
 
     assert time.monotonic() - sent_at[0] < 0.5
+    plugin.update_perf.assert_called_once_with(updates_recv=1, bytes_recv=1)
+    plugin.record_payload.assert_called_once_with(received=1)
 
 
 @pytest.mark.parametrize("force_start", [False, True])

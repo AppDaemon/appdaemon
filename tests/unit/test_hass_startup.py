@@ -1,6 +1,7 @@
 """Tests for the HassPlugin startup sequence."""
 
 import asyncio
+import json
 import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 from aiohttp import ClientResponseError
 from appdaemon.adapi import ADAPI
 from appdaemon.models.config.plugin import HASSConfig
+from appdaemon.plugin_management import PluginBase
 from appdaemon.plugins.hass.exceptions import HassConnectionError
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.state import State
@@ -138,7 +140,7 @@ def make_hass_state_context(existing):
     ad.events.process_event = AsyncMock()
 
     plugin = object.__new__(HassPlugin)
-    plugin.AD = ad
+    PluginBase.__init__(plugin, ad, "hass", SimpleNamespace(namespace="default", ha_url=URL("http://homeassistant")))
     plugin.logger = MagicMock()
     plugin.error = MagicMock()
     plugin.config = SimpleNamespace(namespace="default", ha_url=URL("http://homeassistant"))
@@ -151,6 +153,7 @@ def make_hass_state_context(existing):
     response.url = URL("http://homeassistant/api/states/sensor.test")
     response.content_length = 0
     response.content_type = "application/json"
+    response.read = AsyncMock(return_value=b"{}")
     response.method = "POST"
 
     state = object.__new__(State)
@@ -221,7 +224,10 @@ async def test_set_state_sends_falsy_values_to_home_assistant(value, existing):
 
     result = await ADAPI.set_state(app, "sensor.test", state=value, check_existence=False)
 
-    sent = plugin.session.post.call_args.kwargs["json"]["state"]
+    payload = plugin.session.post.call_args.kwargs["data"]
+    writer = SimpleNamespace(write=AsyncMock())
+    await payload.write(writer)
+    sent = json.loads(writer.write.await_args.args[0])["state"]
     assert sent == value and type(sent) is type(value)
     assert result["state"] == value and type(result["state"]) is type(value)
     assert state.state["default"]["sensor.test"]["state"] == value

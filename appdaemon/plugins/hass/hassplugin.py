@@ -65,6 +65,7 @@ class StartupWaitCondition:
 
 
 class HassPlugin(PluginBase):
+    payload_metrics_supported = True
     config: HASSConfig
     id: int
     session: aiohttp.ClientSession | None
@@ -184,7 +185,8 @@ class HassPlugin(PluginBase):
             case aiohttp.WSMessage(type=WSMsgType.TEXT, data=str(data)):
                 # create a separate task for processing messages to keep the message reading task unblocked
                 self.updates_recv += 1
-                self.bytes_recv += len(data)
+                self.bytes_recv += len(data.encode("utf-8"))
+                self.record_payload(received=len(data.encode("utf-8")))
                 # Intentionally not using self._create_maintenance_task here
                 self.AD.loop.create_task(self.process_websocket_json(msg.json()), name="process_ws_msg")
             case aiohttp.WSMessage(type=WSMsgType.ERROR, data=WebSocketError() as err):
@@ -412,8 +414,9 @@ class HassPlugin(PluginBase):
                         self.logger.debug(line)
 
         send_time = perf_counter()
+        payload = convert_json(request)
         try:
-            await self.ws.send_json(request, dumps=convert_json)
+            await self.ws.send_json(request, dumps=lambda _: payload)
         # happens when the connection closes in the middle, which could be during shutdown
         except ConnectionResetError:
             if self.AD.stopping:
@@ -422,7 +425,9 @@ class HassPlugin(PluginBase):
             else:
                 raise  # Something bad actually happened, so raise the exception
 
-        self.update_perf(bytes_sent=len(convert_json(request)), requests_sent=1)
+        payload_size = len(payload.encode("utf-8"))
+        self.update_perf(bytes_sent=payload_size, requests_sent=1)
+        self.record_payload(sent=payload_size)
 
         match request:
             case {"type": "auth"}:
@@ -488,8 +493,10 @@ class HassPlugin(PluginBase):
                     payload_size = len(urlencode(cleaned).encode("utf-8"))
                     http_method = functools.partial(self.session.get, params=cleaned)
                 case "post":
-                    payload_size = len(convert_json(kwargs).encode("utf-8"))
-                    http_method = functools.partial(self.session.post, json=kwargs)
+                    payload = aiohttp.JsonPayload(kwargs, dumps=convert_json)
+                    assert payload.size is not None
+                    payload_size = payload.size
+                    http_method = functools.partial(self.session.post, data=payload)
                 case "delete":
                     cleaned = clean_http_params_for_urlencode(kwargs)
                     payload_size = len(urlencode(cleaned).encode("utf-8"))
@@ -502,7 +509,13 @@ class HassPlugin(PluginBase):
             client_timeout = aiohttp.ClientTimeout(total=timeout.total_seconds())
             async with http_method(url=url, timeout=client_timeout) as resp:
                 self.logger.debug(f"HTTP {method.upper()} {resp.url}")
-                self.update_perf(bytes_recv=resp.content_length, updates_recv=1)
+                if method.lower() == "post":
+                    self.record_payload(sent=payload_size)
+                if resp.content_length is None:
+                    self.logger.debug("HTTP response payload size is unavailable")
+                    self.update_perf(updates_recv=1)
+                else:
+                    self.update_perf(bytes_recv=resp.content_length, updates_recv=1)
                 try:
                     resp.raise_for_status()
                 except aiohttp.ClientResponseError as cre:
@@ -512,8 +525,10 @@ class HassPlugin(PluginBase):
                     self.logger.debug("%s success from %s", resp.method, resp.url)
                     match resp.content_type:
                         case "application/json":
+                            self.record_payload(received=len(await resp.read()))
                             return await resp.json()
                         case "text/plain":
+                            self.record_payload(received=len(await resp.read()))
                             return await resp.text()
                         case _:
                             self.logger.warning("Unhandled content type: %s", resp.content_type)

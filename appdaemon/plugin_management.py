@@ -3,10 +3,12 @@ import asyncio
 import datetime
 import importlib
 import sys
+import threading
 import traceback
 from collections.abc import Generator, Iterable
 from logging import Logger
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Type
 
 from . import exceptions as ade
@@ -45,6 +47,7 @@ class PluginBase(abc.ABC):
     constraints: list
 
     first_time: bool = True
+    payload_metrics_supported: bool = False
     """Flag for this being the first time the plugin has made a connection.
 
     The first connection a plugin makes is handled a little differently
@@ -69,6 +72,11 @@ class PluginBase(abc.ABC):
         self.requests_sent = 0
         self.updates_recv = 0
         self.last_check_ts = 0
+        self._payload_lock = threading.Lock()
+        self._payload_sent = 0
+        self._payload_received = 0
+        self._payload_previous = (monotonic(), 0, 0)
+        self.payload_sample: dict[str, Any] | None = None
 
     @property
     def namespace(self) -> str:
@@ -111,6 +119,25 @@ class PluginBase(abc.ABC):
         self.bytes_recv += kwargs.get("bytes_recv", 0)
         self.requests_sent += kwargs.get("requests_sent", 0)
         self.updates_recv += kwargs.get("updates_recv", 0)
+
+    def record_payload(self, *, sent: int = 0, received: int = 0) -> None:
+        with self._payload_lock:
+            self._payload_sent += sent
+            self._payload_received += received
+
+    def sample_payload(self, now: float, timestamp: str, interval: float) -> None:
+        with self._payload_lock:
+            previous, sent, received = self._payload_previous
+            duration = now - previous
+            if duration <= 0:
+                return
+            self.payload_sample = {
+                "sent_per_second": (self._payload_sent - sent) / duration,
+                "received_per_second": (self._payload_received - received) / duration,
+                "sampled_at": timestamp,
+                "interval_seconds": interval,
+            }
+            self._payload_previous = (now, self._payload_sent, self._payload_received)
 
     @abc.abstractmethod
     async def get_updates(self):
@@ -408,6 +435,13 @@ class PluginManagement:
         self.perf_count = 0
 
         for plugin in self.plugin_objs:
+            instance = self.plugin_objs[plugin]["object"]
+            if isinstance(instance, PluginBase) and instance.payload_metrics_supported:
+                instance.sample_payload(
+                    monotonic(),
+                    datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    self.AD.config.utility_delay.total_seconds() * 10,
+                )
             if hasattr(self.plugin_objs[plugin]["object"], "perf_data"):
                 p_data = await self.plugin_objs[plugin]["object"].perf_data()
                 await self.AD.state.set_state(

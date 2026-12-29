@@ -16,6 +16,37 @@ from tests.conftest import ConfiguredAppDaemonFunc
 @pytest.mark.ci
 @pytest.mark.functional
 @pytest.mark.asyncio(loop_scope="session")
+async def test_thread_timestamps_and_app_callback_counts_survive_reinitialization(
+    configured_appdaemon: ConfiguredAppDaemonFunc, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app_name = "hello_world"
+    async with configured_appdaemon(app_cfgs={app_name: {"module": "hello", "class": "HelloWorld"}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        await ad.state.add_entity("admin", "scheduler_callback.metrics_test", "active")
+        first = "2024-01-01T00:00:00+00:00"
+        second = "2024-01-01T00:00:01+00:00"
+        timestamps = iter([first, second])
+        monkeypatch.setattr(threads_module, "dt_to_str", lambda *args, **kwargs: next(timestamps))
+        app_id = ad.app_management.objects[app_name].id
+        await ad.threading.update_thread_info("async", "callback", app_name, "scheduler", "metrics_test", False, app_id=app_id)
+        assert await ad.threading.get_state("sensor.threads_max_busy") == 1
+        assert await ad.threading.get_state("sensor.threads_max_busy_time") == first
+        await ad.threading.update_thread_info("async", "idle", app_name, "scheduler", "metrics_test", False, app_id=app_id)
+        assert await ad.threading.get_state("sensor.threads_last_action_time") == second
+        assert await ad.threading.get_state("sensor.threads_max_busy_time") == first
+        entity = await ad.state.get_state("test", "admin", f"app.{app_name}", attribute="all")
+        assert entity["attributes"]["totalcallbacks"] == 1
+        assert entity["attributes"]["instancecallbacks"] == 1
+        await ad.app_management.stop_app(app_name, delete=True)
+        assert await ad.app_management.create_app_object(app_name) is not None
+        entity = await ad.state.get_state("test", "admin", f"app.{app_name}", attribute="all")
+        assert entity["attributes"]["totalcallbacks"] == 1
+        assert entity["attributes"]["instancecallbacks"] == 0
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("thread_id", ["thread-0", "async"])
 @pytest.mark.parametrize("duration", [1, 12], ids=["fast", "slow"])
 @pytest.mark.parametrize("app_lifecycle, expected_app_state", [

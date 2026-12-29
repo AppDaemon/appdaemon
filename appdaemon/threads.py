@@ -467,7 +467,7 @@ class Threading:
             if current_busy > max_busy:
                 await self.set_state("sensor.threads_max_busy", state=current_busy)
                 await self.set_state("sensor.threads_max_busy_time", state=now_str)
-                await self.set_state("sensor.threads_last_action_time", state=now_str)
+            await self.set_state("sensor.threads_last_action_time", state=now_str)
 
             if thread_id == "async":
                 await self.set_state(

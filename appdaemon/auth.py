@@ -413,6 +413,10 @@ class AuthManager:
                     "theme": PreferenceDefinition(str),
                     "language": PreferenceDefinition(str, ("auto", "en", "en-XA")),
                     "background-graphics": PreferenceDefinition(bool),
+                    **{
+                        f"metrics.{page}.collapsed": PreferenceDefinition(bool)
+                        for page in ("threads", "states", "callbacks", "scheduler", "apps", "plugins", "events", "services", "logs")
+                    },
                 }),
             ),
         }

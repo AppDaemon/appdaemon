@@ -174,6 +174,7 @@ async def test_runtime_inspection_and_guarded_manual_scheduler_dispatch(tmp_path
             result = await message(socket, "admin_invoke_scheduler", identity)
             assert result["data"] == {"outcome": "queued", "reason": ""}
             assert dispatcher.select_q.call_args.args[0]["function"] is callback
+            assert dispatcher.select_q.call_args.args[0]["kwargs"] == {"message": "fixture"}
             assert ad.sched.schedule[app][handle] is entry
             assert entry["timestamp"] == datetime(2030, 1, 1, 0, 1, tzinfo=UTC)
             assert entry["repeat"] is False
@@ -344,6 +345,38 @@ async def test_external_state_snapshots_updates_and_events_hide_app_arguments(tm
             assert "private-literal" not in repr(event)
             assert event["data"]["data"]["new_state"]["attributes"]["args"] == expected
             assert entity["attributes"]["args"]["credential"] == "resolved-secret"
+
+
+async def test_callback_arguments_are_redacted_for_stream_snapshots_and_subscriptions(tmp_path):
+    async with managed_server(tmp_path) as (auth, stream, client):
+        user = await auth.create_user("reader", "Reader")
+        group = await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability(group.id, "state.read")
+        await auth.add_user_to_group(user.id, group.id)
+        _, token = await auth.create_access_token(user.id, "reader", capabilities={"state.read"})
+        entity_id = "scheduler_callback.fixture"
+        entity = {"state": "active", "attributes": {"kwargs": {"message": "synthetic-credential"}}}
+        stream.AD.state.state = {"admin": {entity_id: entity}}
+        stream.AD.state.get_entity.return_value = stream.AD.state.state
+        expected = {"message": {"type": "string"}}
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            state = await message(socket, "get_state")
+            assert state["data"]["admin"][entity_id]["attributes"]["kwargs"] == expected
+            snapshot = await message(socket, "listen_state_feed", request_id="feed")
+            assert snapshot["data"]["state"]["admin"][entity_id]["attributes"]["kwargs"] == expected
+            stream.AD.state._state_feed.publish("upsert", "admin", entity_id=entity_id, value=entity)
+            update = await socket.receive_json(timeout=5)
+            assert update["data"]["value"]["attributes"]["kwargs"] == expected
+            assert (await message(socket, "listen_state", {"namespace": "admin", "entity_id": entity_id}))["response_success"]
+            await stream.process_event({
+                "namespace": "admin", "event_type": "state_changed",
+                "data": {"entity_id": entity_id, "old_state": entity, "new_state": entity},
+            })
+            event = await socket.receive_json(timeout=5)
+            assert event["data"]["data"]["new_state"]["attributes"]["kwargs"] == expected
+            assert all("synthetic-credential" not in repr(item) for item in (state, snapshot, update, event))
+        assert entity["attributes"]["kwargs"]["message"] == "synthetic-credential"
 
 
 async def test_app_inspection_requires_managed_administrator_for_configuration(tmp_path):

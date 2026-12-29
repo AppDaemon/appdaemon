@@ -33,6 +33,52 @@ def test_external_live_change_removes_arguments(kind):
     assert "resolved-secret" in repr(value)
 
 
+@pytest.mark.parametrize("domain", ["scheduler_callback", "state_callback", "event_callback", "log_callback"])
+def test_callback_argument_values_are_redacted_from_external_representations(domain):
+    entity_id = f"{domain}.fixture"
+    arguments = {"message": "synthetic-credential", "config": {"nested": "synthetic-credential"}, "retry": 3}
+    entity = {"state": "active", "attributes": {"kwargs": arguments}}
+    namespace = {entity_id: entity}
+    event = {"namespace": "admin", "event_type": "state_changed", "data": {"entity_id": entity_id, "new_state": entity}}
+    results = [
+        external_state(entity, "admin", entity_id),
+        external_state(namespace, "admin")[entity_id],
+        external_state({"admin": namespace})["admin"][entity_id],
+        external_change({"namespace": "admin", "kind": "upsert", "entity_id": entity_id, "value": entity})["value"],
+        external_change({"namespace": "admin", "kind": "namespace", "value": namespace})["value"][entity_id],
+        external_event(event)["data"]["new_state"],
+    ]
+    for result in results:
+        assert result["attributes"]["kwargs"] == {
+            "message": {"type": "string"}, "config": {"type": "object"}, "retry": {"type": "number"}
+        }
+        assert "synthetic-credential" not in repr(result)
+    assert entity["attributes"]["kwargs"] == arguments
+    assert external_state(entity, "admin", "sensor.fixture") is entity
+
+
+@pytest.mark.asyncio
+async def test_rest_callback_arguments_are_redacted():
+    entity_id = "scheduler_callback.fixture"
+    entity = {"state": "active", "attributes": {"kwargs": {"message": "synthetic-credential"}}}
+    state = State.__new__(State)
+    state.state = {"admin": {entity_id: entity}}
+    http = HTTP.__new__(HTTP)
+    http.AD = SimpleNamespace(state=state, apps_enabled=False)
+    http.logger = MagicMock()
+    http.is_authorized = AsyncMock(return_value=True)
+    request = MagicMock()
+    request.get.return_value = False
+    request.match_info = {"namespace": "admin", "entity": entity_id}
+    with patch("appdaemon.http._authorize_request", new_callable=AsyncMock):
+        for endpoint in (http.get_state, http.get_namespace, http.get_entity):
+            response = await endpoint(request)
+            assert response.status == 200
+            assert "synthetic-credential" not in response.text
+            assert '"message": {"type": "string"}' in response.text
+    assert entity["attributes"]["kwargs"]["message"] == "synthetic-credential"
+
+
 @pytest.mark.parametrize(
     "event_type,data",
     [

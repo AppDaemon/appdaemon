@@ -102,7 +102,7 @@ def test_reference_extension_real_appdaemon_enabled_disabled_and_removed(tmp_pat
         config_dir = tmp_path / config_name
         _write_config(config_dir, port, enabled)
         process = subprocess.Popen(
-            [*command(with_wheel), "appdaemon", "-c", str(config_dir)],
+            [*command(with_wheel), "python", "-m", "appdaemon", "-c", str(config_dir)],
             cwd=tmp_path,
             env=os.environ.copy(),
             stdout=subprocess.DEVNULL,

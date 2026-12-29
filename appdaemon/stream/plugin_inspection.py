@@ -1,6 +1,7 @@
 """Allowlisted, read-only plugin inventory."""
 
 import asyncio
+import math
 from typing import Any
 
 from appdaemon.plugin_management import PluginBase
@@ -11,6 +12,19 @@ from appdaemon.utils.file import read_config_file
 def _counter(plugin: PluginBase, field: str) -> int | None:
     value = getattr(plugin, field, None)
     return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+
+def _payload_sample(plugin: PluginBase) -> dict[str, Any] | None:
+    sample = getattr(plugin, "payload_sample", None)
+    if not isinstance(sample, dict):
+        return None
+    fields = ("sent_per_second", "received_per_second", "interval_seconds")
+    if not all(type(sample.get(key)) in (int, float) and math.isfinite(sample[key]) and sample[key] >= 0 for key in fields):
+        return None
+    timestamp = _plain_string(sample.get("sampled_at"))
+    if timestamp is None or sample["interval_seconds"] <= 0:
+        return None
+    return {**{key: sample[key] for key in fields}, "sampled_at": timestamp}
 
 
 async def inventory(ad) -> list[dict[str, Any]]:
@@ -78,5 +92,9 @@ async def inventory(ad) -> list[dict[str, Any]]:
             "started": started,
             "requests_sent": requests_sent,
             "updates_received": updates_received,
+            "payload_sample": _payload_sample(plugin) if plugin is not None and plugin_type in {
+                ("appdaemon.plugins.hass.hassplugin", "HassPlugin"),
+                ("appdaemon.plugins.mqtt.mqttplugin", "MqttPlugin"),
+            } else None,
         })
     return result

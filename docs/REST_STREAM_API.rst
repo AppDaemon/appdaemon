@@ -135,6 +135,15 @@ includes, unavailable files, or ambiguous app identities are omitted; other
 configuration arguments are never copied. External ``app_created`` and
 ``app_edited`` events retain only the application name. Legacy and managed
 clients receive this same projection; internal app arguments are unchanged.
+For scheduler, state, event and log callback entities, ``attributes.kwargs``
+contains argument names mapped to type metadata such as
+``{"message": {"type": "string"}}``. Values and nested contents are never
+sent, regardless of parameter name. This security correction also applies to
+REST, snapshots and live events for legacy clients: consumers that previously
+read callback argument values must handle the redacted structure. Registered
+arguments remain unchanged internally, including for manual scheduler runs.
+Managed streams advertise ``admin_callback_args_redacted_v1`` when this
+projection is available.
 The security restriction applies to all clients without an unsanitized
 fallback. Stream protocol version 1 is retained to preserve the existing
 message structure; additive inspection operations use feature negotiation.
@@ -159,8 +168,10 @@ Interactive managed sessions may use ``self.preferences.get`` and
 take a ``preferences`` object. The account ID is derived from the authenticated
 session; requests cannot supply or select another account. Core reserves and
 registers ``admin`` with ``theme`` (string), ``language`` (``auto``, ``en``
-or ``en-XA``), and ``background-graphics`` (boolean). Other namespaces and
-keys must be registered by their owning extension. Unknown namespaces, unknown
+or ``en-XA``), and ``background-graphics`` (boolean).
+``metrics.<page>.collapsed`` (boolean) is also supported for the threads,
+states, callbacks, scheduler, apps, plugins, events, services and logs pages.
+Other namespaces and keys must be registered by their owning extension. Unknown namespaces, unknown
 keys and values that do not match their definitions are rejected. Values must
 also be JSON-serializable and fit within the per-value limit. Unregistered
 stored keys are ignored rather than deleted.
@@ -196,6 +207,16 @@ has been reported to the plugin manager; null means it has not been reported.
 The nullable ``requests_sent`` and ``updates_received`` counters are reported
 by the current built-in HASS or MQTT plugin instance and may not count every
 interaction.
+``payload_sample`` is null until a supported instance has been sampled; otherwise
+it contains ``sent_per_second``, ``received_per_second``, ``sampled_at`` and
+``interval_seconds``. Rates use the actual elapsed monotonic time between samples
+on the existing ten-utility-cycle cadence and reset with the plugin instance.
+They measure application payload bytes, not network bandwidth. HASS counts UTF-8
+WebSocket text, POST bodies for requests receiving a response, and decoded HTTP
+response bodies consumed by the plugin. Unread error and unsupported HTTP bodies
+are excluded. MQTT counts accepted publish payloads and received message payloads,
+including configured birth and shutdown publishes; it excludes protocol traffic,
+topics and broker-generated will messages. Custom plugins report null.
 The inventory is a snapshot and does not provide connection history, retry
 counts or errors. This additive operation leaves stream protocol version 1 and
 existing legacy streams unchanged.

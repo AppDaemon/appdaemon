@@ -16,6 +16,7 @@ from ...models.config.plugin import MQTTConfig
 
 
 class MqttPlugin(PluginBase):
+    payload_metrics_supported = True
     config: MQTTConfig
     initialized: bool
     mqtt_connected: bool
@@ -85,12 +86,14 @@ class MqttPlugin(PluginBase):
             for topic in client_topics:
                 self.mqtt_unsubscribe(topic)
 
-            self.mqtt_client.publish(
+            result = self.mqtt_client.publish(
                 self.config.will_topic,
                 self.config.shutdown_payload,
                 self.config.client_qos,
                 retain=self.config.will_retain,
             )
+            if result[0] == 0:
+                self.record_payload(sent=self.payload_size(self.config.shutdown_payload))
             self.mqtt_client.disconnect()  # disconnect cleanly
 
         self.mqtt_client.loop_stop()
@@ -100,12 +103,14 @@ class MqttPlugin(PluginBase):
             err_msg = ""
             # means connection was successful
             if rc == 0:
-                self.mqtt_client.publish(
+                result = self.mqtt_client.publish(
                     self.config.birth_topic,
                     self.config.birth_payload,
                     self.config.client_qos,
                     retain=self.config.birth_retain,
                 )
+                if result[0] == 0:
+                    self.record_payload(sent=self.payload_size(self.config.birth_payload))
 
                 self.logger.info(
                     "Connected to MQTT broker at URL %s:%s with paho-mqtt",
@@ -183,7 +188,8 @@ class MqttPlugin(PluginBase):
 
     def mqtt_on_message(self, client, userdata, msg):
         try:
-            self.update_perf(updates_recv=1, bytes_recv=utils.get_object_size(msg))
+            self.update_perf(updates_recv=1, bytes_recv=len(msg.payload))
+            self.record_payload(received=len(msg.payload))
             self.logger.debug("Message Received: Topic = %s, Payload = %s", msg.topic, msg.payload)
             topic = msg.topic
             payload = msg.payload
@@ -217,6 +223,14 @@ class MqttPlugin(PluginBase):
         except Exception as e:
             self.logger.critical(f"There was an error while processing MQTT message: {type(e)} {e}")
             self.logger.error(f"There was an error while processing MQTT message, with Traceback: {traceback.format_exc()}")
+
+    @staticmethod
+    def payload_size(payload):
+        if payload is None:
+            return 0
+        if isinstance(payload, (str, int, float)):
+            return len(str(payload).encode("utf-8"))
+        return len(payload)
 
     def mqtt_subscribe(self, topic, qos):
         self.logger.debug("Subscribing to Topic: %s, with Qos %s", topic, qos)
@@ -298,6 +312,7 @@ class MqttPlugin(PluginBase):
                     result = await utils.run_in_executor(self, self.mqtt_client.publish, topic, payload, qos, retain)
 
                     if result[0] == 0:
+                        self.record_payload(sent=self.payload_size(payload))
                         self.logger.debug(
                             "Publishing Payload %s to Topic %s Successful",
                             payload,

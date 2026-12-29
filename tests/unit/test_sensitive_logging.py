@@ -6,9 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from aiohttp import ClientResponseError, ServerDisconnectedError
+from aiohttp import ClientResponseError, ServerDisconnectedError, WSMessage, WSMsgType
+from appdaemon.plugin_management import PluginBase
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.threads import Threading
+from appdaemon.utils.functools import convert_json
 from yarl import URL
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit]
@@ -21,6 +23,7 @@ def warnings_and_errors(caplog):
 def hass_plugin():
     plugin = object.__new__(HassPlugin)
     plugin.AD = MagicMock()
+    PluginBase.__init__(plugin, plugin.AD, "hass", SimpleNamespace())
     plugin.AD.loop = asyncio.get_running_loop()
     plugin.AD.config.suppress_log_messages = False
     plugin.logger = logging.getLogger("test.sensitive.hass")
@@ -36,6 +39,60 @@ def hass_plugin():
     plugin._silent_results = {}
     plugin._request_context = {}
     return plugin
+
+
+@pytest.mark.asyncio
+async def test_hass_counts_utf8_websocket_payload_and_handles_unknown_http_length():
+    plugin = hass_plugin()
+    plugin.bytes_sent = plugin.bytes_recv = plugin.requests_sent = plugin.updates_recv = 0
+    plugin.update_perf = PluginBase.update_perf.__get__(plugin)
+    plugin.process_websocket_json = AsyncMock()
+    payload = '{"value":"é"}'
+    await plugin.match_ws_msg(WSMessage(WSMsgType.TEXT, payload, ""))
+    await asyncio.sleep(0)
+    assert plugin.bytes_recv == len(payload.encode("utf-8"))
+    assert plugin.updates_recv == 1
+
+    response = MagicMock()
+    response.content_length = None
+    response.content_type = "application/json"
+    response.read = AsyncMock(return_value=b'{"ok":true}')
+    response.json = AsyncMock(return_value={"ok": True})
+    plugin.session.get.return_value.__aenter__.return_value = response
+    assert await plugin.http_method("get", "/api/test") == {"ok": True}
+    assert plugin.updates_recv == 2
+    assert plugin.bytes_recv == len(payload.encode("utf-8"))
+    assert plugin._payload_received == len(payload.encode("utf-8")) + len(b'{"ok":true}')
+    await plugin.websocket_send_json(type="auth", access_token="synthetic")
+    assert plugin._payload_sent == len(convert_json({"type": "auth", "access_token": "synthetic"}).encode("utf-8"))
+    plugin.session.post.return_value.__aenter__.return_value = response
+    assert await plugin.http_method("post", "/api/test", value="é") == {"ok": True}
+    assert plugin._payload_sent == (
+        len(convert_json({"type": "auth", "access_token": "synthetic"}).encode("utf-8"))
+        + len(convert_json({"value": "é"}).encode("utf-8"))
+    )
+    assert plugin._payload_received == len(payload.encode("utf-8")) + 2 * len(b'{"ok":true}')
+
+
+@pytest.mark.asyncio
+async def test_hass_post_measures_the_exact_serialized_payload():
+    plugin = hass_plugin()
+    response = MagicMock()
+    response.content_length = 0
+    response.content_type = "text/plain"
+    response.read = AsyncMock(return_value=b"")
+    response.text = AsyncMock(return_value="")
+    plugin.session.post.return_value.__aenter__.return_value = response
+    value = MagicMock()
+    value.__str__.side_effect = ["é", "different"]
+    await plugin.http_method("post", "/api/test", value=value)
+    body = plugin.session.post.call_args.kwargs["data"]
+    writer = SimpleNamespace(write=AsyncMock())
+    await body.write(writer)
+    sent = writer.write.await_args.args[0]
+    assert sent == b'{"value": "\\u00e9"}'
+    assert plugin._payload_sent == len(sent)
+    assert value.__str__.call_count == 1
 
 
 @pytest.mark.asyncio
