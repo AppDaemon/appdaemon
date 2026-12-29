@@ -77,7 +77,8 @@ class TestStateCallback:
     """
 
     app_name: str = "state_test_app"
-    timeout: float = 0.6
+    timeout: float = 5.0
+    negative_observation_time: float = 0.6
 
     async def _run_callback_test(
         self,
@@ -103,14 +104,16 @@ class TestStateCallback:
             match ad.app_management.objects.get(self.app_name):
                 case ManagedObject(object=app_obj):
                     execute_event = cast(asyncio.Event, app_obj.execute_event)
-                    wait_coro = asyncio.wait_for(execute_event.wait(), timeout=self.timeout)
+                    if "state_kwargs" in app_args:
+                        change_completed = cast(asyncio.Event, app_obj.change_completed)
+                        await asyncio.wait_for(change_completed.wait(), timeout=self.timeout)
                     if sign:
-                        await wait_coro
+                        await asyncio.wait_for(execute_event.wait(), timeout=self.timeout)
                         logger.debug("Callback execute event was set")
                     else:
                         # We expect the timeout because the new state filter doesn't match
                         with pytest.raises(asyncio.TimeoutError):
-                            await wait_coro
+                            await asyncio.wait_for(execute_event.wait(), timeout=self.negative_observation_time)
                         logger.debug("Callback execute event was not set")
                 case _:
                     raise ValueError("App object not found in app management")
@@ -223,6 +226,23 @@ class TestStateCallback:
         if sign:
             result = StateTestResult.from_caplog(caplog)
             logger.info(format_timedelta(result.change_callback_delay))
+
+    @pytest.mark.parametrize("sign", [True, False])
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_delayed_state_change_is_observed(
+        self, configured_appdaemon: ConfiguredAppDaemonFunc, sign: bool
+    ) -> None:
+        new_state = str(uuid.uuid4())
+        caplog = await self._run_callback_test(
+            configured_appdaemon,
+            {
+                "delay": 0.8,
+                "listen_kwargs": {"new": new_state if sign else str(uuid.uuid4())},
+                "state_kwargs": {"state": new_state},
+            },
+            sign,
+        )
+        assert any(record.msg == "Changing state of %s with kwargs: %s" for record in caplog.records)
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_immediate_callback(self, configured_appdaemon: ConfiguredAppDaemonFunc) -> None:

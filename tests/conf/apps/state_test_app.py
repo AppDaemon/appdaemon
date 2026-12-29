@@ -17,11 +17,13 @@ class StateTestApp(ADAPI):
     """
 
     execute_event: asyncio.Event
+    change_completed: asyncio.Event
 
     def initialize(self):
         self.set_log_level("DEBUG")
         self.set_namespace("test", persist=False)
         self.execute_event = asyncio.Event()
+        self.change_completed = asyncio.Event()
         self.add_entity(TEST_ENTITY, state="initialized")
         self.listen_state(self.state_callback, TEST_ENTITY, **self.listen_kwargs)
         if "state_kwargs" in self.args:
@@ -44,7 +46,9 @@ class StateTestApp(ADAPI):
         self.logger.info("Changing state of %s with kwargs: %s", TEST_ENTITY, kwargs)
         full_state = self.get_state(TEST_ENTITY, attribute="all")
         self.logger.info("Current state of %s: %s", TEST_ENTITY, full_state)
-        self.set_state(TEST_ENTITY, **kwargs)
+        result = self.set_state(TEST_ENTITY, **kwargs)
+        assert isinstance(result, dict), "State change did not complete"
+        self.AD.loop.call_soon_threadsafe(self.change_completed.set)
 
     def state_callback(self, entity: str, attribute: str, old: Any, new: Any, **kwargs: Any) -> None:
         assert isinstance(entity, str), "Entity should be a string"
@@ -58,7 +62,7 @@ class StateTestApp(ADAPI):
 
         self.log(f"New state for {entity}: {new_state}")
         self.logger.info("State callback executed successfully")
-        self.execute_event.set()
+        self.AD.loop.call_soon_threadsafe(self.execute_event.set)
 
 
 class TestImmediate(ADAPI):
