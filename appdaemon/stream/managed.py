@@ -445,7 +445,11 @@ class ManagedRequestHandler(RequestHandler):
         if len(self._state_feeds) >= 16:
             raise RequestHandlerException("state feed subscription limit reached")
         handle = uuid.uuid4().hex
+        from appdaemon.stream.app_inspection import safe_legacy_app_identities
+        from appdaemon.stream.state_security import external_state
+        identities = await safe_legacy_app_identities(self.AD)
         subscription, snapshot = self.AD.state._state_feed.subscribe(self.AD.state.state, self._invalidate)
+        snapshot["state"] = external_state(snapshot["state"], identities=identities)
         self._state_feeds[handle] = (subscription, None)
         return {"handle": handle, **snapshot}
 
@@ -507,9 +511,17 @@ class ManagedRequestHandler(RequestHandler):
             task.add_done_callback(self._delivery_finished)
 
     async def _deliver_state_feed(self, handle, subscription, request_id):
+        from appdaemon.stream.app_inspection import safe_legacy_app_identities
+        from appdaemon.stream.state_security import external_change, has_state_arguments
         try:
             while True:
                 change = await subscription.get()
+                needs_identity = change.get("namespace") == "admin" and (
+                    change.get("kind") == "namespace"
+                    or (change.get("kind") == "upsert" and has_state_arguments(change.get("value")))
+                )
+                identities = await safe_legacy_app_identities(self.AD) if needs_identity else {}
+                change = external_change(change, identities)
                 await self.stream.sendclient(
                     {"response_type": "state_feed_update", "response_id": request_id,
                      "data": {"handle": handle, **change}},
@@ -671,6 +683,7 @@ class ManagedRequestHandler(RequestHandler):
                     "ui_contributions", "auth_management_uuid_v1", "ordered_state_feed_v1",
                     "admin_mutations_v1", "admin_services_v1", "log_sources_v1",
                     "structured_logs_v1", "admin_runtime_inspection_v1", "admin_scheduler_clock_v1",
+                    "admin_app_args_redacted_v1", "admin_apps_inspection_v1",
                 ],
                 "auth": identity,
             }

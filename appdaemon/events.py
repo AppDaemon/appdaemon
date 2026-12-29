@@ -428,7 +428,8 @@ class Events:
 
         """
 
-        self.logger.debug("process_event_callbacks() %s %s", namespace, data)
+        from appdaemon.stream.state_security import external_event
+        self.logger.debug("process_event_callbacks() %s %s", namespace, external_event({**data, "namespace": namespace}))
 
         removes = []
         async with self.AD.callbacks.callbacks_lock:

@@ -35,6 +35,7 @@ from appdaemon.stream.socketio_handler import SocketIOHandler
 from appdaemon.stream.sockjs_handler import SockJSHandler
 from appdaemon.stream.ws_handler import WSHandler
 from appdaemon.stream.auth_management import ManagementError, SELF_OPERATIONS, audit_denial, execute as execute_auth_management
+from appdaemon.stream.state_security import external_event, external_state, has_state_arguments
 
 
 STREAM_PROTOCOL_VERSION = 1
@@ -50,6 +51,8 @@ STREAM_POLICIES = {
     "get_log_sources": LOGS_READ,
     "get_log_file": LOGS_READ,
     "admin_runtime_inspection": STATE_READ,
+    "admin_app_inventory": STATE_READ,
+    "admin_app_configuration": ADMINISTRATOR,
     "admin_scheduler_clock": STATE_READ,
     "admin_invoke_scheduler": SCHEDULER_INVOKE,
     "admin_invoke_callback": CALLBACK_INVOKE,
@@ -219,6 +222,16 @@ class RequestHandler:
             except SQLAlchemyError as error:
                 self.logger.error("Stream event authorization failed: %s", type(error).__name__)
                 return
+        from appdaemon.stream.app_inspection import safe_legacy_app_identities
+        payload = data.get("data")
+        needs_identity = (
+            data.get("namespace") == "admin"
+            and data.get("event_type") in {"state_changed", "__AD_ENTITY_ADDED"}
+            and isinstance(payload, dict)
+            and any(has_state_arguments(payload.get(key)) for key in ("old_state", "new_state", "state"))
+        )
+        identities = await safe_legacy_app_identities(self.AD) if needs_identity else {}
+        data = external_event(data, identities)
         # Sends yield to cancellation, disconnect, and registration of reused handles.
         if data["event_type"] == "state_changed":
             for handle, sub in list(self.subscriptions["state"].items()):
@@ -351,6 +364,7 @@ class RequestHandler:
                 legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] not in {
                     "auth_manage", "admin_mutation_targets", "admin_set_state", "admin_remove_state", "admin_fire_event",
                     "admin_event_targets", "admin_runtime_inspection", "admin_scheduler_clock", "admin_invoke_scheduler", "admin_invoke_callback",
+                    "admin_app_inventory", "admin_app_configuration",
                 },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
@@ -407,6 +421,26 @@ class RequestHandler:
             raise MutationError("invalid_argument", "Runtime inspection takes no arguments.")
         from appdaemon.stream.runtime_inspection import snapshot
         return await snapshot(self.AD)
+
+    async def admin_app_inventory(self, data, request_id):
+        if data != {}:
+            raise MutationError("invalid_argument", "Application inventory takes no arguments.")
+        from appdaemon.stream.app_inspection import inventory
+        try:
+            return await inventory(self.AD)
+        except Exception as error:
+            self.logger.error("Application inventory failed: %s", type(error).__name__)
+            raise MutationError("unavailable", "Application inventory is unavailable.") from None
+
+    async def admin_app_configuration(self, data, request_id):
+        from appdaemon.stream.app_inspection import configuration
+        try:
+            return await configuration(self.AD, data)
+        except MutationError:
+            raise
+        except Exception as error:
+            self.logger.error("Application configuration inspection failed: %s", type(error).__name__)
+            raise MutationError("unavailable", "Application configuration is unavailable.") from None
 
     async def admin_scheduler_clock(self, data, request_id):
         if data != {}:
@@ -737,7 +771,9 @@ class RequestHandler:
         if entity_id is not None and namespace is None:
             raise RequestHandlerException("entity_id cannot be set without namespace")
 
-        return self.AD.state.get_entity(namespace, entity_id, self.client_name)
+        from appdaemon.stream.app_inspection import safe_legacy_app_identities
+        identities = await safe_legacy_app_identities(self.AD) if namespace in (None, "admin") else {}
+        return external_state(self.AD.state.get_entity(namespace, entity_id, self.client_name), namespace, entity_id, identities)
 
     async def listen_state(self, data, request_id):
         if not self.authed:

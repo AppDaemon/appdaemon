@@ -672,7 +672,10 @@ class HTTP:
             namespace = request.match_info.get("namespace")
 
             self.logger.debug("get_state() called, ns=%s, entity=%s", namespace, entity_id)
-            state = self.AD.state.get_entity(namespace, entity_id)
+            from appdaemon.stream.app_inspection import safe_legacy_app_identities
+            from appdaemon.stream.state_security import external_state
+            identities = await safe_legacy_app_identities(self.AD) if namespace == "admin" else {}
+            state = external_state(self.AD.state.get_entity(namespace, entity_id), namespace, entity_id, identities)
 
             self.logger.debug("result = %s", state)
 
@@ -693,7 +696,10 @@ class HTTP:
             namespace = request.match_info.get("namespace")
 
             self.logger.debug("get_namespace() called, ns=%s", namespace)
-            state = self.AD.state.get_entity(namespace)
+            from appdaemon.stream.app_inspection import safe_legacy_app_identities
+            from appdaemon.stream.state_security import external_state
+            identities = await safe_legacy_app_identities(self.AD) if namespace == "admin" else {}
+            state = external_state(self.AD.state.get_entity(namespace), namespace, identities=identities)
 
             self.logger.debug("result = %s", state)
 
@@ -770,7 +776,9 @@ class HTTP:
     async def get_state(self, request):
         try:
             self.logger.debug("get_state() called")
-            state = self.AD.state.get_entity()
+            from appdaemon.stream.app_inspection import safe_legacy_app_identities
+            from appdaemon.stream.state_security import external_state
+            state = external_state(self.AD.state.get_entity(), identities=await safe_legacy_app_identities(self.AD))
 
             if state is None:
                 self.get_response(request, 404, "State Not Found")

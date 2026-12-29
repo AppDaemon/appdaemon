@@ -123,6 +123,34 @@ The optional ``data.features`` array advertises additive operations. Older
 servers omit it. ``ui_contributions`` advertises ``get_ui_contributions``;
 the stream protocol version remains 1.
 
+Application configuration protection and inspection
+---------------------------------------------------
+
+``admin_app_args_redacted_v1`` indicates that external state snapshots,
+``get_state``, REST state responses and live state events replace
+``attributes.args`` on ``admin`` entities with a safe object. For known apps,
+it contains at most the literal ``class`` and ``module`` values read without
+resolving file references. Values sourced from secrets, environment variables,
+includes, unavailable files, or ambiguous app identities are omitted; other
+configuration arguments are never copied. External ``app_created`` and
+``app_edited`` events retain only the application name. Legacy and managed
+clients receive this same projection; internal app arguments are unchanged.
+The security restriction applies to all clients without an unsanitized
+fallback. Stream protocol version 1 is retained to preserve the existing
+message structure; additive inspection operations use feature negotiation.
+
+Managed servers advertising ``admin_apps_inspection_v1`` support
+``admin_app_inventory`` with empty data, requiring ``state.read``. It lists
+known configured applications and available runtime and path metadata.
+``admin_app_configuration`` takes ``{"app": "<name>"}`` and requires a
+currently authorized managed administrator. It returns unresolved file
+configuration and ``loaded_comparison`` (``matches``, ``different``,
+``unknown`` or ``unavailable``); loaded values are never returned. Secret,
+environment and include references are not expanded. Configuration without
+reliable file provenance is unavailable, rather than falling back to resolved
+arguments. Clients should renegotiate both features on reconnect and must not
+fall back to unprotected feeds on older servers.
+
 get_log_sources
 ---------------
 

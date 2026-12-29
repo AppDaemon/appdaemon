@@ -288,6 +288,137 @@ async def test_ordered_state_feed_authorization_delivery_and_cleanup(tmp_path):
                 await asyncio.sleep(0)
 
 
+async def test_external_state_snapshots_updates_and_events_hide_app_arguments(tmp_path):
+    from types import SimpleNamespace
+
+    from appdaemon.models.config import AppConfig
+
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        user_id = (await auth.get_user("reader"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        await auth.add_user_to_group(user_id, group_id)
+        _, token = await auth.create_access_token(user_id, "reader", capabilities={"state.read"})
+        path = tmp_path / "apps.yaml"
+        path.write_text("fixture:\n  module: hello\n  class: Hello\n  credential: !secret fixture_secret\n  literal: private-literal\n")
+        cfg = AppConfig.model_validate({
+            "name": "fixture", "module": "hello", "class": "Hello", "config_path": path,
+            "credential": "resolved-secret", "literal": "private-literal",
+        })
+        stream.AD.apps_enabled = True
+        stream.AD.app_management = SimpleNamespace(
+            app_config=SimpleNamespace(root={"fixture": cfg}),
+            dependency_manager=SimpleNamespace(app_config_files={path}),
+            logger=logging.getLogger(__name__),
+        )
+        entity = {"state": "idle", "attributes": {"args": cfg.args, "instancecallbacks": 1}}
+        expected = {"module": "hello", "class": "Hello"}
+        stream.AD.state.state = {"admin": {"app.fixture": entity}}
+        stream.AD.state.get_entity.return_value = stream.AD.state.state
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "reader", "token": token})
+            state = await message(socket, "get_state")
+            assert "resolved-secret" not in repr(state)
+            assert "private-literal" not in repr(state)
+            assert state["data"]["admin"]["app.fixture"]["attributes"]["args"] == expected
+            snapshot = await message(socket, "listen_state_feed", request_id="feed")
+            assert "resolved-secret" not in repr(snapshot)
+            assert "private-literal" not in repr(snapshot)
+            assert snapshot["data"]["state"]["admin"]["app.fixture"]["attributes"]["args"] == expected
+            assert snapshot["data"]["state"]["admin"]["app.fixture"]["attributes"]["instancecallbacks"] == 1
+            stream.AD.state._state_feed.publish("upsert", "admin", entity_id="app.fixture", value=entity)
+            update = await socket.receive_json(timeout=5)
+            assert update["response_type"] == "state_feed_update"
+            assert "resolved-secret" not in repr(update)
+            assert "private-literal" not in repr(update)
+            assert update["data"]["value"]["attributes"]["args"] == expected
+            assert (await message(socket, "listen_state", {"namespace": "admin", "entity_id": "app.fixture"}))["response_success"]
+            await stream.process_event({
+                "namespace": "admin", "event_type": "state_changed",
+                "data": {"entity_id": "app.fixture", "old_state": entity, "new_state": entity},
+            })
+            event = await socket.receive_json(timeout=5)
+            assert "resolved-secret" not in repr(event)
+            assert "private-literal" not in repr(event)
+            assert event["data"]["data"]["new_state"]["attributes"]["args"] == expected
+            assert entity["attributes"]["args"]["credential"] == "resolved-secret"
+
+
+async def test_app_inspection_requires_managed_administrator_for_configuration(tmp_path):
+    from types import SimpleNamespace
+
+    from appdaemon.models.config import AppConfig
+
+    async with managed_server(tmp_path, legacy=True) as (auth, stream, client):
+        path = tmp_path / "apps.yaml"
+        path.write_text("fixture:\n  module: hello\n  class: Hello\n  secret: !secret fixture_secret\n")
+        cfg = AppConfig.model_validate({
+            "name": "fixture", "module": "hello", "class": "Hello",
+            "config_path": path, "secret": "resolved-secret",
+        })
+        stream.AD.apps_enabled = True
+        stream.AD.config_dir = tmp_path
+        stream.AD.app_dir = tmp_path / "apps"
+        stream.AD.app_management = SimpleNamespace(
+            app_config=SimpleNamespace(root={"fixture": cfg}), objects={}, logger=logging.getLogger(__name__),
+        )
+        await auth.bootstrap_administrator("user", "a long test password")
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability((await auth.get_group("readers"))["id"], "state.read")
+        reader_id = (await auth.get_user("reader"))["id"]
+        await auth.add_user_to_group(reader_id, (await auth.get_group("readers"))["id"])
+        _, token = await auth.create_access_token(reader_id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "reader", "token": token})
+            assert "admin_apps_inspection_v1" in hello["data"]["features"]
+            result = await message(socket, "admin_app_inventory")
+            assert result["response_success"] and result["data"][0]["name"] == "fixture"
+            assert "fixture_secret" not in repr(result) and "resolved-secret" not in repr(result)
+            denied = await message(socket, "admin_app_configuration", {"app": "fixture"})
+            assert not denied["response_success"] and denied["error_code"] == "forbidden"
+        async with client.ws_connect("/stream") as socket:
+            assert (await message(socket, "hello", {"client_name": "legacy", "password": "legacy-secret"}))["response_success"]
+            denied = await message(socket, "admin_app_configuration", {"app": "fixture"})
+            assert not denied["response_success"] and denied["error_code"] == "forbidden"
+        await http_login(client)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "administrator"}))["response_success"]
+            result = await message(socket, "admin_app_configuration", {"app": "fixture"})
+            assert result["response_success"]
+            assert result["data"]["configuration"]["secret"] == "!secret fixture_secret"
+            assert "resolved-secret" not in repr(result)
+
+
+async def test_app_configuration_not_delivered_after_session_revocation(tmp_path, monkeypatch):
+    from appdaemon.stream import app_inspection
+
+    async with managed_server(tmp_path) as (auth, _stream, client):
+        await auth.bootstrap_administrator("user", "a long test password")
+        cookie = await http_login(client)
+        context = await auth.validate_session(cookie)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def delayed_configuration(_ad, _data):
+            started.set()
+            await release.wait()
+            return {"configuration": {"literal": "private-literal"}, "loaded_comparison": "unavailable"}
+
+        monkeypatch.setattr(app_inspection, "configuration", delayed_configuration)
+        async with client.ws_connect("/stream", headers={"Origin": origin(client)}) as socket:
+            assert (await message(socket, "hello", {"client_name": "administrator"}))["response_success"]
+            await socket.send_json({"request_type": "admin_app_configuration", "request_id": "config", "data": {"app": "fixture"}})
+            await asyncio.wait_for(started.wait(), timeout=5)
+            await auth.revoke_session(context.credential_id)
+            release.set()
+            result = await socket.receive(timeout=5)
+            assert result.type == web.WSMsgType.CLOSE
+            assert "private-literal" not in repr(result.data)
+
+
 async def test_ordered_state_feed_overflow_closes_connection(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         await auth.create_user("reader", "Reader")

@@ -466,7 +466,8 @@ class State:
     async def process_state_callbacks(self, namespace, state):
         data = state["data"]
         entity_id = data["entity_id"]
-        self.logger.debug(data)
+        from appdaemon.stream.state_security import external_event
+        self.logger.debug(external_event({**state, "namespace": namespace, "event_type": "state_changed"})["data"])
         device, entity = entity_id.split(".")
 
         # Process state callbacks
@@ -717,7 +718,8 @@ class State:
         _replace_empty: bool = False,
         **kwargs
     ):  # fmt: skip
-        self.logger.debug(f"parse_state: {entity}, {kwargs}")
+        from appdaemon.stream.state_security import external_state_arguments
+        self.logger.debug("parse_state: %s, %s", entity, external_state_arguments(namespace, kwargs))
 
         if entity in self.state[namespace]:
             new_state: dict[str, Any] = deepcopy(self.state[namespace][entity])
@@ -852,7 +854,8 @@ class State:
             attributes:
             replace:
         """
-        self.logger.debug("set_state(): %s, %s", entity, kwargs)
+        from appdaemon.stream.state_security import external_entity, external_state_arguments
+        self.logger.debug("set_state(): %s, %s", entity, external_state_arguments(namespace, kwargs))
         if entity in self.state[namespace]:
             old_state = deepcopy(self.state[namespace][entity])
         else:
@@ -862,8 +865,8 @@ class State:
         )
         now = await self.AD.sched.get_now()
         new_state["last_changed"] = dt_to_str(now, self.AD.tz, round=True)
-        self.logger.debug("Old state: %s", old_state)
-        self.logger.debug("New state: %s", new_state)
+        self.logger.debug("Old state: %s", external_entity(namespace, old_state))
+        self.logger.debug("New state: %s", external_entity(namespace, new_state))
 
         # Fire the plugin's state update if it has one
 
