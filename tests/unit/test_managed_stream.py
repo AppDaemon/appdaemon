@@ -392,6 +392,92 @@ async def test_app_inspection_requires_managed_administrator_for_configuration(t
             assert "resolved-secret" not in repr(result)
 
 
+async def test_plugin_inventory_authorization_and_safe_runtime_status(tmp_path):
+    from appdaemon.models.config.plugin import PluginConfig
+    from appdaemon.plugins.hass.hassplugin import HassPlugin
+    from appdaemon.plugins.mqtt.mqttplugin import MqttPlugin
+
+    async with managed_server(tmp_path, legacy=True) as (auth, stream, client):
+        manager = stream.AD.plugins
+        config_path = tmp_path / "appdaemon.yaml"
+        config_path.write_text(
+            "appdaemon:\n"
+            "  plugins:\n"
+            "    Home:\n      type: hass\n      namespace: ha\n      token: !secret token\n"
+            "    Broker:\n      type: mqtt\n      namespace: mqtt\n      client_password: !secret password\n"
+            "    Disabled:\n      type: mqtt\n      disable: true\n"
+            "    Failed:\n      type: missing\n      namespace: failed\n"
+            "    Redacted:\n      type: !secret plugin_type\n      namespace: !secret namespace\n      disable: !secret disabled\n"
+        )
+        stream.AD.config_file = config_path
+        manager.config = {
+            "Home": PluginConfig(type="hass", name="Home", namespace="ha", token="synthetic-secret"),
+            "Broker": PluginConfig(type="mqtt", name="Broker", namespace="mqtt", client_password="synthetic-password"),
+            "Disabled": PluginConfig(type="mqtt", name="Disabled", disable=True),
+            "Failed": PluginConfig(type="missing", name="Failed", namespace="failed"),
+            "Redacted": PluginConfig(type="hass", name="Redacted", namespace="synthetic-namespace"),
+        }
+        hass = object.__new__(HassPlugin)
+        hass.connect_event = asyncio.Event()
+        hass.requests_sent = 7
+        hass.updates_recv = 11
+        mqtt = object.__new__(MqttPlugin)
+        mqtt.mqtt_client = MagicMock()
+        mqtt.mqtt_client.is_connected.return_value = False
+        manager.plugin_objs = {
+            "ha": {"name": "Home", "object": hass, "active": True},
+            "mqtt": {"name": "Broker", "object": mqtt, "active": False},
+        }
+        manager.plugin_meta = {"mqtt": {"sensitive": "synthetic-metadata-secret"}}
+        await auth.create_user("reader", "Reader")
+        await auth.create_group("readers", "Readers")
+        group_id = (await auth.get_group("readers"))["id"]
+        await auth.assign_group_capability(group_id, "state.read")
+        reader_id = (await auth.get_user("reader"))["id"]
+        await auth.add_user_to_group(reader_id, group_id)
+        reader_token, token = await auth.create_access_token(reader_id, "reader", capabilities={"state.read"})
+        _, denied_token = await auth.create_access_token(reader_id, "denied", capabilities=set())
+
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "reader", "token": token})
+            assert hello["data"]["stream_version"] == 1
+            assert "admin_plugins_inspection_v1" in hello["data"]["features"]
+            result = await message(socket, "admin_plugin_inventory")
+            assert result["response_success"]
+            plugins = {item["name"]: item for item in result["data"]}
+            assert set(plugins) == {"Home", "Broker", "Disabled", "Failed", "Redacted"}
+            assert plugins["Home"]["connected"] is False and plugins["Home"]["started"] is None
+            assert plugins["Home"]["requests_sent"] == 7 and plugins["Home"]["updates_received"] == 11
+            assert plugins["Broker"]["connected"] is False and plugins["Broker"]["started"] is False
+            assert plugins["Disabled"]["disabled"] and not plugins["Disabled"]["registered"]
+            assert not plugins["Failed"]["disabled"] and not plugins["Failed"]["registered"]
+            assert plugins["Redacted"]["type"] is None
+            assert plugins["Redacted"]["namespaces"] is None
+            assert plugins["Redacted"]["disabled"] is None
+            assert "synthetic-" not in repr(result)
+            hass.connect_event.set()
+            manager.plugin_meta["ha"] = {}
+            updated = await message(socket, "admin_plugin_inventory")
+            home = next(item for item in updated["data"] if item["name"] == "Home")
+            assert home["connected"] is True and home["started"] is True
+            manager.plugin_objs["mqtt"]["active"] = True
+            forced = await message(socket, "admin_plugin_inventory")
+            broker = next(item for item in forced["data"] if item["name"] == "Broker")
+            assert broker["connected"] is False and broker["started"] is True
+            assert (await message(socket, "admin_plugin_inventory", {"extra": True}))["error_code"] == "invalid_argument"
+            config_path.write_text("appdaemon:\n  plugins: !include plugins.yaml\n")
+            assert (await message(socket, "admin_plugin_inventory"))["error_code"] == "unavailable"
+            await auth.revoke_access_token(reader_token.id)
+            assert (await socket.receive(timeout=5)).type == web.WSMsgType.CLOSE
+
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "denied", "token": denied_token})
+            assert (await message(socket, "admin_plugin_inventory"))["error_code"] == "forbidden"
+        async with client.ws_connect("/stream") as socket:
+            await message(socket, "hello", {"client_name": "legacy", "password": "legacy-secret"})
+            assert (await message(socket, "admin_plugin_inventory"))["error_code"] == "forbidden"
+
+
 async def test_app_configuration_not_delivered_after_session_revocation(tmp_path, monkeypatch):
     from appdaemon.stream import app_inspection
 
@@ -1845,3 +1931,166 @@ async def test_adctl_token_whoami_and_state_without_secret_output(tmp_path):
         code, stdout, stderr = await run("auth", "whoami", "--json")
         assert code == 4 and stdout == "" and "invalid-managed-token" not in stderr
         assert not (tmp_path / "profiles" / "adctl.toml").exists()
+
+
+async def test_user_preferences_are_account_isolated(tmp_path):
+    async with managed_server(tmp_path) as (auth, _stream, client):
+        await auth.create_user("alice", "Alice", password="Alice-ADM30-Password")
+        await auth.create_user("bob", "Bob", password="Bob-ADM30-Password")
+        _, alice_credential = await auth.login("alice", "Alice-ADM30-Password")
+        _, bob_credential = await auth.login("bob", "Bob-ADM30-Password")
+
+        async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={alice_credential}"}) as alice_socket:
+            await message(alice_socket, "hello", {"client_name": "alice"})
+            set_result = await message(
+                alice_socket,
+                "auth_manage",
+                {
+                    "operation": "self.preferences.set",
+                    "namespace": "admin",
+                    "preferences": {"theme": "dark", "language": "en"},
+                },
+            )
+            assert set_result["response_success"], set_result
+            get_result = await message(
+                alice_socket,
+                "auth_manage",
+                {"operation": "self.preferences.get", "namespace": "admin"},
+            )
+            assert get_result["data"]["theme"] == "dark"
+
+        async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={bob_credential}"}) as bob_socket:
+            await message(bob_socket, "hello", {"client_name": "bob"})
+            get_result = await message(
+                bob_socket,
+                "auth_manage",
+                {"operation": "self.preferences.get", "namespace": "admin"},
+            )
+            assert get_result["data"] == {}
+
+
+async def test_preference_definitions_are_extension_owned_and_validated(tmp_path):
+    from appdaemon.auth import PreferenceDefinition
+    from appdaemon.extensions import ExtensionConfig, ExtensionContext, ExtensionRecord
+
+    async with managed_server(tmp_path) as (auth, stream, client):
+        user = await auth.create_user("reader", "Reader", password="Reader-ADM30-Password")
+        _, credential = await auth.login("reader", "Reader-ADM30-Password")
+        record = ExtensionRecord(id="dashboard", name="Dashboard", version="1", status="active")
+        context = ExtensionContext(stream.AD, record, ExtensionConfig(), None, tmp_path)
+        duplicate = ExtensionContext(stream.AD, record, ExtensionConfig(), None, tmp_path)
+        admin_record = ExtensionRecord(id="admin", name="Admin", version="1", status="active")
+        admin_context = ExtensionContext(stream.AD, admin_record, ExtensionConfig(), None, tmp_path)
+        definitions = {"layout": PreferenceDefinition(str), "compact": PreferenceDefinition(bool)}
+
+        with pytest.raises(ValueError, match="already registered"):
+            admin_context.register_user_preferences({"theme": PreferenceDefinition(bool)})
+        with pytest.raises(TypeError):
+            context.register_user_preferences(definitions, namespace="admin")
+        with pytest.raises(ValueError, match="Invalid preference definition"):
+            context.register_user_preferences({"bad key": PreferenceDefinition(str)})
+        context.register_user_preferences(definitions)
+        definitions["later"] = PreferenceDefinition(str)
+        with pytest.raises(ValueError, match="already registered"):
+            duplicate.register_user_preferences({"layout": PreferenceDefinition(bool)})
+
+        async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={credential}"}) as socket:
+            await message(socket, "hello", {"client_name": "preference acceptance"})
+
+            async def operation(action, namespace, **data):
+                return await message(socket, "auth_manage", {"operation": f"self.preferences.{action}", "namespace": namespace, **data})
+
+            assert (await operation("get", "unregistered"))["error_code"] == "invalid_argument"
+            assert (await operation("set", "admin", preferences={"theme": "dark", "language": "en"}))["response_success"]
+            rejected = await operation("set", "admin", preferences={"theme": "light", "unsupported": True})
+            assert rejected["error_code"] == "invalid_argument"
+            assert (await operation("get", "admin"))["data"] == {"theme": "dark", "language": "en"}
+            assert (await operation("set", "admin", preferences={"background-graphics": "yes"}))["error_code"] == "invalid_argument"
+            assert (await operation("set", "admin", preferences={"language": "invalid"}))["error_code"] == "invalid_argument"
+            assert (await operation("set", "dashboard", preferences={"later": "value"}))["error_code"] == "invalid_argument"
+            assert (await operation("set", "dashboard", preferences={"layout": "grid", "compact": True}))["response_success"]
+            assert (await operation("get", "dashboard"))["data"] == {"layout": "grid", "compact": True}
+            assert (await operation("get", "admin", user_id=user.id))["error_code"] == "invalid_argument"
+            await context.close()
+            assert (await operation("get", "dashboard"))["error_code"] == "invalid_argument"
+            duplicate.register_user_preferences({"layout": PreferenceDefinition(str)})
+            assert (await operation("get", "dashboard"))["data"] == {"layout": "grid"}
+            await duplicate.close()
+        await admin_context.close()
+
+
+async def test_revoked_token_deletion_is_admin_only_and_state_checked(tmp_path):
+    async with managed_server(tmp_path) as (auth, _stream, client):
+        admin = await auth.create_user("admin", "Administrator", password="Admin-ADM30-Password")
+        admin_group = await auth.get_group("Administrators")
+        await auth.add_user_to_group(admin.id, admin_group["id"])
+        reader = await auth.create_user("reader", "Reader", password="Reader-ADM30-Password")
+        active_token, _active = await auth.create_access_token(reader.id, "active", capabilities=set())
+        token, _credential = await auth.create_access_token(reader.id, "revoked", capabilities=set())
+        await auth.revoke_access_token(token.id)
+
+        _, reader_cookie = await auth.login("reader", "Reader-ADM30-Password")
+        async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={reader_cookie}"}) as socket:
+            await message(socket, "hello", {"client_name": "reader"})
+            denied = await message(
+                socket,
+                "auth_manage",
+                {"operation": "token.delete", "token_id": token.id},
+            )
+            assert denied["error_code"] == "forbidden", denied
+
+        _, admin_cookie = await auth.login("admin", "Admin-ADM30-Password")
+        async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={admin_cookie}"}) as socket:
+            await message(socket, "hello", {"client_name": "admin"})
+            active_result = await message(
+                socket,
+                "auth_manage",
+                {"operation": "token.delete", "token_id": active_token.id},
+            )
+            assert active_result["error_code"] == "invalid_argument"
+            deleted = await message(
+                socket,
+                "auth_manage",
+                {"operation": "token.delete", "token_id": token.id},
+            )
+            assert deleted["response_success"]
+            assert deleted["data"] == {"deleted": token.id}
+            assert await auth.inspect_access_token(token.id) is None
+
+
+async def test_revoked_token_deletion_preserves_audit_and_credential_invalidation(tmp_path, caplog):
+    logger = logging.getLogger("test-token-deletion-audit")
+    audit_file = tmp_path / "audit.log"
+    handler = logging.FileHandler(audit_file, encoding="utf-8")
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            async with managed_server(tmp_path, logger=logger) as (auth, _, client):
+                admin = await auth.create_user("admin", "Administrator", password="Admin-ADM30-Password")
+                group = await auth.get_group("Administrators")
+                await auth.add_user_to_group(admin.id, group["id"])
+                user = await auth.create_user("reader", "Reader")
+                token, credential = await auth.create_access_token(user.id, "synthetic", capabilities=set())
+                assert await auth.validate_access_token(credential) is not None
+                await auth.revoke_access_token(token.id)
+                assert await auth.validate_access_token(credential) is None
+                history = [
+                    record.message for record in caplog.records
+                    if token.id in record.message and ("auth.token.created" in record.message or "auth.token.revoked" in record.message)
+                ]
+                assert len(history) == 2
+                previous_file_contents = audit_file.read_text(encoding="utf-8")
+                assert all(event in previous_file_contents for event in history)
+                _, cookie = await auth.login("admin", "Admin-ADM30-Password")
+                async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={cookie}"}) as socket:
+                    await message(socket, "hello", {"client_name": "audit acceptance"})
+                    result = await message(socket, "auth_manage", {"operation": "token.delete", "token_id": token.id})
+                    assert result["response_success"], result
+                assert await auth.validate_access_token(credential) is None
+                assert [record.message for record in caplog.records if record.message in history] == history
+                assert any(token.id in record.message and "auth.token.deleted" in record.message for record in caplog.records)
+                assert audit_file.read_text(encoding="utf-8").startswith(previous_file_contents)
+                assert credential not in caplog.text
+    finally:
+        logger.removeHandler(handler)
+        handler.close()

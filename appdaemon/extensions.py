@@ -13,6 +13,7 @@ from importlib.metadata import EntryPoint
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
 from urllib.parse import unquote, urlparse
+from collections.abc import Mapping
 
 from aiohttp import web
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
@@ -21,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 
 from appdaemon.authorization import ADMINISTRATOR, AuthenticationRequired, AuthorizationDenied, Policy, authorize, external_authorization_handled
+from appdaemon.auth import PreferenceDefinition
 from appdaemon.version import __version__
 
 if TYPE_CHECKING:
@@ -140,6 +142,8 @@ class ExtensionContext:
         self._pending_routes: list[PendingHTTPRoute] = []
         self._tasks: set[asyncio.Task[Any]] = set()
         self._cleanups: list[Callable[[], Any]] = []
+        self._preferences_registered = False
+        self._closed = False
         self.logger = ad.logging.get_child(f"_extension_{record.id}")
         self.extension_id = record.id
         self.extension_version = record.version
@@ -207,6 +211,14 @@ class ExtensionContext:
         """Set an external policy on a registered service."""
         self._ad.services.set_external_service_policy(namespace, domain, service, policy)
 
+    def register_user_preferences(self, definitions: Mapping[str, PreferenceDefinition]) -> None:
+        """Register preferences under this extension's immutable ID."""
+        if self._closed or self._preferences_registered:
+            raise ValueError("Extension preferences cannot be registered again")
+        self._ad.auth._register_extension_preferences(self._record.id, definitions, self)
+        self._preferences_registered = True
+        self.add_cleanup(lambda: self._ad.auth._unregister_extension_preferences(self._record.id, self))
+
     def create_task(self, coroutine: Awaitable[Any], *, name: str | None = None) -> asyncio.Task[Any]:
         """Schedule an extension-owned asyncio task."""
         task = self.loop.create_task(coroutine, name=name or f"extension_{self._record.id}")
@@ -229,6 +241,7 @@ class ExtensionContext:
 
     async def close(self) -> None:
         """Cancel tasks and invoke registered cleanup callbacks in reverse order."""
+        self._closed = True
         for task in list(self._tasks):
             if not task.done():
                 task.cancel()

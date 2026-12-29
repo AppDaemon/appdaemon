@@ -125,6 +125,58 @@ async def test_upgrade_existing_auth_database_preserves_sessions(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_preferences_migration_preserves_existing_authentication_data(tmp_path):
+    source = Path(auth_module.__file__).parent / "migrations"
+    old_migrations = tmp_path / "old-migrations"
+    (old_migrations / "versions").mkdir(parents=True)
+    shutil.copy(source / "env.py", old_migrations / "env.py")
+    for name in ("0001_baseline.py", "0002_authentication.py", "0003_session_housekeeping_indexes.py"):
+        shutil.copy(source / "versions" / name, old_migrations / "versions" / name)
+
+    storage = Storage(tmp_path, migration_directory=old_migrations)
+    await storage.initialize()
+    auth = AuthManager(storage)
+    await auth.initialize()
+    user = await auth.create_user("migration-user", "Migration user", password="a long test password")
+    group = await auth.create_group("migration-readers", "Migration readers")
+    await auth.assign_group_capability(group.id, "state.read")
+    await auth.add_user_to_group(user.id, group.id)
+    session, session_credential = await auth.login("migration-user", "a long test password")
+    token, token_credential = await auth.create_access_token(user.id, "migration token", capabilities={"state.read"})
+    await auth.dispose()
+    await storage.dispose()
+
+    tables = ("auth_users", "auth_user_groups", "auth_access_tokens", "auth_sessions")
+    database_path = storage.database_path
+    assert database_path is not None
+    with sqlite3.connect(database_path) as db:
+        before = {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in tables}
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_session_indexes"
+
+    upgraded = Storage(tmp_path)
+    await upgraded.initialize()
+    try:
+        upgraded_path = upgraded.database_path
+        assert upgraded_path is not None
+        with sqlite3.connect(upgraded_path) as db:
+            assert db.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004_user_preferences"
+            assert {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in tables} == before
+            assert db.execute("SELECT COUNT(*) FROM auth_user_preferences").fetchone()[0] == 0
+        auth = AuthManager(upgraded)
+        await auth.initialize()
+        try:
+            restored_session = await auth.validate_session(session_credential)
+            restored_token = await auth.validate_access_token(token_credential)
+            assert restored_session is not None and restored_session.credential_id == session.credential_id
+            assert restored_token is not None and restored_token.credential_id == token.id
+            assert (await auth.login("migration-user", "a long test password"))[0].user_id == user.id
+        finally:
+            await auth.dispose()
+    finally:
+        await upgraded.dispose()
+
+
+@pytest.mark.asyncio
 async def test_housekeeping_start_periodic_failure_and_shutdown(caplog):
     calls = []
     periodic = asyncio.Event()

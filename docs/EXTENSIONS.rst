@@ -232,6 +232,7 @@ The public ``context`` provides:
 * ``config_dir`` for reading user configuration or migrating legacy resources.
 * ``create_task()`` for scheduling extension tasks.
 * ``add_cleanup()`` for synchronous or asynchronous lifecycle cleanup callbacks.
+* ``register_user_preferences(definitions)`` for declaring per-user settings.
 * ``register_http_endpoint(method, path, handler, auth=..., name=...)`` for HTTP routes.
 * ``register_external_event(namespace, event)`` for a trusted general-event producer.
 * ``set_external_service_policy(namespace, domain, service, policy)`` for a
@@ -322,6 +323,37 @@ identifier requires an explicit migration. Purging is a separate destructive
 operation and is not provided by the extension lifecycle. Back up or copy the
 entire configuration directory, **including hidden** ``.storage`` directories.
 Existing core storage and the legacy ``data_dir`` are not moved automatically.
+
+User preferences
+----------------
+
+During initialization, an extension may register preference definitions for its
+own authoritative extension ID; it cannot select or replace another namespace.
+The ID must use the managed extension identifier format: lowercase ASCII
+letters, digits, underscores or hyphens, beginning with a letter or digit and
+at most 64 characters. Core reserves ``admin``. For example:
+
+.. code-block:: python
+
+   from appdaemon.auth import PreferenceDefinition
+
+   context.register_user_preferences({
+       "compact": PreferenceDefinition(bool),
+       "layout": PreferenceDefinition(str, choices=("list", "grid")),
+   })
+
+Keys must start with a lowercase ASCII letter and contain only lowercase ASCII
+letters, digits, dots, underscores or hyphens, up to 128 characters. An
+extension may register up to 64 keys. Supported value types are ``str``,
+``bool``, ``int``, ``float``, ``list``, ``dict`` and ``type(None)``; optional
+nonempty choices apply to scalar types. Values must be JSON-serializable and at
+most 16,384 encoded characters. Registration is removed when activation fails
+or the extension stops; stored preferences are not deleted.
+
+The stream operations described in :doc:`REST_STREAM_API` derive the account
+from the interactive session. Definition ownership does not restrict which
+authenticated extension-origin code may read or update that account's
+preferences; extension-origin isolation is not currently provided.
 
 Web hosting
 -----------

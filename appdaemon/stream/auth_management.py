@@ -60,6 +60,7 @@ OPERATIONS = {
     "token.capabilities.set",
     "token.expiration.set",
     "token.revoke",
+    "token.delete",
     "self.session.list",
     "self.session.get",
     "self.session.revoke",
@@ -70,6 +71,9 @@ OPERATIONS = {
     "session.revoke",
     "session.revoke_all",
     "self.password.change",
+    "self.preferences.get",
+    "self.preferences.set",
+    "token.delete",
     "password.reset",
 }
 
@@ -90,6 +94,8 @@ SELF_OPERATIONS = frozenset(
         "self.session.revoke_all",
         "self.session.revoke_others",
         "self.password.change",
+        "self.preferences.get",
+        "self.preferences.set",
     }
 )
 
@@ -195,6 +201,20 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
             return user
         if operation == "self.password_policy.get":
             return auth.get_password_policy().as_dict()
+        if operation.startswith("self.preferences."):
+            action = operation.removeprefix("self.preferences.")
+            namespace = _text(data, "namespace", limit=64)
+            if action == "get":
+                return await auth.get_user_preferences(context, namespace)
+            if action == "set":
+                preferences = data.get("preferences")
+                if not isinstance(preferences, dict):
+                    raise ManagementError("invalid_argument", "Preferences must be an object")
+                try:
+                    return await auth.set_user_preferences(context, namespace, preferences)
+                except (AuthError,):
+                    raise
+            raise ManagementError("invalid_argument", "Unsupported preference operation")
         if operation.startswith(("self.token.", "token.")):
             action = operation.removeprefix("self.").removeprefix("token.")
             administrator = not personal
@@ -227,6 +247,11 @@ async def execute(auth, context, data: Any, *, source: str | None = None) -> Any
                 if not rows:
                     raise ManagementError("not_found", "Resource is not available")
                 return rows[0]
+            if action == "delete":
+                if not administrator:
+                    raise AuthorizationError("Only administrators can permanently delete access tokens")
+                await auth.delete_revoked_access_token(token_id, actor=context, administrator=True)
+                return {"deleted": token_id}
             if action == "revoke":
                 await auth.revoke_access_token(token_id, actor=context, administrator=administrator)
             elif action == "capabilities.set":

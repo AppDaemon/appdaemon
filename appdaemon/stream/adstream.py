@@ -53,6 +53,7 @@ STREAM_POLICIES = {
     "admin_runtime_inspection": STATE_READ,
     "admin_app_inventory": STATE_READ,
     "admin_app_configuration": ADMINISTRATOR,
+    "admin_plugin_inventory": STATE_READ,
     "admin_scheduler_clock": STATE_READ,
     "admin_invoke_scheduler": SCHEDULER_INVOKE,
     "admin_invoke_callback": CALLBACK_INVOKE,
@@ -364,7 +365,7 @@ class RequestHandler:
                 legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] not in {
                     "auth_manage", "admin_mutation_targets", "admin_set_state", "admin_remove_state", "admin_fire_event",
                     "admin_event_targets", "admin_runtime_inspection", "admin_scheduler_clock", "admin_invoke_scheduler", "admin_invoke_callback",
-                    "admin_app_inventory", "admin_app_configuration",
+                    "admin_app_inventory", "admin_app_configuration", "admin_plugin_inventory",
                 },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
@@ -441,6 +442,16 @@ class RequestHandler:
         except Exception as error:
             self.logger.error("Application configuration inspection failed: %s", type(error).__name__)
             raise MutationError("unavailable", "Application configuration is unavailable.") from None
+
+    async def admin_plugin_inventory(self, data, request_id):
+        if data != {}:
+            raise MutationError("invalid_argument", "Plugin inventory takes no arguments.")
+        from appdaemon.stream.plugin_inspection import inventory
+        try:
+            return await inventory(self.AD)
+        except Exception as error:
+            self.logger.error("Plugin inventory failed: %s", type(error).__name__)
+            raise MutationError("unavailable", "Plugin inventory is unavailable.") from None
 
     async def admin_scheduler_clock(self, data, request_id):
         if data != {}:

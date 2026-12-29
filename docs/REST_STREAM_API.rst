@@ -151,6 +151,55 @@ reliable file provenance is unavailable, rather than falling back to resolved
 arguments. Clients should renegotiate both features on reconnect and must not
 fall back to unprotected feeds on older servers.
 
+User preferences
+----------------
+
+Interactive managed sessions may use ``self.preferences.get`` and
+``self.preferences.set``. Both requests take a ``namespace``. Set requests also
+take a ``preferences`` object. The account ID is derived from the authenticated
+session; requests cannot supply or select another account. Core reserves and
+registers ``admin`` with ``theme`` (string), ``language`` (``auto``, ``en``
+or ``en-XA``), and ``background-graphics`` (boolean). Other namespaces and
+keys must be registered by their owning extension. Unknown namespaces, unknown
+keys and values that do not match their definitions are rejected. Values must
+also be JSON-serializable and fit within the per-value limit. Unregistered
+stored keys are ignored rather than deleted.
+
+Definition ownership does not authenticate the browser code making a request:
+any authenticated interactive session may access its own preferences in any
+registered namespace. An extension's Python code runs in the AppDaemon process,
+not in a security sandbox. Stronger isolation between extension origins would
+require a separate authenticated extension-origin mechanism.
+
+The preference facility is additive and does not change stream protocol
+version 1. It uses the existing AppDaemon persistent database and migrations.
+
+Plugin inspection
+-----------------
+
+Managed servers advertising ``admin_plugins_inspection_v1`` support the
+read-only ``admin_plugin_inventory`` request with empty data and ``state.read``.
+It is not available to legacy principals. The response is a list of configured
+instances with ``name``, ``type``, ``namespaces``, ``disabled``, ``registered``,
+``connected`` and ``started``. Only literal structural identifiers verified
+against the unresolved configuration are returned. Type, namespaces and
+disabled status are null if reference-derived or inconsistent with the
+loaded runtime; if names cannot be verified, the inventory is unavailable.
+Configuration dictionaries, connection strings and credentials are never
+returned.
+
+``registered`` indicates an instantiated plugin, not a connection. A null
+``connected`` means no reliable connection signal is available; built-in HASS
+reports websocket transport state and built-in MQTT reports its client
+connection state. ``started`` is true or false only when startup or inactivity
+has been reported to the plugin manager; null means it has not been reported.
+The nullable ``requests_sent`` and ``updates_received`` counters are reported
+by the current built-in HASS or MQTT plugin instance and may not count every
+interaction.
+The inventory is a snapshot and does not provide connection history, retry
+counts or errors. This additive operation leaves stream protocol version 1 and
+existing legacy streams unchanged.
+
 get_log_sources
 ---------------
 

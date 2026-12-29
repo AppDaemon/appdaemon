@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -60,6 +61,30 @@ class CredentialSafetyError(AuthError):
     pass
 
 
+@dataclass(frozen=True)
+class PreferenceDefinition:
+    """A supported JSON preference value and optional permitted values."""
+
+    value_type: type
+    choices: tuple[Any, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.value_type not in (str, bool, int, float, list, dict, type(None)):
+            raise ValueError("Unsupported preference value type")
+        if self.choices is not None:
+            if not isinstance(self.choices, tuple) or not self.choices:
+                raise ValueError("Preference choices must be a non-empty tuple")
+            if self.value_type in (list, dict) or any(type(value) is not self.value_type for value in self.choices):
+                raise ValueError("Preference choices must match the value type")
+            try:
+                json.dumps(self.choices, allow_nan=False)
+            except (TypeError, ValueError) as error:
+                raise ValueError("Invalid preference choices") from error
+
+    def accepts(self, value: Any) -> bool:
+        return type(value) is self.value_type and (self.choices is None or value in self.choices)
+
+
 class PasswordPolicyError(AuthError):
     pass
 
@@ -95,6 +120,7 @@ class _AuditAction(str, Enum):
     TOKEN_CREATED = "auth.token.created"
     TOKEN_MODIFIED = "auth.token.modified"
     TOKEN_REVOKED = "auth.token.revoked"
+    TOKEN_DELETED = "auth.token.deleted"
     SESSION_CREATED = "auth.session.created"
     SESSION_REVOKED = "auth.session.revoked"
     GROUP_CREATED = "auth.group.created"
@@ -196,6 +222,16 @@ class AuthSession(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AuthUserPreference(Base):
+    __tablename__ = "auth_user_preferences"
+
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("auth_users.id", ondelete="CASCADE"), primary_key=True)
+    namespace: Mapped[str] = mapped_column(String(64), primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, nullable=False)
+    modified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 # Descriptive aliases for integrations and internal callers.
@@ -370,6 +406,16 @@ class AuthManager:
         self._session_retention = self._read_timeout(config, "session_retention", 604800)
         self._allow_legacy_password = bool(getattr(config, "allow_legacy_password", False) if config is not None else False)
         self._capability_registry: dict[str, tuple[str, str]] = dict(INITIAL_CAPABILITIES)
+        self._preference_namespaces: dict[str, tuple[object, Mapping[str, PreferenceDefinition]]] = {
+            "admin": (
+                object(),
+                MappingProxyType({
+                    "theme": PreferenceDefinition(str),
+                    "language": PreferenceDefinition(str, ("auto", "en", "en-XA")),
+                    "background-graphics": PreferenceDefinition(bool),
+                }),
+            ),
+        }
         self._common_passwords = {
             "password",
             "password1",
@@ -1647,6 +1693,121 @@ class AuthManager:
                 raise AuthError("Access token does not exist")
             token.revoked_at = utcnow()
             await self._audit(session, _AuditAction.TOKEN_REVOKED, outcome="success", target=token_id)
+
+    async def delete_revoked_access_token(self, token_id: str, *, actor: AuthContext, administrator: bool = True) -> None:
+        async with self._security_transaction(actor=actor, administrator=administrator) as session:
+            token = await session.get(AuthAccessToken, token_id)
+            if token is None:
+                raise AuthorizationError("Resource is not available")
+            if token.revoked_at is None:
+                raise CredentialSafetyError("Only revoked access tokens can be deleted")
+            await self._audit(
+                session,
+                _AuditAction.TOKEN_DELETED,
+                outcome="success",
+                target=token_id,
+                metadata={"owner": token.user_id},
+            )
+            await session.delete(token)
+
+    def _register_extension_preferences(
+        self, extension_id: str, definitions: Mapping[str, PreferenceDefinition], owner: object
+    ) -> None:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", extension_id):
+            raise ValueError("Invalid preference namespace for extension")
+        if extension_id in self._preference_namespaces:
+            raise ValueError("Preference namespace is already registered")
+        if not isinstance(definitions, Mapping) or not 1 <= len(definitions) <= 64:
+            raise ValueError("Preference definitions must be a non-empty mapping of at most 64 keys")
+        copied = dict(definitions)
+        if not all(
+            isinstance(key, str)
+            and re.fullmatch(r"[a-z][a-z0-9_.-]{0,127}", key)
+            and isinstance(definition, PreferenceDefinition)
+            for key, definition in copied.items()
+        ):
+            raise ValueError("Invalid preference definition")
+        self._preference_namespaces[extension_id] = (owner, MappingProxyType(copied))
+
+    def _unregister_extension_preferences(self, extension_id: str, owner: object) -> None:
+        registered = self._preference_namespaces.get(extension_id)
+        if registered is None or registered[0] is not owner:
+            raise ValueError("Preference namespace is not owned by this extension context")
+        del self._preference_namespaces[extension_id]
+
+    def _preference_definitions(self, namespace: str) -> Mapping[str, PreferenceDefinition]:
+        registered = self._preference_namespaces.get(namespace)
+        if registered is None:
+            raise CredentialSafetyError("Unregistered preference namespace")
+        return registered[1]
+
+    async def get_user_preferences(self, actor: AuthContext, namespace: str) -> dict[str, Any]:
+        current = self.require_management_identity(actor)
+        definitions = self._preference_definitions(namespace)
+        async with self.storage.session() as session:
+            rows = (await session.execute(
+                select(AuthUserPreference).where(
+                    AuthUserPreference.user_id == current.user_id,
+                    AuthUserPreference.namespace == namespace,
+                )
+            )).scalars().all()
+        result: dict[str, Any] = {}
+        for row in rows:
+            definition = definitions.get(row.key)
+            if definition is None:
+                self.logger.warning("Ignoring unregistered preference key in namespace %s", namespace)
+                continue
+            try:
+                value = json.loads(row.value_json)
+            except json.JSONDecodeError:
+                self.logger.warning("Ignoring malformed preference value in namespace %s", namespace)
+                continue
+            if not definition.accepts(value):
+                self.logger.warning("Ignoring invalid preference value in namespace %s", namespace)
+                continue
+            result[row.key] = value
+        return result
+
+    async def set_user_preferences(self, actor: AuthContext, namespace: str, preferences: dict[str, Any]) -> dict[str, Any]:
+        current = self.require_management_identity(actor)
+        definitions = self._preference_definitions(namespace)
+        if not isinstance(preferences, dict) or len(preferences) > 64:
+            raise CredentialSafetyError("Invalid preferences")
+        encoded_preferences: dict[str, str] = {}
+        for key, value in preferences.items():
+            definition = definitions.get(key) if isinstance(key, str) else None
+            if definition is None:
+                raise CredentialSafetyError("Unsupported preference key")
+            if not definition.accepts(value):
+                raise CredentialSafetyError("Invalid preference value")
+            try:
+                encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError) as error:
+                raise CredentialSafetyError("Invalid preference value") from error
+            if len(encoded) > 16384:
+                raise CredentialSafetyError("Preference value is too large")
+            encoded_preferences[key] = encoded
+        async with self.storage.begin() as session:
+            user = await session.get(AuthUser, current.user_id)
+            if user is None or not user.enabled:
+                raise AuthorizationError("Interactive session is no longer authorized")
+            for key, encoded in encoded_preferences.items():
+                row = await session.scalar(select(AuthUserPreference).where(
+                    AuthUserPreference.user_id == current.user_id,
+                    AuthUserPreference.namespace == namespace,
+                    AuthUserPreference.key == key,
+                ))
+                if row is None:
+                    session.add(AuthUserPreference(
+                        user_id=current.user_id,
+                        namespace=namespace,
+                        key=key,
+                        value_json=encoded,
+                    ))
+                else:
+                    row.value_json = encoded
+                    row.modified_at = utcnow()
+        return await self.get_user_preferences(actor, namespace)
 
     async def create_group(
         self,

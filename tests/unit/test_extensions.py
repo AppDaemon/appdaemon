@@ -271,6 +271,49 @@ def storage_context(tmp_path, extension_id="example", name="Example"):
     return ExtensionContext(ad, record, ExtensionConfig(), ad.http, tmp_path / "extensions" / extension_id)
 
 
+@pytest.mark.asyncio
+async def test_extension_preference_registration_follows_activation_lifecycle(tmp_path):
+    import asyncio
+
+    from appdaemon.auth import AuthManager, CredentialSafetyError, PreferenceDefinition
+
+    ad = fake_ad(tmp_path)
+    ad.storage = Storage(tmp_path)
+    ad.auth = AuthManager(ad.storage)
+    ad.loop = asyncio.get_running_loop()
+    ad.http.app = web.Application()
+    manager = make_manager(ad, [])
+
+    class Extension:
+        fail_start = True
+
+        async def initialize(self, context):
+            context.register_user_preferences({"compact": PreferenceDefinition(bool)})
+
+        async def start(self):
+            if self.fail_start:
+                raise RuntimeError("synthetic startup failure")
+
+    class Entry:
+        @staticmethod
+        def load():
+            return Extension()
+
+    record = ExtensionRecord(id="3dashboard", name="Dashboard", version="1", status="discovered", entry_point=Entry())
+    await manager._activate(record)
+    assert record.status == "failed"
+    with pytest.raises(CredentialSafetyError, match="Unregistered"):
+        ad.auth._preference_definitions("3dashboard")
+
+    Extension.fail_start = False
+    await manager._activate(record)
+    assert record.status == "active"
+    assert "compact" in ad.auth._preference_definitions("3dashboard")
+    await manager.stop()
+    with pytest.raises(CredentialSafetyError, match="Unregistered"):
+        ad.auth._preference_definitions("3dashboard")
+
+
 def test_managed_extension_storage_is_lazy_and_uses_stable_identity(tmp_path):
     context = storage_context(tmp_path, "example", "Original name")
     assert not (tmp_path / ".storage").exists()
