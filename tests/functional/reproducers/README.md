@@ -1,4 +1,4 @@
-# REL-13 lifecycle race reproducer
+# REL-13 lifecycle race regression
 
 From the AppDaemon repository root, using the project's test environment:
 
@@ -6,10 +6,10 @@ From the AppDaemon repository root, using the project's test environment:
 python -m pytest -q tests/functional/reproducers/reproduce_app_generation_race.py
 ```
 
-This uses the isolated `configured_appdaemon` fixture, not a live installation.
-The expected regression is a failing assertion: an older stop clears the
-replacement application's callback and timer and marks it stopped. The filename
-keeps this known failing reproducer out of normal pytest discovery.
+The preserved reproducer uses the isolated `configured_appdaemon` fixture, not
+a live installation, and now passes. The permanent regression is also included
+in `tests/functional/test_app_lifecycle_generations.py`; it verifies that a
+retiring generation cannot remove replacement registrations or state.
 
 Existing focused tests for nested lifecycle operations and cancellation are:
 

@@ -275,6 +275,7 @@ class State:
         pin: bool | None = None,
         pin_thread: int | None = None,
         kwargs: dict[str, Any] | None = None,
+        objectid: str | None = None,
     ):  # noqa: C901
         """Add a state callback to AppDaemon's internal dicts.
 
@@ -299,6 +300,7 @@ class State:
         """
         # Create the default kwargs dict
         kwargs = {} if kwargs is None else kwargs
+        objectid = self.AD.app_management.capture_app_generation(name, objectid)
 
         if oneshot:  # this is still a little awkward, but it works until this can be refactored
             # This needs to be in the kwargs dict here that gets passed around later, so that the dispatcher knows to
@@ -312,13 +314,14 @@ class State:
         #
 
         async with self.AD.callbacks.callbacks_lock:
+            objectid = self.AD.app_management.capture_app_generation(name, objectid)
             if name not in self.AD.callbacks.callbacks:
                 self.AD.callbacks.callbacks[name] = {}
 
             handle = uuid.uuid4().hex
             self.AD.callbacks.callbacks[name][handle] = {
                 "name": name,
-                "id": self.AD.app_management.objects[name].id,
+                "id": objectid,
                 "type": "state",
                 "function": cb,
                 "entity": entity,
@@ -339,6 +342,7 @@ class State:
                 callback=None,
                 repeat=False,
                 type_=None,
+                objectid=objectid,
                 __state_handle=handle,
             )
         #
@@ -387,6 +391,7 @@ class State:
                     callback=cb,
                     repeat=False,
                     type_=None,
+                    objectid=objectid,
                     __entity=entity,
                     __attribute=__attribute,
                     __old_state=None,
@@ -513,6 +518,7 @@ class State:
                                 uuid_,
                                 callback["pin_app"],
                                 callback["pin_thread"],
+                                callback["id"],
                             )
                         elif centity is None:
                             if device == cdevice:
@@ -529,6 +535,7 @@ class State:
                                     uuid_,
                                     callback["pin_app"],
                                     callback["pin_thread"],
+                                    callback["id"],
                                 )
 
                         elif device == cdevice and entity == centity:
@@ -545,6 +552,7 @@ class State:
                                 uuid_,
                                 callback["pin_app"],
                                 callback["pin_thread"],
+                                callback["id"],
                             )
 
                         # Remove the callback if appropriate

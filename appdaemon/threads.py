@@ -716,6 +716,7 @@ class Threading:
         uuid_: str,
         pin_app: bool,
         pin_thread: int | None,
+        objectid: str,
     ):
         executed = False
         # kwargs["handle"] = uuid_
@@ -728,7 +729,7 @@ class Threading:
                 {
                     "id": uuid_,
                     "name": name,
-                    "objectid": self.AD.app_management.objects[name].id,
+                    "objectid": objectid,
                     "type": "state",
                     "function": funcref,
                     "attribute": attribute,
@@ -812,6 +813,7 @@ class Threading:
 
                         kwargs["__duration"] = await self.AD.sched.insert_schedule(
                             name=name,
+                            objectid=objectid,
                             aware_dt=exec_time,
                             callback=funcref,
                             repeat=False,
@@ -831,7 +833,7 @@ class Threading:
                             {
                                 "id": uuid_,
                                 "name": name,
-                                "objectid": self.AD.app_management.objects[name].id,
+                                "objectid": objectid,
                                 "type": "state",
                                 "function": funcref,
                                 "attribute": attribute,
@@ -849,6 +851,9 @@ class Threading:
     async def dispatch_worker(self, name: str, args: dict[str, Any], *, before_enqueue: Callable[[], bool] | None = None):
         """Apply any constraints and if they pass, dispatch the callback to the worker thread by using the ``select_q``
         method."""
+
+        if self.AD.app_management.get_app_instance(name, args.get("objectid", "")) is None:
+            return False
 
         # Give user the option to discard events during the app initialize methods to prevent race conditions
         state = await self.get_state(f"app.{name}")
@@ -906,11 +911,14 @@ class Threading:
         if unconstrained:
             if before_enqueue is not None:
                 # The guard and queue insertion must not yield to the event loop.
-                if not before_enqueue():
+                if (
+                    self.AD.app_management.get_app_instance(name, myargs.get("objectid", "")) is None
+                    or not before_enqueue()
+                ):
                     return False
                 if asyncio.iscoroutinefunction(myargs["function"]):
                     future = asyncio.ensure_future(self.async_worker(myargs))
-                    self.AD.futures.add_future(name, future)
+                    self.AD.futures.add_future(name, future, myargs["objectid"])
                 else:
                     self.select_q(myargs)
                 if args["kwargs"].get("__silent") is not True:
@@ -931,9 +939,13 @@ class Threading:
             # And Q
             #
             if asyncio.iscoroutinefunction(myargs["function"]):
+                if self.AD.app_management.get_app_instance(name, myargs.get("objectid", "")) is None:
+                    return False
                 future = asyncio.ensure_future(self.async_worker(myargs))
-                self.AD.futures.add_future(name, future)
+                self.AD.futures.add_future(name, future, myargs["objectid"])
             else:
+                if self.AD.app_management.get_app_instance(name, myargs.get("objectid", "")) is None:
+                    return False
                 self.select_q(myargs)
             return True
         else:

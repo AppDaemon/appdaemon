@@ -57,8 +57,12 @@ def _make_scheduler_and_api(tz_name: str, now_local: datetime) -> tuple[Schedule
 
     app_obj = MagicMock()
     app_obj.id = "test-app-id"
+    app_obj.retiring = False
     ad.app_management = MagicMock()
     ad.app_management.objects = {"test_app": app_obj}
+    ad.app_management.capture_app_generation.side_effect = lambda name, objectid=None: objectid or app_obj.id
+    ad.app_management.get_app_pin.return_value = False
+    ad.app_management.get_pin_thread.return_value = None
 
     sched = Scheduler(ad)
     sched.now = now_aware.astimezone(pytz.utc)
@@ -68,6 +72,7 @@ def _make_scheduler_and_api(tz_name: str, now_local: datetime) -> tuple[Schedule
     api.AD = ad
     api.logger = MagicMock()
     api.err = MagicMock()
+    api._managed_id = app_obj.id
     api._config_model = MagicMock()
     api._config_model.name = "test_app"
 

@@ -91,6 +91,7 @@ class Events:
         pin: bool | None = None,
         pin_thread: int | None = None,
         kwargs: dict[str, Any] | None = None, # Intentionally not expanding the kwargs here so that there are no name clashes
+        objectid: str | None = None,
     ) -> str | list[str] | None:
         """Add an event callback to AppDaemon's internal dicts.
 
@@ -116,6 +117,7 @@ class Events:
         """
         # Create the default kwargs dict
         kwargs = {} if kwargs is None else kwargs
+        objectid = self.AD.app_management.capture_app_generation(name, objectid)
 
         if oneshot: # this is still a little awkward, but it works until this can be refactored
             # This needs to be in the kwargs dict here that gets passed around later, so that the dispatcher knows to
@@ -125,12 +127,13 @@ class Events:
         pin, pin_thread = self.AD.threading.determine_thread(name, pin, pin_thread)
 
         async with self.AD.callbacks.callbacks_lock:
+            objectid = self.AD.app_management.capture_app_generation(name, objectid)
             if name not in self.AD.callbacks.callbacks:
                 self.AD.callbacks.callbacks[name] = {}
             handle = uuid.uuid4().hex
             self.AD.callbacks.callbacks[name][handle] = {
                 "name": name,
-                "id": self.AD.app_management.objects[name].id,
+                "id": objectid,
                 "type": "event",
                 "function": cb,
                 "namespace": namespace,
@@ -149,6 +152,7 @@ class Events:
                 callback=None,
                 repeat=False,
                 type_=None,
+                objectid=objectid,
                 __event_handle=handle,
             )
 
@@ -480,7 +484,7 @@ class Events:
                                         {
                                             "id": uuid_,
                                             "name": name,
-                                            "objectid": self.AD.app_management.objects[name].id,
+                                            "objectid": callback["id"],
                                             "type": "event",
                                             "event": data["event_type"],
                                             "function": callback["function"],

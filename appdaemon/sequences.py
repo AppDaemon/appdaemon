@@ -99,6 +99,7 @@ class Sequences:
         calling_app: str,
         namespace: str,
         sequence: str | list[dict[str, dict[str, str]]],
+        objectid: str | None = None,
     ) -> asyncio.Task:
         """Prepares the sequence and creates a task to run it"""
         try:
@@ -133,7 +134,7 @@ class Sequences:
 
         coro = self._exec_seq(calling_app=calling_app, namespace=namespace, entity_id=seq_eid, steps=cfg.steps, loop=cfg.loop)
         task = asyncio.create_task(coro, name=seq_eid)
-        self.AD.futures.add_future(calling_app, task)
+        self.AD.futures.add_future(calling_app, task, objectid)
 
         if ephemeral_entity:
             task.add_done_callback(lambda _: self.AD.loop.create_task(self.AD.state.remove_entity(self.namespace, seq_eid)))

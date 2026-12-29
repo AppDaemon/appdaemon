@@ -140,6 +140,66 @@ async def test_disabling_running_app_stops_dependents_and_reenabling_restores_th
 @pytest.mark.ci
 @pytest.mark.functional
 @pytest.mark.asyncio(loop_scope="session")
+async def test_scanner_unions_overlapping_dependency_closures_once(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "overlapping_scanner_dependencies.py"
+    copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+    config = tmp_path / "apps.yaml"
+    base = {"module": source.stem, "class": "HelloWorld"}
+    configs = {
+        APP_NAME: base,
+        DEPENDENCY: {**base, "dependencies": [APP_NAME]},
+        CREATED_APP: {**base, "dependencies": [APP_NAME]},
+    }
+    config.write_text(yaml.safe_dump(configs))
+    initial = {name: {**cfg, "config_path": config} for name, cfg in configs.items()}
+
+    async with configured_appdaemon(
+        app_cfgs=initial,
+        extra_ad_cfg={"app_dir": tmp_path},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        original_objects = {name: apps.objects[name] for name in configs}
+        stop_order = []
+        start_order = []
+        original_stop = apps.stop_app
+        original_start = apps.start_app
+
+        async def record_stop(app_name: str, *, delete: bool = False) -> bool:
+            stop_order.append(app_name)
+            return await original_stop(app_name, delete=delete)
+
+        async def record_start(app_name: str) -> None:
+            start_order.append(app_name)
+            await original_start(app_name)
+
+        monkeypatch.setattr(apps, "stop_app", record_stop)
+        monkeypatch.setattr(apps, "start_app", record_start)
+        old_mtime = source.stat().st_mtime
+        source.write_text(source.read_text() + "\n# shared dependency change\n")
+        os.utime(source, (old_mtime + 2, old_mtime + 2))
+
+        await apps.check_app_updates()
+
+        assert len(stop_order) == len(set(stop_order)) == len(configs)
+        assert set(stop_order) == set(configs)
+        assert stop_order.index(DEPENDENCY) < stop_order.index(APP_NAME)
+        assert stop_order.index(CREATED_APP) < stop_order.index(APP_NAME)
+        assert len(start_order) == len(set(start_order)) == len(configs)
+        assert set(start_order) == set(configs)
+        assert start_order.index(APP_NAME) < start_order.index(DEPENDENCY)
+        assert start_order.index(APP_NAME) < start_order.index(CREATED_APP)
+        assert all(apps.is_app_running(name) for name in configs)
+        assert all(apps.objects[name] is not original_objects[name] for name in configs)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
 async def test_editing_already_disabled_app_does_not_stop_manual_start(
     configured_appdaemon: ConfiguredAppDaemonFunc,
     tmp_path: Path,
@@ -200,7 +260,7 @@ async def test_failed_initialization_cleans_resources_before_retry(
                 await http.register_endpoint(callback, "other-endpoint", CREATED_APP)
                 await http.register_route(callback, "other-route", CREATED_APP)
             pending = asyncio.get_running_loop().create_future()
-            ad.futures.add_future(APP_NAME, pending)
+            ad.futures.add_future(APP_NAME, pending, apps.objects[APP_NAME].id)
             attempts = 0
             terminated = []
 
@@ -541,6 +601,59 @@ async def test_manual_start_hook_can_wait_for_another_app_initialized(
         await asyncio.wait_for(started[APP_NAME].wait(), timeout=1)
         await asyncio.wait_for(started[CREATED_APP].wait(), timeout=1)
 
+        assert apps.is_app_running(APP_NAME)
+        assert apps.is_app_running(CREATED_APP)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_scanner_termination_hook_can_start_another_app(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "scanner_nested_terminate.py"
+    copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+    config = tmp_path / "apps.yaml"
+    app_config = {"module": source.stem, "class": "HelloWorld"}
+    configs = {APP_NAME: app_config, CREATED_APP: app_config}
+    config.write_text(yaml.safe_dump(configs))
+    initial = {name: {**app_cfg, "config_path": config} for name, app_cfg in configs.items()}
+
+    async with configured_appdaemon(
+        app_cfgs=initial,
+        extra_ad_cfg={"app_dir": tmp_path},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        assert await apps.stop_app(CREATED_APP, delete=True)
+
+        created_initialized = asyncio.Event()
+        original_process_event = ad.events.process_event
+
+        async def watch_initialized(namespace, event):
+            await original_process_event(namespace, event)
+            if namespace == "admin" and event.get("event_type") == "app_initialized" and event.get("data", {}).get("app") == CREATED_APP:
+                created_initialized.set()
+
+        monkeypatch.setattr(ad.events, "process_event", watch_initialized)
+
+        retiring = apps.objects[APP_NAME]
+
+        async def start_nested_app():
+            await call_app_service(ad, "start", CREATED_APP)
+            await asyncio.wait_for(created_initialized.wait(), timeout=1)
+
+        monkeypatch.setattr(retiring.object, "terminate", start_nested_app, raising=False)
+        old_mtime = apps.config_filecheck.mtimes[config]
+        configs[APP_NAME]["option"] = "changed"
+        config.write_text(yaml.safe_dump(configs))
+        os.utime(config, (old_mtime + 1, old_mtime + 1))
+
+        await apps.check_app_updates()
+
+        assert apps.objects[APP_NAME] is not retiring
         assert apps.is_app_running(APP_NAME)
         assert apps.is_app_running(CREATED_APP)
 

@@ -67,6 +67,7 @@ class Services:
         callback: Callable,
         silent: bool = False,
         name: str | None = None,
+        objectid: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Register a service with AppDaemon. This method should only be used by AppDaemon internals.
@@ -91,6 +92,8 @@ class Services:
         )
 
         with self.services_lock:
+            if name is not None and objectid is not None:
+                self.AD.app_management.capture_app_generation(name, objectid)
             # first we confirm if the namespace exists
             if name and not self.AD.state.namespace_exists(namespace):
                 raise NamespaceException(f"Namespace {namespace}, doesn't exist")
@@ -108,6 +111,11 @@ class Services:
                 # there was a service already registered before
                 # so if a different app, we ask to deregister first
                 service_app = self.services[namespace][domain][service].get("__name")
+                service_objectid = self.services[namespace][domain][service].get("__objectid")
+                if service_app == name and service_objectid != objectid:
+                    raise RuntimeError(
+                        f"Service '{namespace}:{domain}:{service}' is still owned by an older generation of '{name}'"
+                    )
                 if service_app and service_app != name:
                     self.logger.warning(
                         f"This service '{domain}/{service}' already registered to a "
@@ -119,6 +127,7 @@ class Services:
             self.services[namespace][domain][service] = {
                 "callback": callback,
                 "__name": name,
+                "__objectid": objectid,
                 **kwargs
             }
 
@@ -132,7 +141,14 @@ class Services:
                 }
                 self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
 
-    def deregister_service(self, namespace: str, domain: str, service: str, name: str) -> bool:
+    def deregister_service(
+        self,
+        namespace: str,
+        domain: str,
+        service: str,
+        name: str,
+        objectid: str | None = None,
+    ) -> bool:
         """Used to unregister a service"""
 
         self.logger.debug(
@@ -153,6 +169,13 @@ class Services:
 
         # if it gets here, then time to deregister
         with self.services_lock:
+            definition = self.services.get(namespace, {}).get(domain, {}).get(service)
+            if (
+                definition is None
+                or definition.get("__name") != name
+                or (objectid is not None and definition.get("__objectid") != objectid)
+            ):
+                return False
             # it belongs to the app
             del self.services[namespace][domain][service]
 
@@ -182,11 +205,20 @@ class Services:
 
             return True
 
-    def clear_services(self, name: str) -> None:
+    def clear_services(self, name: str, objectid: str | None = None) -> None:
         """Clear any services registered by the app with the given name."""
         with self.services_lock:
             for app_service in self.list_app_services(name):
-                self.deregister_service(**app_service)
+                definition = self.services.get(app_service["namespace"], {}).get(
+                    app_service["domain"], {}
+                ).get(app_service["service"])
+                if definition is not None and (
+                    objectid is None or definition.get("__objectid") == objectid
+                ):
+                    self.deregister_service(
+                        **app_service,
+                        objectid=definition.get("__objectid"),
+                    )
 
     def list_services(self, ns: str = "global") -> list[dict[str, str]]:
         with self.services_lock:
@@ -212,12 +244,26 @@ class Services:
             if info.get("__name") == app_name
         ]
 
-    def set_external_service_policy(self, namespace: str, domain: str, service: str, policy: Policy) -> None:
+    def set_external_service_policy(
+        self,
+        namespace: str,
+        domain: str,
+        service: str,
+        policy: Policy,
+        *,
+        name: str | None = None,
+        objectid: str | None = None,
+    ) -> None:
         """Set the external policy for a registered service from trusted server code."""
         if not isinstance(policy, Policy):
             raise TypeError("Service authorization policy must be a Policy")
         with self.services_lock:
-            self.services[namespace][domain][service]["__external_policy"] = policy
+            definition = self.services[namespace][domain][service]
+            if objectid is not None and (
+                definition.get("__name") != name or definition.get("__objectid") != objectid
+            ):
+                raise RuntimeError("The service is no longer owned by this application generation")
+            definition["__external_policy"] = policy
 
     @staticmethod
     def _external_policy(policy: Policy) -> Policy:
@@ -357,6 +403,8 @@ class Services:
             ns = data.pop('namespace', namespace)
 
             service_def = self.services[namespace][domain][service]
+            owner_name = service_def.get("__name")
+            owner_id = service_def.get("__objectid")
             funcref = service_def["callback"]
 
             match isasync := service_def.pop("__async", 'auto'):
@@ -371,24 +419,28 @@ class Services:
             use_dictionary_unpacking = has_expanded_kwargs(funcref)
             funcref = functools.partial(funcref, ns, domain, service)
 
-            if isasync:
-                # it's a coroutine just await it.
-                if use_dictionary_unpacking:
-                    coro = funcref(**data)
-                else:
-                    coro = funcref(data)
-            else:
-                # It's not a coroutine, run it in an executor
-                if use_dictionary_unpacking:
+            async def invoke_service():
+                if owner_id is not None and (
+                    not isinstance(owner_name, str)
+                    or self.AD.app_management.get_app_instance(owner_name, owner_id) is None
+                ):
+                    raise RuntimeError("The service owner application generation is no longer active")
+                with self.services_lock:
+                    if self.services.get(namespace, {}).get(domain, {}).get(service) is not service_def:
+                        raise RuntimeError("The service registration changed before invocation")
+                if isasync:
+                    coro = funcref(**data) if use_dictionary_unpacking else funcref(data)
+                elif use_dictionary_unpacking:
                     coro = run_in_executor(self, funcref, **data)
                 else:
                     coro = run_in_executor(self, funcref, data)
+                return await coro
 
             @warning_decorator(error_text=f"Unexpected error calling service {ns}/{domain}/{service}")
             async def safe_service(self: 'Services'):
-                return await coro
+                return await invoke_service()
 
             self.AD.activity.record(SERVICES)
             if raise_errors:
-                return await coro
+                return await invoke_service()
             return await safe_service(self)

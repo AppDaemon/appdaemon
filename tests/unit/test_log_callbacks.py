@@ -495,6 +495,7 @@ async def test_user_event_filter_logs_are_not_suppressed():
             "listener": {
                 "handle": {
                     "name": "listener",
+                    "id": "test",
                     "type": "event",
                     "event": "__AD_LOG_EVENT",
                     "namespace": "admin",

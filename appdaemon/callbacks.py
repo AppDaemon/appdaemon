@@ -85,9 +85,24 @@ class Callbacks:
                         )
         return callbacks
 
-    async def clear_callbacks(self, name: str) -> None:
+    async def clear_callbacks(self, name: str, objectid: str | None = None) -> None:
         async with self.callbacks_lock:
-            if (callbacks := self.callbacks.pop(name, None)) is not None:
+            registered = self.callbacks.get(name)
+            if registered is None:
+                return
+            if objectid is None:
+                callbacks = self.callbacks.pop(name)
+            else:
+                callbacks = {
+                    handle: info
+                    for handle, info in registered.items()
+                    if info.get("id") == objectid
+                }
+                for handle in callbacks:
+                    registered.pop(handle)
+                if not registered:
+                    self.callbacks.pop(name, None)
+            if callbacks:
                 self.logger.debug("Clearing callbacks for %s", name)
                 for cid, info in callbacks.items():
                     match info:

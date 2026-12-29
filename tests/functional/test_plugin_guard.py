@@ -61,6 +61,7 @@ async def test_manual_start_requires_running_prerequisite(configured_appdaemon: 
 
         with pytest.raises(DependencyNotRunning):
             await apps.start_app(ANOTHER_APP)
+        assert apps.lifecycle_operations[-1].status == "blocked"
         assert not apps.is_app_running(ANOTHER_APP)
 
         await apps.create_app_object(APP_NAME)

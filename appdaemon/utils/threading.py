@@ -71,7 +71,7 @@ async def run_in_executor(self: Subsystem, fn: Callable[..., R], *args, **kwargs
             raise asyncio.CancelledError from err
         raise
 
-    self.AD.futures.add_future(self.name, future)
+    self.AD.futures.add_future(self.name, future, getattr(self, "_managed_id", None))
     return await future
 
 
@@ -104,7 +104,7 @@ def sync_decorator(coro_func: Callable[P, Awaitable[R]]) -> Callable[P, R]:
         coro = coro_func(self, *args, **kwargs)
         if in_main_thread:
             task = asyncio.create_task(coro)
-            ad.futures.add_future(self.name, task)
+            ad.futures.add_future(self.name, task, getattr(self, "_managed_id", None))
             return task
         else:
             return run_coroutine_threadsafe(self, coro, timeout=timeout)
@@ -133,7 +133,7 @@ def run_coroutine_threadsafe(self: "ADBase", coro: Coroutine[Any, Any, R], timeo
 
     if self.AD.loop.is_running():
         future = asyncio.run_coroutine_threadsafe(coro, self.AD.loop)
-        self.AD.futures.add_future(self.name, future)
+        self.AD.futures.add_future(self.name, future, getattr(self, "_managed_id", None))
         try:
             return future.result(timeout.total_seconds())
         except concurrent.futures.CancelledError:

@@ -46,6 +46,11 @@
 
 **Changes in Behavior**
 
+- Restarting an application now retires its previous execution and constructs a
+  fresh Python object. Instance variables are not carried across an app restart;
+  persist values that must survive by using AppDaemon state or another durable
+  store.
+
 ## 4.6.0 - Fix Issues Backlog (2026-12-20)
 
 **Features**

@@ -37,6 +37,7 @@ async def test_plugin_app_stop_removes_managed_object():
     app_management.logger = MagicMock()
     app_management.dependency_manager = MagicMock()
     app_management.dependency_manager.app_deps.rev_graph = {"example": set()}
+    app_management.objects = {}
     app_management.stop_app = AsyncMock(return_value=True)
 
     update_actions = UpdateActions()

@@ -1075,12 +1075,19 @@ class HTTP:
 
     # API
 
-    async def terminate_app(self, name):
-        if name in self.app_endpoints:
-            del self.app_endpoints[name]
-
-        if name in self.app_routes:
-            del self.app_routes[name]
+    async def terminate_app(self, name, objectid: str | None = None):
+        for registry in (self.app_endpoints, self.app_routes):
+            entries = registry.get(name)
+            if not entries:
+                continue
+            if objectid is None:
+                registry.pop(name, None)
+                continue
+            for handle, entry in tuple(entries.items()):
+                if entry.get("objectid") == objectid:
+                    entries.pop(handle)
+            if not entries:
+                registry.pop(name, None)
 
     def get_response(self, request, code, error):
         res = "<html><head><title>{} {}</title></head><body><h1>{} {}</h1>Error in API Call</body></html>".format(code, error, code, error)
@@ -1132,7 +1139,16 @@ class HTTP:
 
     # Routes, Status and Templates
 
-    async def register_endpoint(self, cb: Callable, endpoint: str, name: str, **kwargs: Optional[dict]) -> str:
+    async def register_endpoint(
+        self,
+        cb: Callable,
+        endpoint: str,
+        name: str,
+        objectid: str | None = None,
+        **kwargs: Optional[dict],
+    ) -> str:
+        if objectid is not None:
+            objectid = self.AD.app_management.capture_app_generation(name, objectid)
         handle = uuid.uuid4().hex
 
         # first we check to ensure that endpoint not been used before
@@ -1145,12 +1161,21 @@ class HTTP:
         if name not in self.app_endpoints:
             self.app_endpoints[name] = {}
 
-        self.app_endpoints[name][handle] = {"callback": cb, "endpoint": endpoint, "kwargs": kwargs}
+        self.app_endpoints[name][handle] = {
+            "callback": cb,
+            "endpoint": endpoint,
+            "objectid": objectid,
+            "kwargs": kwargs,
+        }
 
         return handle
 
-    async def deregister_endpoint(self, handle: str, name: str) -> None:
-        if name in self.app_endpoints and handle in self.app_endpoints[name]:
+    async def deregister_endpoint(self, handle: str, name: str, objectid: str | None = None) -> None:
+        if (
+            name in self.app_endpoints
+            and handle in self.app_endpoints[name]
+            and (objectid is None or self.app_endpoints[name][handle].get("objectid") == objectid)
+        ):
             del self.app_endpoints[name][handle]
 
     async def dispatch_app_endpoint(self, endpoint, request):
@@ -1187,6 +1212,11 @@ class HTTP:
 
             if self.app_endpoints.get(name, {}).get(handle) is not endpoint_record or endpoint_record.get("external_policy", ADMINISTRATOR) != policy:
                 raise AuthorizationDenied
+            if (
+                endpoint_record.get("objectid") is not None
+                and self.AD.app_management.get_app_instance(name, endpoint_record["objectid"]) is None
+            ):
+                return self.get_response(request, 404, "App Not Found")
             if asyncio.iscoroutinefunction(callback):
                 if use_dictionary_unpacking is True:
                     return await callback(args, **rargs)
@@ -1203,7 +1233,14 @@ class HTTP:
     #
     # App based Web Server
     #
-    async def register_route(self, cb: Callable, route: str, name: str, **kwargs: Optional[dict]) -> str:
+    async def register_route(
+        self,
+        cb: Callable,
+        route: str,
+        name: str,
+        objectid: str | None = None,
+        **kwargs: Optional[dict],
+    ) -> str:
         if not asyncio.iscoroutinefunction(cb):  # must be async function
             self.logger.warning(
                 ("Could not Register Callback for %s, using Route %s as Web Server Route. Callback must be Async"),
@@ -1212,6 +1249,8 @@ class HTTP:
             )
             return
 
+        if objectid is not None:
+            objectid = self.AD.app_management.capture_app_generation(name, objectid)
         handle = uuid.uuid4().hex
 
         # first we check to ensure that route not been used before
@@ -1224,19 +1263,39 @@ class HTTP:
         if name not in self.app_routes:
             self.app_routes[name] = {}
 
-        self.app_routes[name][handle] = {"callback": cb, "route": route, "kwargs": kwargs}
+        self.app_routes[name][handle] = {
+            "callback": cb,
+            "route": route,
+            "objectid": objectid,
+            "kwargs": kwargs,
+        }
 
         return handle
 
-    async def deregister_route(self, handle, name):
-        if name in self.app_routes and handle in self.app_routes[name]:
+    async def deregister_route(self, handle, name, objectid: str | None = None):
+        if (
+            name in self.app_routes
+            and handle in self.app_routes[name]
+            and (objectid is None or self.app_routes[name][handle].get("objectid") == objectid)
+        ):
             del self.app_routes[name][handle]
 
-    def set_external_endpoint_policy(self, name: str, handle: str, policy: Policy, *, route: bool = False) -> None:
+    def set_external_endpoint_policy(
+        self,
+        name: str,
+        handle: str,
+        policy: Policy,
+        *,
+        route: bool = False,
+        objectid: str | None = None,
+    ) -> None:
         """Set an app endpoint or route's external authorization policy."""
         if not isinstance(policy, Policy):
             raise TypeError("Endpoint authorization policy must be a Policy")
         registry = self.app_routes if route else self.app_endpoints
+        entry = registry[name][handle]
+        if objectid is not None and entry.get("objectid") != objectid:
+            raise RuntimeError("The HTTP handler is no longer owned by this application generation")
         registry[name][handle]["external_policy"] = policy
 
     def _is_public_app_handler(self, identifier: str | None, *, route: bool) -> bool:
@@ -1280,6 +1339,11 @@ class HTTP:
                 await _authorize_request(self, request, policy, "http.app_route")
                 if self.app_routes.get(name, {}).get(handle) is not route_record or route_record.get("external_policy", ADMINISTRATOR) != policy:
                     raise AuthorizationDenied
+                if (
+                    route_record.get("objectid") is not None
+                    and self.AD.app_management.get_app_instance(name, route_record["objectid"]) is None
+                ):
+                    return self.get_web_response(request, "404", "App Not Found")
             except AuthenticationRequired:
                 return web.Response(status=401, text="Unauthorized")
             except AuthorizationDenied:
@@ -1291,7 +1355,7 @@ class HTTP:
 
             try:
                 task = asyncio.create_task(callback(request, rargs))
-                self.AD.futures.add_future(name, task)
+                self.AD.futures.add_future(name, task, route_record["objectid"])
                 return await task
             except asyncio.CancelledError:
                 code = 504

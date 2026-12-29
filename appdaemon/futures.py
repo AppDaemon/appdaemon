@@ -18,20 +18,26 @@ class Futures:
     """Reference to the top-level AppDaemon container object"""
     futures: dict[str , list[asyncio.Future | Future]]
     """Dictionary of futures registered by app name"""
+    future_generations: dict[asyncio.Future | Future, str | None]
 
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
         self.logger = self.AD.logging.get_child("_futures")
         self.futures = defaultdict(list)
+        self.future_generations = {}
 
-    def add_future(self, app_name: str, future: asyncio.Future | Future):
+    def add_future(self, app_name: str, future: asyncio.Future | Future, objectid: str | None = None):
         """Add a future to the registry and a callback that removes itself from the registry after it finishes."""
         self.futures[app_name].append(future)
+        self.future_generations[future] = objectid
+
         def safe_remove(f):
             try:
                 self.futures[app_name].remove(f)
             except ValueError:
                 pass
+            self.future_generations.pop(f, None)
+
         future.add_done_callback(safe_remove)
 
         match future:
@@ -48,6 +54,20 @@ class Futures:
                 self.logger.debug(f"Cancelling future {future}")
             future.cancel()
 
-    def cancel_futures(self, app_name: str):
-        for f in self.futures.pop(app_name, []):
+    def cancel_futures(self, app_name: str, objectid: str | None = None):
+        registered = self.futures.get(app_name, [])
+        if objectid is None:
+            futures = list(registered)
+        else:
+            futures = [
+                future for future in registered
+                if self.future_generations.get(future) == objectid
+            ]
+        for f in futures:
+            try:
+                registered.remove(f)
+            except ValueError:
+                pass
             self.cancel_future(f)
+        if not registered:
+            self.futures.pop(app_name, None)

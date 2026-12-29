@@ -168,12 +168,14 @@ class Scheduler:
         pin: bool | None = None,
         pin_thread: int | None = None,
         callback_kwargs: dict[str, Any] | None = None,
+        objectid: str | None = None,
         **kwargs,
     ) -> str:
         interval = interval if interval is not None else timedelta()
         offset = offset if offset is not None else timedelta()
         if callback_kwargs is not None:
             kwargs.update(callback_kwargs)
+        objectid = self.AD.app_management.capture_app_generation(name, objectid)
 
         assert isinstance(aware_dt, datetime), "aware_dt must be a datetime object"
         assert aware_dt.tzinfo is not None, "aware_dt must be timezone aware"
@@ -212,7 +214,7 @@ class Scheduler:
 
         self.schedule[name][handle] = {
             "name": name,
-            "id": self.AD.app_management.objects[name].id,
+            "id": objectid,
             "callback": callback,
             "timestamp": timestamp,
             "interval": interval,
@@ -405,7 +407,7 @@ class Scheduler:
                     {
                         "id": uuid_,
                         "name": name,
-                        "objectid": self.AD.app_management.objects[name].id,
+                        "objectid": args["id"],
                         "type": "state",
                         "function": args["callback"],
                         "attribute": args["kwargs"]["__attribute"],
@@ -450,7 +452,7 @@ class Scheduler:
                     {
                         "id": uuid_,
                         "name": name,
-                        "objectid": self.AD.app_management.objects[name].id,
+                        "objectid": args["id"],
                         "type": "scheduler",
                         "function": args["callback"],
                         "pin_app": args["pin_app"],
@@ -526,11 +528,24 @@ class Scheduler:
         assert isinstance(aware_next, datetime) and aware_next.tzinfo is not None, "aware_start must be a timezone aware datetime"
         return aware_next
 
-    async def terminate_app(self, name: str):
-        if app_sched := self.schedule.pop(name, False):
-            assert isinstance(app_sched, dict), "app_sched must be a dict"
-            for id_ in app_sched:
-                await self.AD.state.remove_entity("admin", f"scheduler_callback.{id_}")
+    async def terminate_app(self, name: str, objectid: str | None = None):
+        app_sched = self.schedule.get(name)
+        if not app_sched:
+            return
+        if objectid is None:
+            removed = self.schedule.pop(name)
+        else:
+            removed = {
+                handle: entry
+                for handle, entry in app_sched.items()
+                if entry.get("id") == objectid
+            }
+            for handle in removed:
+                app_sched.pop(handle)
+            if not app_sched:
+                self.schedule.pop(name, None)
+        for id_ in removed:
+            await self.AD.state.remove_entity("admin", f"scheduler_callback.{id_}")
 
     def is_realtime(self) -> bool:
         return self.AD.real_time

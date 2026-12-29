@@ -81,6 +81,7 @@ class ADAPI:
     def __init__(self, ad: AppDaemon, config_model: "AppConfig"):
         self.AD = ad
         self.config_model = config_model
+        self._managed_id = uuid.uuid4().hex
         self.dashboard_dir = None
 
         if self.AD.http is not None:
@@ -101,6 +102,16 @@ class ADAPI:
 
         self.constraints = []
         self.dialogflow_v = 2
+
+    def _ensure_active_generation(self) -> str:
+        managed = self.AD.app_management.objects.get(self.name)
+        if (
+            managed is None
+            or managed.id != self._managed_id
+            or managed.retiring
+        ):
+            raise RuntimeError(f"Application generation for '{self.name}' is no longer active")
+        return self._managed_id
 
     @staticmethod
     def _sub_stack(msg):
@@ -411,6 +422,7 @@ class ADAPI:
         return await self.AD.logging.add_log_callback(
             namespace=namespace,
             name=self.name,
+            objectid=self._ensure_active_generation(),
             callback=callback,
             level=level,
             log=log,
@@ -1315,7 +1327,9 @@ class ADAPI:
         endpoint = endpoint or self.name
 
         if self.AD.http is not None:
-            return await self.AD.http.register_endpoint(callback, endpoint, self.name, **kwargs)
+            return await self.AD.http.register_endpoint(
+                callback, endpoint, self.name, objectid=self._ensure_active_generation(), **kwargs
+            )
         else:
             self.logger.warning(
                 "register_endpoint for %s failed - HTTP component is not configured",
@@ -1337,11 +1351,17 @@ class ADAPI:
             >>> self.deregister_endpoint(handle)
 
         """
-        await self.AD.http.deregister_endpoint(handle, self.name)
+        await self.AD.http.deregister_endpoint(handle, self.name, self._managed_id)
 
     def set_external_endpoint_policy(self, handle: str, policy: Policy, *, route: bool = False) -> None:
         """Set the external policy for one of this app's registered endpoints or routes."""
-        self.AD.http.set_external_endpoint_policy(self.name, handle, policy, route=route)
+        self.AD.http.set_external_endpoint_policy(
+            self.name,
+            handle,
+            policy,
+            route=route,
+            objectid=self._ensure_active_generation(),
+        )
 
     #
     # Web Route
@@ -1387,7 +1407,9 @@ class ADAPI:
             route = self.name
 
         if self.AD.http is not None:
-            return await self.AD.http.register_route(callback, route, self.name, **kwargs)
+            return await self.AD.http.register_route(
+                callback, route, self.name, objectid=self._ensure_active_generation(), **kwargs
+            )
         else:
             self.logger.warning("register_route for %s filed - HTTP component is not configured", route)
             return None
@@ -1406,7 +1428,7 @@ class ADAPI:
             >>> self.deregister_route(handle)
 
         """
-        await self.AD.http.deregister_route(handle, self.name)
+        await self.AD.http.deregister_route(handle, self.name, self._managed_id)
 
     #
     # State
@@ -1612,6 +1634,7 @@ class ADAPI:
             pin=pin,
             pin_thread=pin_thread,
             kwargs=kwargs,
+            objectid=self._ensure_active_generation(),
         )  # fmt: skip
 
         match entity_id:
@@ -1879,13 +1902,21 @@ class ADAPI:
                 callback=cb,
                 __async="auto",
                 name=self.name,
+                objectid=self._ensure_active_generation(),
                 **kwargs
             )  # fmt: skip
 
     def set_external_service_policy(self, service: str, policy: Policy, namespace: str | None = None) -> None:
         """Set the external authorization policy for a registered service."""
         domain, service_name = service.split("/", 1)
-        self.AD.services.set_external_service_policy(namespace or self.namespace, domain, service_name, policy)
+        self.AD.services.set_external_service_policy(
+            namespace or self.namespace,
+            domain,
+            service_name,
+            policy,
+            name=self.name,
+            objectid=self._ensure_active_generation(),
+        )
 
     def register_external_event(self, event: str, namespace: str | None = None) -> ExternalEventProducer:
         """Register a trusted producer for an externally visible general event."""
@@ -1918,7 +1949,12 @@ class ADAPI:
         namespace = namespace if namespace is not None else self.namespace
         self.logger.debug("deregister_service: %s, %s", service, namespace)
         self._check_service(service)
-        return self.AD.services.deregister_service(namespace, *service.split("/"), name=self.name)
+        return self.AD.services.deregister_service(
+            namespace,
+            *service.split("/"),
+            name=self.name,
+            objectid=self._managed_id,
+        )
 
     def list_services(self, namespace: str = "global") -> list[dict[str, str]]:
         """List all services available within AppDaemon
@@ -2087,7 +2123,12 @@ class ADAPI:
         self.logger.debug("Calling run_sequence() for %s from %s", sequence, self.name)
 
         try:
-            task = self.AD.sequences.run_sequence(self.name, namespace, deepcopy(sequence))
+            task = self.AD.sequences.run_sequence(
+                self.name,
+                namespace,
+                deepcopy(sequence),
+                objectid=self._ensure_active_generation(),
+            )
             return await task
         except ade.AppDaemonException as e:
             new_exc = ade.SequenceExecutionFail(f"run_sequence() failed from app '{self.name}'")
@@ -2238,6 +2279,7 @@ class ADAPI:
             pin=pin,
             pin_thread=pin_thread,
             kwargs=kwargs,
+            objectid=self._ensure_active_generation(),
         )  # fmt: skip
 
         match event:
@@ -2847,6 +2889,7 @@ class ADAPI:
         sched_func = functools.partial(callback, *args)
         return await self.AD.sched.insert_schedule(
             name=self.name,
+            objectid=self._ensure_active_generation(),
             aware_dt=exec_time,
             callback=sched_func,
             callback_kwargs=kwargs,
@@ -3388,6 +3431,7 @@ class ADAPI:
 
         return await self.AD.sched.insert_schedule(
             name=self.name,
+            objectid=self._ensure_active_generation(),
             aware_dt=next_period,
             callback=functools.partial(callback, *args),
             repeat=True,
@@ -3467,6 +3511,7 @@ class ADAPI:
         self.logger.debug(f"Registering run_at_sunset at {sunset + offset_td} with {args}, {kwargs}")
         return await self.AD.sched.insert_schedule(
             name=self.name,
+            objectid=self._ensure_active_generation(),
             aware_dt=sunset,
             callback=functools.partial(callback, *args),
             repeat=repeat,
@@ -3545,6 +3590,7 @@ class ADAPI:
         self.logger.debug(f"Registering run_at_sunrise at {sunrise + offset_td} with {args}, {kwargs}")
         return await self.AD.sched.insert_schedule(
             name=self.name,
+            objectid=self._ensure_active_generation(),
             aware_dt=sunrise,
             callback=functools.partial(callback, *args),
             repeat=repeat,
@@ -3642,8 +3688,10 @@ class ADAPI:
             >>> await self.run_in_executor(self.run_request)
 
         """
+        objectid = self._ensure_active_generation()
         preloaded_function = functools.partial(func, *args, **kwargs)
         future = self.AD.loop.run_in_executor(self.AD.executor, preloaded_function)
+        self.AD.futures.add_future(self.name, future, objectid)
         return await future
 
     def submit_to_executor(
@@ -3691,11 +3739,12 @@ class ADAPI:
 
         """
 
+        objectid = self._ensure_active_generation()
         # get stuff we'll need to fake scheduler call
         sched_data = {
             "id": uuid.uuid4().hex,
             "name": self.name,
-            "objectid": self.AD.app_management.objects[self.name].id,
+            "objectid": objectid,
             "type": "scheduler",
             "function": callback,
             "pin_app": self.get_app_pin(),
@@ -3717,7 +3766,7 @@ class ADAPI:
             self.logger.debug("Adding add_done_callback for future %s for %s", future, self.name)
             future.add_done_callback(callback_inner)
 
-        self.AD.futures.add_future(self.name, future)
+        self.AD.futures.add_future(self.name, future, objectid)
         return future
 
     @sync_decorator
@@ -3769,6 +3818,7 @@ class ADAPI:
             >>> task = self.create_task(asyncio.sleep(3), callback=self.my_callback, my_kwarg="special value")
 
         """
+        objectid = self._ensure_active_generation()
         managed_object = self.AD.app_management.objects[self.name]
         # get stuff we'll need to fake scheduler call
         sched_data = {
@@ -3796,7 +3846,7 @@ class ADAPI:
             # Use the native python mechanism to add a callback to the task.
             task.add_done_callback(callback_inner)
 
-        self.AD.futures.add_future(self.name, task)
+        self.AD.futures.add_future(self.name, task, objectid)
         return task
 
     @staticmethod

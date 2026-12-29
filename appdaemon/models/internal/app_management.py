@@ -186,6 +186,7 @@ class ManagedObject:
     pin_thread: int | None = None
     running: bool = False
     manually_stopped: bool = False
+    retiring: bool = False
     callback_counter: int = 0
     lock: threading.RLock = field(init=False, default_factory=threading.RLock)
 
@@ -193,3 +194,22 @@ class ManagedObject:
         """Increments the callback counter"""
         with self.lock:
             self.callback_counter += n
+
+
+@dataclass
+class LifecycleOperation:
+    target: str
+    requested: Literal["start", "stop", "restart"]
+    generation: str | None = None
+    result_generation: str | None = None
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    status: Literal[
+        "pending",
+        "running",
+        "succeeded",
+        "conflict",
+        "cancelled",
+        "failed",
+        "blocked",
+    ] = "pending"
+    diagnostic: str | None = None

@@ -642,6 +642,7 @@ class Logging(metaclass=Singleton):
         pin: bool | None = None,
         pin_thread: int | None = None,
         log: str | None = None,
+        objectid: str | None = None,
         **kwargs
     ) -> list[str]:
         """Adds a callback for log which is called internally by apps.
@@ -658,12 +659,14 @@ class Logging(metaclass=Singleton):
             A list of callback handles, one for each logging level at or above the given level.
 
         """
+        objectid = self.AD.app_management.capture_app_generation(name, objectid)
         pin_app, pin_thread =self.AD.threading.determine_thread(name, pin, pin_thread)
 
         #
         # Add the callback
         #
         async with self.AD.callbacks.callbacks_lock:
+            objectid = self.AD.app_management.capture_app_generation(name, objectid)
             if name not in self.AD.callbacks.callbacks:
                 self.AD.callbacks.callbacks[name] = {}
 
@@ -678,7 +681,7 @@ class Logging(metaclass=Singleton):
                     cb_kwargs["level"] = thislevel
                     self.AD.callbacks.callbacks[name][handle] = {
                         "name": name,
-                        "id": self.AD.app_management.objects[name].id,
+                        "id": objectid,
                         "type": "log",
                         "function": callback,
                         "namespace": namespace,
@@ -701,6 +704,7 @@ class Logging(metaclass=Singleton):
                             callback=None,
                             repeat=False,
                             type_=None,
+                            objectid=objectid,
                             __log_handle=handle,
                         )
 
@@ -749,7 +753,7 @@ class Logging(metaclass=Singleton):
                                     {
                                         "id": uuid_,
                                         "name": name,
-                                        "objectid": self.AD.app_management.objects[name].id,
+                                        "objectid": callback["id"],
                                         "type": "log",
                                         "function": callback["function"],
                                         "data": data,
