@@ -2,6 +2,7 @@ import asyncio
 import os
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -119,6 +120,39 @@ async def test_retiring_generation_cannot_clean_replacement(
         assert not replacement_future.cancelled()
         assert replacement.running
         assert await apps.get_state(APP_NAME) == "idle"
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_derived_apis_share_the_app_generation(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with configured_appdaemon(
+        app_cfgs={APP_NAME: {"module": "hello", "class": "BaseHelloWorld"}},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        assert apps.objects[APP_NAME].running
+        app = apps.objects[APP_NAME].object
+        mqtt = SimpleNamespace(
+            api_module="appdaemon.plugins.mqtt.mqttapi", api_class="Mqtt", namespace="default", namespaces=[]
+        )
+        monkeypatch.setitem(ad.plugins.config, "MQTT", mqtt)
+
+        async def callback(*_args, **_kwargs):
+            pass
+
+        derived = [app.get_ad_api(), await app.get_plugin_api("MQTT")]
+        for api in derived:
+            await api.listen_event(callback, "derived-api-event")
+
+        await apps.restart_app(APP_NAME)
+
+        for api in derived:
+            with pytest.raises(RuntimeError, match="no longer active"):
+                await api.listen_event(callback, "late-derived-api-event")
 
 
 @pytest.mark.ci

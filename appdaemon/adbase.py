@@ -1,4 +1,5 @@
 import threading
+import uuid
 from functools import wraps
 from logging import Logger
 from pathlib import Path
@@ -93,6 +94,7 @@ class ADBase:
     def __init__(self, ad: "AppDaemon", config_model: "AppConfig"):
         self.AD = ad
         self.config_model = config_model
+        self._managed_id = uuid.uuid4().hex
         self.config = self.AD.config.model_dump(by_alias=True, exclude_unset=True)
         self.namespace = "default"
         self.dashboard_dir = None
@@ -177,14 +179,21 @@ class ADBase:
     #
 
     def get_ad_api(self) -> ADAPI:
-        return ADAPI(self.AD, self.config_model)
+        return self._share_generation(ADAPI(self.AD, self.config_model))
 
     @sync_decorator
     async def get_plugin_api(self, plugin_name: str):
         """Get the plugin API for a specific plugin."""
         if isinstance(cfg := self.app_config.root.get(self.name), AppConfig):
-            return self.AD.plugins.get_plugin_api(plugin_name, cfg)
+            if api := self.AD.plugins.get_plugin_api(plugin_name, cfg):
+                return self._share_generation(api)
+            return None
         self.logger.warning("No plugin API available for app '%s'", self.name)
+
+    def _share_generation(self, api: ADAPI) -> ADAPI:
+        # Registrations made through a derived API belong to this app instance
+        api._managed_id = self._managed_id
+        return api
 
     #
     # Constraints

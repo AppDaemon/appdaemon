@@ -1,4 +1,10 @@
 from appdaemon.adapi import ADAPI
+from appdaemon.adbase import ADBase
+
+
+class BaseHelloWorld(ADBase):
+    def initialize(self):
+        pass
 
 
 class HelloWorld(ADAPI):

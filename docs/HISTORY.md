@@ -35,6 +35,7 @@
 - Streamlined annoying thread count messages
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
+- Fix `Application generation ... is no longer active` when registering callbacks through APIs from `get_plugin_api()` or `get_ad_api()`, and fix `ADBase`-only apps failing to start
 
 **Breaking Changes**
 
