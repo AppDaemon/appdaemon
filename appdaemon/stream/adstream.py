@@ -54,7 +54,12 @@ class ADStream:
         rh = RequestHandler(self.AD, self, handle, request)
         with self.handlers_lock:
             self.handlers[handle] = rh
-        return await rh.stream.run()
+        try:
+            return await rh.stream.run()
+        except BaseException:
+            with self.handlers_lock:
+                self.handlers.pop(handle, None)
+            raise
 
     async def on_disconnect(self, handle):
         with self.handlers_lock:
