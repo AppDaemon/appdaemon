@@ -17,7 +17,7 @@ class Dummy(adbase.ADBase, adapi.ADAPI):
         self.config = self.AD.config.model_dump(by_alias=True, exclude_unset=True)
         self.args = self.config_model.model_dump(by_alias=True, exclude_unset=True)
 
-        self.logger = self._logging.get_child(self.name)
+        self.logger = self._logging.get_child(self.name, is_app=True)
         self.err = self._logging.get_error().getChild(self.name)
 
     @property

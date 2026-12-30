@@ -10,6 +10,7 @@ from logging import Logger
 from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, TypeVar
 
 from .functools import unwrapped
+from .log_context import executor_context
 from .parse import parse_timedelta
 from .str import format_timedelta
 
@@ -61,7 +62,7 @@ async def run_in_executor(self: Subsystem, fn: Callable[..., R], *args, **kwargs
     executor_name = type(self.AD.executor).__name__
     self.AD.threading.logger.debug(f"Running {function_name} in the {executor_name}")
 
-    preloaded_function = functools.partial(fn, *args, **kwargs)
+    preloaded_function = functools.partial(executor_context().run, fn, *args, **kwargs)
     try:
         future = self.AD.loop.run_in_executor(executor=self.AD.executor, func=preloaded_function)
     except RuntimeError as err:
