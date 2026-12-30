@@ -67,6 +67,9 @@ class MqttPlugin(PluginBase):
 
         self.mqtt_wildcards = list()
         self.mqtt_binary_topics = list()
+        self.subscription_owners: dict[str, set[tuple[str, str]]] = {}
+        for topic in self.config.client_topics:
+            self.subscription_owners[topic] = {("plugin", self.generation)}
         self.mqtt_connect_event = None
         self.mqtt_lock = Lock()
 
@@ -82,9 +85,9 @@ class MqttPlugin(PluginBase):
                 self.config.client_host,
                 self.config.client_port,
             )
-            client_topics = copy.deepcopy(self.config.client_topics)
+            client_topics = list(self.subscription_owners)
             for topic in client_topics:
-                self.mqtt_unsubscribe(topic)
+                self.mqtt_unsubscribe(topic, preserve_ownership=True)
 
             result = self.mqtt_client.publish(
                 self.config.will_topic,
@@ -97,9 +100,24 @@ class MqttPlugin(PluginBase):
             self.mqtt_client.disconnect()  # disconnect cleanly
 
         self.mqtt_client.loop_stop()
+        self.mqtt_connected = False
+        self.initialized = False
+        self.ready_event.clear()
+
+    async def administrative_reconnect_transport(self) -> None:
+        if self.mqtt_connect_event is None:
+            self.mqtt_connect_event = asyncio.Event()
+        self.mqtt_connect_event.clear()
+        await utils.run_in_executor(self, self.start_mqtt_service, False)
 
     def mqtt_on_connect(self, client, userdata, flags, rc):
         try:
+            manager = getattr(self.AD, "plugins", None)
+            entry_method = getattr(manager, "_plugin_entry", None)
+            if callable(entry_method):
+                found = entry_method(self.name)
+                if isinstance(found, tuple) and found[1].get("object") is not self:
+                    return
             err_msg = ""
             # means connection was successful
             if rc == 0:
@@ -120,14 +138,20 @@ class MqttPlugin(PluginBase):
                 #
                 # Register MQTT Services
                 #
-                self.AD.services.register_service(self.namespace, "mqtt", "subscribe", self.call_plugin_service)
-                self.AD.services.register_service(self.namespace, "mqtt", "unsubscribe", self.call_plugin_service)
-                self.AD.services.register_service(self.namespace, "mqtt", "publish", self.call_plugin_service)
+                self.AD.services.register_service(
+                    self.namespace, "mqtt", "subscribe", self.call_plugin_service, app_owner_aware=True
+                )
+                self.AD.services.register_service(
+                    self.namespace, "mqtt", "unsubscribe", self.call_plugin_service, app_owner_aware=True
+                )
+                self.AD.services.register_service(
+                    self.namespace, "mqtt", "publish", self.call_plugin_service, app_owner_aware=True
+                )
 
-                client_topics = copy.deepcopy(self.config.client_topics)
-
-                for topic in client_topics:
-                    self.mqtt_subscribe(topic, self.config.client_qos)
+                for topic in list(self.subscription_owners):
+                    owner_keys = self.subscription_owners[topic]
+                    for owner in owner_keys:
+                        self.mqtt_subscribe(topic, self.config.client_qos, owner)
 
                 self.mqtt_connected = True
 
@@ -165,6 +189,16 @@ class MqttPlugin(PluginBase):
 
     def mqtt_on_disconnect(self, client, userdata, rc):
         try:
+            manager = getattr(self.AD, "plugins", None)
+            entry_method = getattr(manager, "_plugin_entry", None)
+            if callable(entry_method):
+                found = entry_method(self.name)
+                if isinstance(found, tuple) and found[1].get("object") is not self:
+                    return
+            if getattr(self, "administrative_disconnect", False):
+                self.initialized = False
+                self.mqtt_connected = False
+                return
             # unexpected disconnection
             if rc != 0 and not self.AD.stopping:
                 self.initialized = False
@@ -188,6 +222,12 @@ class MqttPlugin(PluginBase):
 
     def mqtt_on_message(self, client, userdata, msg):
         try:
+            manager = getattr(self.AD, "plugins", None)
+            entry_method = getattr(manager, "_plugin_entry", None)
+            if callable(entry_method):
+                found = entry_method(self.name)
+                if isinstance(found, tuple) and found[1].get("object") is not self:
+                    return
             self.update_perf(updates_recv=1, bytes_recv=len(msg.payload))
             self.record_payload(received=len(msg.payload))
             self.logger.debug("Message Received: Topic = %s, Payload = %s", msg.topic, msg.payload)
@@ -232,7 +272,7 @@ class MqttPlugin(PluginBase):
             return len(str(payload).encode("utf-8"))
         return len(payload)
 
-    def mqtt_subscribe(self, topic, qos):
+    def mqtt_subscribe(self, topic, qos, owner: tuple[str, str] | None = None):
         self.logger.debug("Subscribing to Topic: %s, with Qos %s", topic, qos)
 
         result = None
@@ -243,17 +283,13 @@ class MqttPlugin(PluginBase):
                 result = self.mqtt_client.subscribe(topic, qos)
                 if result[0] == 0:
                     self.logger.debug("Subscription to Topic %s Successful", topic)
-                    if topic not in self.config.client_topics:
-                        self.config.client_topics.append(topic)
-
+                    owner_key = owner or ("plugin", self.generation)
+                    self.subscription_owners.setdefault(topic, set()).add(owner_key)
                     if "#" in topic or "+" in topic:
                         # its a wildcard
                         self.add_mqtt_wildcard(topic)
 
                 else:
-                    if topic in self.config.client_topics:
-                        self.config.client_topics.remove(topic)
-
                     self.logger.debug(
                         "Subscription to Topic %s Unsuccessful, as Client possibly not currently connected",
                         topic,
@@ -267,21 +303,28 @@ class MqttPlugin(PluginBase):
 
         return result
 
-    def mqtt_unsubscribe(self, topic):
+    def mqtt_unsubscribe(self, topic, owner: tuple[str, str] | None = None, *, preserve_ownership: bool = False):
         self.logger.debug("Unsubscribing from Topic: %s", topic)
 
         result = None
         try:
             with self.mqtt_lock:
+                if not preserve_ownership:
+                    owner_key = owner or ("plugin", self.generation)
+                    owners = self.subscription_owners.get(topic)
+                    if owners is not None:
+                        owners.discard(owner_key)
+                        if owners:
+                            return (0, 0)
+                        self.subscription_owners.pop(topic, None)
+
                 self.update_perf(requests_sent=1, bytes_sent=len(json.dumps(topic)))
                 result = self.mqtt_client.unsubscribe(topic)
                 if result[0] == 0:
                     self.logger.debug("Unsubscription from Topic %s Successful", topic)
-                    if topic in self.config.client_topics:
-                        self.config.client_topics.remove(topic)
-
-                    self.remove_mqtt_binary(topic)
-                    self.remove_mqtt_wildcard(topic)
+                    if not preserve_ownership:
+                        self.remove_mqtt_binary(topic)
+                        self.remove_mqtt_wildcard(topic)
 
                 else:
                     self.logger.warning("Unsubscription from Topic %s was not Successful", topic)
@@ -294,8 +337,13 @@ class MqttPlugin(PluginBase):
 
         return result
 
-    async def call_plugin_service(self, namespace, domain, service, kwargs):
+    async def call_plugin_service(self, namespace, domain, service, kwargs, *, app_owner: tuple[str, str] | None = None):
         result = None
+        owner = (
+            ("app", f"{app_owner[0]}:{app_owner[1]}")
+            if app_owner is not None
+            else ("plugin", self.generation)
+        )
         if "topic" in kwargs:
             if not self.mqtt_connected:  # ensure mqtt plugin is connected
                 self.logger.warning("Attempt to call Mqtt Service while disconnected: %s", service)
@@ -326,18 +374,29 @@ class MqttPlugin(PluginBase):
                         )
 
                 elif service == "subscribe":
-                    if topic not in self.config.client_topics:
-                        result = await utils.run_in_executor(self, self.mqtt_subscribe, topic, qos)
+                    if topic not in self.subscription_owners:
+                        result = await utils.run_in_executor(self, self.mqtt_subscribe, topic, qos, owner)
+                    elif owner[0] == "app":
+                        result = await utils.run_in_executor(self, self.mqtt_subscribe, topic, qos, owner)
 
                     else:
                         self.logger.info("Topic %s already subscribed to", topic)
 
                 elif service == "unsubscribe":
-                    if topic in self.config.client_topics:
-                        result = await utils.run_in_executor(self, self.mqtt_unsubscribe, topic)
-
+                    if topic in self.subscription_owners:
+                        result = await utils.run_in_executor(
+                            self,
+                            self.mqtt_unsubscribe,
+                            topic,
+                            owner,
+                        )
                     else:
-                        self.logger.info("Topic %s already unsubscribed from", topic)
+                        result = await utils.run_in_executor(
+                            self,
+                            self.mqtt_unsubscribe,
+                            topic,
+                            owner,
+                        )
 
                 else:
                     self.logger.warning("Wrong Service Call %s for MQTT", service)
@@ -396,8 +455,20 @@ class MqttPlugin(PluginBase):
         if topic in self.mqtt_binary_topics:
             self.mqtt_binary_topics.remove(topic)
             return True
-
         return False
+
+    def unsubscribe_app_generation(self, app_name: str, generation: str) -> None:
+        owner = ("app", f"{app_name}:{generation}")
+        for topic in list(self.subscription_owners):
+            owners = self.subscription_owners.get(topic)
+            if owners is None or owner not in owners:
+                continue
+            owners.discard(owner)
+            if owners:
+                continue
+            self.subscription_owners.pop(topic, None)
+            if self.mqtt_connected:
+                self.mqtt_unsubscribe(topic, owner)
 
     async def mqtt_client_state(self) -> bool:
         return self.mqtt_connected
@@ -437,6 +508,10 @@ class MqttPlugin(PluginBase):
         self.mqtt_connect_event = asyncio.Event()
 
         while not self.AD.stopping:
+            if getattr(self, "administrative_disconnect", False):
+                self.ready_event.clear()
+                await self._administrative_reconnect_event.wait()
+                continue
             while (not self.initialized or not already_initialized) and not self.AD.stopping:  # continue until initialization is successful
                 if not already_initialized and not already_notified:  # if it had connected before, it need not run this. Run if just trying for the first time
                     try:
@@ -449,8 +524,13 @@ class MqttPlugin(PluginBase):
                             self.config.client_port,
                         )
 
-                        # meaning it should start anyway even if broker is down
-                        if self.config.force_start:
+                        operation = self.AD.plugins._active_plugin_lifecycle_operations.get(self.name)
+                        administrative_recovery = (
+                            operation is not None
+                            and operation.status == "running"
+                            and operation.requested in {"reconnect", "restart"}
+                        )
+                        if self.config.force_start and not administrative_recovery:
                             self.mqtt_connected = True
                         else:
                             self.mqtt_client.loop_stop()
@@ -464,13 +544,13 @@ class MqttPlugin(PluginBase):
 
                 # meaning the client has connected to the broker
                 if self.mqtt_connected:
+                    self.initialized = True
+                    self.ready_event.set()
                     await self.notify_plugin_started(meta, state)
                     self.first_time = False
                     already_notified = False
                     already_initialized = True
                     self.logger.info("MQTT Plugin initialization complete")
-                    self.initialized = True
-                    self.ready_event.set()
                 else:
                     if not already_notified and already_initialized:
                         await self.AD.plugins.notify_plugin_stopped(self.name, self.namespace)

@@ -141,6 +141,21 @@ class Services:
                 }
                 self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
 
+    def get_service_owner(
+        self,
+        namespace: str,
+        domain: str,
+        service: str,
+    ) -> tuple[str, str | None] | None:
+        definition = self.services.get(namespace, {}).get(domain, {}).get(service)
+        if not isinstance(definition, dict):
+            return None
+        owner_name = definition.get("__name")
+        owner_id = definition.get("__objectid")
+        if isinstance(owner_name, str):
+            return owner_name, owner_id if isinstance(owner_id, str) else None
+        return None
+
     def deregister_service(
         self,
         namespace: str,
@@ -219,6 +234,16 @@ class Services:
                         **app_service,
                         objectid=definition.get("__objectid"),
                     )
+
+    def clear_plugin_services(self, plugin: object) -> None:
+        """Remove only registrations bound to the retiring plugin instance."""
+        with self.services_lock:
+            for domains in self.services.values():
+                for services in domains.values():
+                    for service, definition in list(services.items()):
+                        callback = definition.get("callback")
+                        if definition.get("__name") is None and callable(callback) and self._plugin_callback(callback, plugin):
+                            del services[service]
 
     def list_services(self, ns: str = "global") -> list[dict[str, str]]:
         with self.services_lock:
@@ -371,6 +396,7 @@ class Services:
         data: dict[str, Any] | None = None,  # Don't expand with **data
         *,
         raise_errors: bool = False,
+        app_owner: tuple[str, str] | None = None,
     ) -> Any:
         self.logger.debug(
             "call_service: namespace=%s domain=%s service=%s data=%s",
@@ -428,12 +454,13 @@ class Services:
                 with self.services_lock:
                     if self.services.get(namespace, {}).get(domain, {}).get(service) is not service_def:
                         raise RuntimeError("The service registration changed before invocation")
+                callback_kwargs = {"app_owner": app_owner} if service_def.get("app_owner_aware") else {}
                 if isasync:
-                    coro = funcref(**data) if use_dictionary_unpacking else funcref(data)
+                    coro = funcref(**data, **callback_kwargs) if use_dictionary_unpacking else funcref(data, **callback_kwargs)
                 elif use_dictionary_unpacking:
-                    coro = run_in_executor(self, funcref, **data)
+                    coro = run_in_executor(self, funcref, **data, **callback_kwargs)
                 else:
-                    coro = run_in_executor(self, funcref, data)
+                    coro = run_in_executor(self, funcref, data, **callback_kwargs)
                 return await coro
 
             @warning_decorator(error_text=f"Unexpected error calling service {ns}/{domain}/{service}")

@@ -22,6 +22,11 @@
   events. Legacy behavior is unchanged.
 - Added fail-closed runtime authorization snapshots for managed
   handlers, avoiding database queries for outbound authorization.
+- Added managed plugin disconnect, reconnect and fresh-instance restart controls,
+  with dependency-aware application shutdown and restoration, captured plugin
+  identities, impact confirmation and bounded operation outcomes.
+- Added declared and generation-scoped observed plugin/application relationships,
+  and generation-owned MQTT subscriptions with shared-topic cleanup.
 
 **Fixes**
 
@@ -39,6 +44,10 @@
 - Fix `Application generation ... is no longer active` when registering callbacks through APIs from `get_plugin_api()` or `get_ad_api()`, and fix `ADBase`-only apps failing to start
 - Fix endless logging loop at the `DEBUG` log level #2754
 - Fix leaked `/stream` handler when a WebSocket handshake fails
+- Restore applications after replacement HASS services and synchronized state are
+  ready, and resolve cached auxiliary APIs against the current plugin transport.
+- Keep internal application ownership metadata separate from Home Assistant,
+  MQTT and application service payloads.
 
 **Breaking Changes**
 

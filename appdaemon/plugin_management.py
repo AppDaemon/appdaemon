@@ -5,14 +5,17 @@ import importlib
 import sys
 import threading
 import traceback
+import uuid
+from collections import deque
 from collections.abc import Generator, Iterable
+from dataclasses import dataclass, field
 from logging import Logger
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Type
+from typing import TYPE_CHECKING, Any, Literal, Type
 
 from . import exceptions as ade
-from .app_management import UpdateMode
+from .app_management import FAILED_STATES, UpdateMode
 from .models.config import AppConfig
 from .models.config.plugin import PluginConfig
 from .utils.functools import warning_decorator
@@ -20,6 +23,18 @@ from .utils.functools import warning_decorator
 if TYPE_CHECKING:
     from .adapi import ADAPI
     from .appdaemon import AppDaemon
+
+
+@dataclass
+class PluginLifecycleOperation:
+    target: str
+    requested: Literal["disconnect", "reconnect", "restart"]
+    generation: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    status: Literal["pending", "running", "succeeded", "conflict", "cancelled", "failed", "partial", "blocked"] = "pending"
+    diagnostic: str | None = None
+    result_generation: str | None = None
+    effects: list[dict[str, Any]] = field(default_factory=list)
 
 
 class PluginBase(abc.ABC):
@@ -59,6 +74,10 @@ class PluginBase(abc.ABC):
         self.AD = ad
         self.name = name
         self.config = config
+        self.generation = uuid.uuid4().hex
+        self.connection_epoch = 0
+        self.administrative_disconnect = False
+        self._administrative_reconnect_event = asyncio.Event()
         self.logger = self.AD.logging.get_child(name)
         self.diag = self.AD.logging.get_diag().getChild(name)
         self.error = self.AD.logging.get_error().getChild(name)
@@ -110,6 +129,34 @@ class PluginBase(abc.ABC):
     @property
     def is_ready(self) -> bool:
         return self.ready_event.is_set()
+
+    def request_administrative_disconnect(self) -> None:
+        """Suppress this instance's automatic connection loop."""
+        self.administrative_disconnect = True
+        self.connection_epoch += 1
+        self._administrative_reconnect_event.clear()
+
+    def request_administrative_reconnect(self) -> None:
+        """Allow this retained instance to reconnect."""
+        self.administrative_disconnect = False
+        self.connection_epoch += 1
+        self._administrative_reconnect_event.set()
+
+    def is_current_plugin_instance(self) -> bool:
+        found = getattr(self.AD.plugins, "_plugin_entry", lambda _name: None)(self.name)
+        return isinstance(found, tuple) and found[1].get("object") is self
+
+    async def administrative_disconnect_transport(self) -> None:
+        """Override in plugin implementations that own external transports."""
+        stop = getattr(self, "stop", None)
+        if callable(stop):
+            result = stop()
+            if asyncio.iscoroutine(result):
+                await result
+
+    async def administrative_reconnect_transport(self) -> None:
+        """Override to resume a retained plugin instance."""
+        return None
 
     def set_log_level(self, level):
         self.logger.setLevel(self.AD.logging.log_levels[level])
@@ -189,6 +236,11 @@ class PluginBase(abc.ABC):
         if state is None:
             self.logger.warning("Plugin %s returned no state during startup; not starting plugin", self.name)
             return
+        entry = self.AD.plugins.plugin_objs.get(self.namespace)
+        if entry is None or entry.get("object") is not self:
+            return
+        if self.administrative_disconnect or self.AD.plugins._administrative_intent.get(self.name) == "disconnected":
+            return
 
         await self.AD.plugins.refresh_update_time(self.name)
         self.AD.plugins.process_meta(meta, self.name)
@@ -204,9 +256,23 @@ class PluginBase(abc.ABC):
                 persist=self.config.persist_entities
             )  # fmt: skip
 
+            if (
+                self.administrative_disconnect
+                or self.AD.plugins._administrative_intent.get(self.name) == "disconnected"
+                or self.AD.plugins.plugin_objs.get(self.namespace, {}).get("object") is not self
+            ):
+                return
+
             # This accounts for the case where there's not a plugin associated with the object
             if po := self.AD.plugins.plugin_objs.get(ns):
                 po["active"] = True
+
+        operation = None
+        if self.AD.plugins._administrative_intent.get(self.name) != "disconnected":
+            self.AD.plugins._connection_status[self.name] = "connected"
+            operation = self.AD.plugins._active_plugin_lifecycle_operations.get(self.name)
+            if operation is None or operation.requested not in {"reconnect", "restart"} or operation.status != "running":
+                operation = None
 
         admin_entity = f"plugin.{self.name}"
         if not self.AD.state.entity_exists("admin", admin_entity):
@@ -224,12 +290,88 @@ class PluginBase(abc.ABC):
                 },
             )
 
-        if not self.first_time:
-            self.AD.loop.create_task(
-                self.AD.app_management.check_app_updates(
-                    plugin_ns=self.namespace,
-                    mode=UpdateMode.PLUGIN_RESTART
-            ))  # fmt: skip
+        if not self.first_time and self.AD.apps_enabled:
+            apps = self.AD.app_management
+            affected = set(apps.stopped_plugin_apps.get(self.name, set())) if operation is not None else set()
+
+            async def restore_apps():
+                try:
+                    await apps.check_app_updates(plugin_ns=self.namespace, mode=UpdateMode.PLUGIN_RESTART)
+                    if operation is None or operation.status != "running":
+                        return
+                    found = self.AD.plugins._plugin_entry(self.name)
+                    if found is None or found[1].get("object") is not self:
+                        operation.status = "cancelled"
+                        operation.diagnostic = "PluginGenerationChanged"
+                        return
+                    if self.AD.plugins._administrative_intent.get(self.name) == "disconnected":
+                        operation.status = "blocked"
+                        operation.diagnostic = "PluginAdministrativelyDisconnected"
+                        return
+                    for app_name in sorted(affected):
+                        if app_name in apps._app_starts_in_progress:
+                            async with apps._app_transition_lock(app_name):
+                                pass
+                        config = apps.app_config.root.get(app_name)
+                        managed = apps.objects.get(app_name)
+                        if (
+                            not isinstance(config, AppConfig)
+                            or config.disable
+                            or app_name in apps.manually_stopped_apps
+                            or (managed is not None and managed.manually_stopped)
+                        ):
+                            continue
+                        status = (
+                            "succeeded"
+                            if apps.is_app_running(app_name)
+                            else "failed"
+                            if await apps.get_state(app_name) in FAILED_STATES
+                            else "blocked"
+                        )
+                        operation.effects.append({"app": app_name, "status": status})
+                    found = self.AD.plugins._plugin_entry(self.name)
+                    if found is None or found[1].get("object") is not self:
+                        operation.status = "cancelled"
+                        operation.diagnostic = "PluginGenerationChanged"
+                        return
+                    if self.AD.plugins._administrative_intent.get(self.name) == "disconnected":
+                        operation.status = "blocked"
+                        operation.diagnostic = "PluginAdministrativelyDisconnected"
+                        return
+                    if not found[1].get("active", False) or not self.is_ready:
+                        operation.status = "blocked"
+                        operation.diagnostic = "PluginConnectionLost"
+                        return
+                    operation.result_generation = self.generation
+                    if any(effect["status"] != "succeeded" for effect in operation.effects):
+                        operation.status = "partial"
+                        operation.diagnostic = "AffectedApplicationNotRestored"
+                    else:
+                        operation.status = "succeeded"
+                except asyncio.CancelledError:
+                    if operation is not None and operation.status == "running":
+                        operation.status = "cancelled"
+                    raise
+                except Exception as error:
+                    if operation is not None and operation.status == "running":
+                        operation.status = "failed"
+                        operation.diagnostic = type(error).__name__[:80]
+                    self.logger.exception("Application restoration failed after plugin '%s' reconnected", self.name)
+
+            self.AD.loop.create_task(restore_apps())
+        elif operation is not None:
+            current = self.AD.plugins.plugin_objs.get(self.namespace, {})
+            if (
+                current.get("object") is self
+                and current.get("active", False)
+                and self.is_ready
+                and not self.administrative_disconnect
+            ):
+                operation.status = "succeeded"
+                operation.result_generation = self.generation
+            else:
+                operation.status = "blocked"
+                operation.diagnostic = "PluginConnectionLost"
 
 
 class PluginManagement:
@@ -272,6 +414,12 @@ class PluginManagement:
         self.plugin_meta = {}
         self.plugin_objs = {}
         self.last_plugin_state = {}
+        self._plugin_lifecycle_locks: dict[str, asyncio.Lock] = {}
+        self._plugin_lifecycle_operations: deque[PluginLifecycleOperation] = deque(maxlen=256)
+        self._active_plugin_lifecycle_operations: dict[str, PluginLifecycleOperation] = {}
+        self._plugin_tasks: dict[str, asyncio.Task] = {}
+        self._administrative_intent: dict[str, Literal["connected", "disconnected"]] = {}
+        self._connection_status: dict[str, Literal["connected", "connecting", "reconnecting", "disconnecting", "disconnected", "failed", "unknown"]] = {}
 
         self.perf_count = 0
 
@@ -350,7 +498,8 @@ class PluginManagement:
                         # Create app entry for the plugin so we can listen_state/event
                         self.AD.app_management.add_plugin_object(name, plugin)
 
-                    self.AD.loop.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
+                    task = self.AD.loop.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
+                    self._plugin_tasks[name] = task
                 except ade.AppDaemonException as e:
                     ade.user_exception_block(self.error, e, self.AD.app_dir, f"Plugin failure for '{name}'")
                 except Exception:
@@ -364,10 +513,282 @@ class PluginManagement:
         """Records an instantiated plugin in ``plugin_objs`` and seeds its state-refresh timestamp.
         """
         self.plugin_objs[namespace] = {"object": plugin, "active": True, "name": name}
+        self._administrative_intent[name] = "connected"
+        self._connection_status[name] = "connecting"
         # Seed the refresh timestamp directly instead of via sched.get_now_sync(), which is
         # deprecated-datetime based; only the elapsed delta is ever compared, so a naive UTC now
         # is equivalent to what refresh_update_time records later
         self.last_plugin_state[name] = datetime.datetime.now(tz=datetime.timezone.utc)
+
+    def _plugin_entry(self, name: str) -> tuple[str, dict] | None:
+        for namespace, entry in self.plugin_objs.items():
+            if isinstance(entry, dict) and entry.get("name") == name:
+                return namespace, entry
+        return None
+
+    def get_plugin_generation(self, name: str) -> str | None:
+        found = self._plugin_entry(name)
+        if found is None:
+            return None
+        plugin = found[1].get("object")
+        return getattr(plugin, "generation", None)
+
+    def require_plugin_generation(self, name: str, generation: str) -> PluginBase:
+        found = self._plugin_entry(name)
+        if found is None:
+            raise RuntimeError(f"Plugin '{name}' is no longer registered")
+        plugin = found[1].get("object")
+        if not isinstance(plugin, PluginBase) or plugin.generation != generation:
+            raise RuntimeError(f"Plugin generation for '{name}' is no longer active")
+        return plugin
+
+    def get_plugin_status(self, name: str) -> dict[str, Any]:
+        found = self._plugin_entry(name)
+        if found is None:
+            cfg = self.config.get(name)
+            return {
+                "name": name,
+                "registered": False,
+                "intent": self._administrative_intent.get(name, "connected"),
+                "connection": "unknown",
+                "ready": False,
+                "generation": None,
+                "config_revision": getattr(cfg, "_lifecycle_revision", None) if cfg is not None else None,
+            }
+        namespace, entry = found
+        plugin = entry.get("object")
+        status = self._connection_status.get(name)
+        if status is None:
+            status = "connected" if entry.get("active") else "disconnected"
+        return {
+            "name": name,
+            "registered": True,
+            "intent": self._administrative_intent.get(name, "connected"),
+            "connection": status,
+            "ready": isinstance(plugin, PluginBase) and plugin.is_ready,
+            "generation": getattr(plugin, "generation", None),
+            "config_revision": getattr(getattr(plugin, "config", None), "_lifecycle_revision", None),
+            "namespace": namespace,
+        }
+
+    def get_plugin_lifecycle_operation(self, operation_id: str) -> PluginLifecycleOperation | None:
+        for operation in self._active_plugin_lifecycle_operations.values():
+            if operation.id == operation_id:
+                return operation
+        return next(
+            (operation for operation in reversed(self._plugin_lifecycle_operations) if operation.id == operation_id),
+            None,
+        )
+
+    async def submit_plugin_lifecycle(
+        self,
+        name: str,
+        requested: Literal["disconnect", "reconnect", "restart"],
+        *,
+        generation: str | None = None,
+        operation_id: str | None = None,
+    ) -> PluginLifecycleOperation:
+        operation_id = operation_id or uuid.uuid4().hex
+        existing = self.get_plugin_lifecycle_operation(operation_id)
+        if existing is not None:
+            if existing.target == name and existing.requested == requested:
+                return existing
+            raise RuntimeError("The plugin lifecycle operation identifier is already in use")
+
+        found = self._plugin_entry(name)
+        if found is None:
+            operation = PluginLifecycleOperation(name, requested, generation or "", operation_id)
+            operation.status = "failed"
+            operation.diagnostic = "PluginNotFound"
+            self._plugin_lifecycle_operations.append(operation)
+            return operation
+
+        _, entry = found
+        plugin = entry.get("object")
+        if not isinstance(plugin, PluginBase):
+            operation = PluginLifecycleOperation(name, requested, generation or "", operation_id)
+            operation.status = "failed"
+            operation.diagnostic = "PluginUnavailable"
+            self._plugin_lifecycle_operations.append(operation)
+            return operation
+
+        if generation is not None and generation != plugin.generation:
+            operation = PluginLifecycleOperation(name, requested, plugin.generation, operation_id)
+            operation.status = "conflict"
+            operation.diagnostic = "StalePluginGeneration"
+            self._plugin_lifecycle_operations.append(operation)
+            return operation
+
+        active = self._active_plugin_lifecycle_operations.get(name)
+        if active is not None and active.status in {"pending", "running"}:
+            operation = PluginLifecycleOperation(name, requested, plugin.generation, operation_id)
+            operation.status = "conflict"
+            operation.diagnostic = "PluginLifecycleInProgress"
+            self._plugin_lifecycle_operations.append(operation)
+            return operation
+
+        lock = self._plugin_lifecycle_locks.setdefault(name, asyncio.Lock())
+        operation = PluginLifecycleOperation(name, requested, plugin.generation, operation_id)
+        operation.status = "running"
+        self._active_plugin_lifecycle_operations[name] = operation
+        self._plugin_lifecycle_operations.append(operation)
+
+        async def execute() -> None:
+            async with lock:
+                try:
+                    if requested == "disconnect":
+                        await self._disconnect_plugin(name, plugin)
+                        operation.status = "succeeded"
+                        operation.result_generation = plugin.generation
+                    elif requested == "reconnect":
+                        if self._administrative_intent.get(name) == "disconnected":
+                            await self._reconnect_plugin(name, plugin)
+                        else:
+                            operation.status = "conflict"
+                            operation.diagnostic = "PluginNotAdministrativelyDisconnected"
+                    else:
+                        if self._administrative_intent.get(name) == "disconnected":
+                            operation.status = "blocked"
+                            operation.diagnostic = "PluginAdministrativelyDisconnected"
+                        else:
+                            await self._restart_plugin(name, plugin)
+                except asyncio.CancelledError:
+                    operation.status = "cancelled"
+                    raise
+                except Exception as error:
+                    operation.status = "failed"
+                    operation.diagnostic = type(error).__name__[:80]
+                    self.logger.exception("Plugin lifecycle operation failed for '%s'", name)
+
+        asyncio.create_task(execute())
+        return operation
+
+    async def _disconnect_plugin(self, name: str, plugin: PluginBase) -> None:
+        found = self._plugin_entry(name)
+        if found is None or found[1].get("object") is not plugin:
+            raise RuntimeError("Plugin generation changed")
+
+        if self.AD.apps_enabled:
+            stopped_successfully, _ = await self.AD.app_management.stop_plugin_affected_apps(name)
+            if not stopped_successfully:
+                raise RuntimeError("AffectedApplicationTerminationFailed")
+
+        self._administrative_intent[name] = "disconnected"
+        self._connection_status[name] = "disconnecting"
+        plugin.request_administrative_disconnect()
+        await plugin.administrative_disconnect_transport()
+        plugin.ready_event.clear()
+        found[1]["active"] = False
+        self._connection_status[name] = "disconnected"
+        await self.notify_plugin_stopped(name, plugin.namespace)
+        self.logger.info("Administrative plugin disconnect completed for '%s'", name)
+
+    async def _reconnect_plugin(self, name: str, plugin: PluginBase) -> None:
+        found = self._plugin_entry(name)
+        if found is None or found[1].get("object") is not plugin:
+            raise RuntimeError("Plugin generation changed")
+
+        self._administrative_intent[name] = "connected"
+        self._connection_status[name] = "reconnecting"
+        plugin.request_administrative_reconnect()
+        reconnect = getattr(plugin, "administrative_reconnect_transport", None)
+        if callable(reconnect):
+            await reconnect()
+        task = self._plugin_tasks.get(name)
+        if task is None or task.done():
+            task = self.AD.loop.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
+            self._plugin_tasks[name] = task
+        self.logger.info("Administrative plugin reconnect requested for '%s'", name)
+
+    async def _restart_plugin(self, name: str, plugin: PluginBase) -> None:
+        cfg = self.config.get(name)
+        if cfg is None:
+            raise RuntimeError("Plugin configuration unavailable")
+        found = self._plugin_entry(name)
+        if found is None or found[1].get("object") is not plugin:
+            raise RuntimeError("Plugin generation changed")
+
+        old_namespaces = [ns for ns, entry in self.plugin_objs.items() if entry.get("name") == name]
+        old_active = {ns: self.plugin_objs[ns].get("active", True) for ns in old_namespaces}
+        plugin.request_administrative_disconnect()
+        for namespace in old_namespaces:
+            self.plugin_objs[namespace]["active"] = False
+        try:
+            if self.AD.apps_enabled:
+                stopped_successfully, _ = await self.AD.app_management.stop_plugin_affected_apps(name)
+                if not stopped_successfully:
+                    raise RuntimeError("AffectedApplicationTerminationFailed")
+        except BaseException:
+            plugin.request_administrative_reconnect()
+            for namespace, active in old_active.items():
+                if self.plugin_objs.get(namespace, {}).get("object") is plugin:
+                    self.plugin_objs[namespace]["active"] = active
+            raise
+
+        old_was_ready = plugin.is_ready
+        retained_subscription_owners = (
+            {
+                topic: set(owners)
+                for topic, owners in plugin.subscription_owners.items()
+            }
+            if hasattr(plugin, "subscription_owners")
+            else None
+        )
+        configured_topics = list(getattr(cfg, "client_topics", []))
+        self._connection_status[name] = "reconnecting"
+        await plugin.administrative_disconnect_transport()
+
+        task = self._plugin_tasks.get(name)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=1)
+            except asyncio.TimeoutError as error:
+                raise RuntimeError("PluginOutstandingManagedWork") from error
+            except asyncio.CancelledError:
+                pass
+
+        self.AD.services.clear_plugin_services(plugin)
+
+        module = importlib.import_module(cfg.plugin_module)
+        plugin_class: Type[PluginBase] = getattr(module, cfg.plugin_class)
+        replacement = plugin_class(self.AD, name, cfg)
+        if not isinstance(replacement, PluginBase):
+            raise RuntimeError("Plugin type validation failed")
+        if old_was_ready:
+            replacement.first_time = False
+        if isinstance(retained_subscription_owners, dict) and hasattr(replacement, "subscription_owners"):
+            rebuilt: dict[str, set[tuple[str, str]]] = {}
+            for topic in configured_topics:
+                owners = set(retained_subscription_owners.get(topic, set()))
+                owners = {
+                    (owner_kind, owner_id)
+                    for owner_kind, owner_id in owners
+                    if owner_kind != "plugin"
+                }
+                owners.add(("plugin", replacement.generation))
+                rebuilt[topic] = owners
+            for topic, owners in retained_subscription_owners.items():
+                retained_owners = {
+                    (owner_kind, replacement.generation if owner_kind == "plugin" else owner_id)
+                    for owner_kind, owner_id in owners
+                    if owner_kind in {"app", "plugin"}
+                }
+                if retained_owners:
+                    rebuilt.setdefault(topic, set()).update(retained_owners)
+            replacement.subscription_owners = rebuilt
+
+        for namespace in old_namespaces:
+            self.plugin_objs[namespace] = {"object": replacement, "active": False, "name": name}
+        self.last_plugin_state[name] = datetime.datetime.now(tz=datetime.timezone.utc)
+        self._administrative_intent[name] = "connected"
+        self._connection_status[name] = "reconnecting"
+
+        if self.AD.apps_enabled:
+            self.AD.app_management.add_plugin_object(name, replacement)
+        task = self.AD.loop.create_task(replacement.get_updates(), name=f"plugin.get_updates for {name}")
+        self._plugin_tasks[name] = task
+        self.logger.info("Plugin restart instance created for '%s'", name)
 
     @property
     def plugin_dir(self) -> Path:
@@ -499,6 +920,10 @@ class PluginManagement:
 
     async def notify_plugin_stopped(self, name: str, namespace: str):
         self.plugin_objs[namespace]["active"] = False
+        if self._administrative_intent.get(name) == "disconnected":
+            self._connection_status[name] = "disconnected"
+        else:
+            self._connection_status[name] = "reconnecting"
         data = {"event_type": "plugin_stopped", "data": {"name": name}}
         await self.AD.events.process_event(namespace, data)
         self.AD.loop.create_task(

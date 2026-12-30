@@ -122,6 +122,10 @@ class HassPlugin(PluginBase):
         if self.session is not None:
             await self.session.close()
             self.logger.debug("aiohttp session closed for '%s'", self.name)
+        self.ws = None
+        self.session = None
+        self.connect_event.clear()
+        self.ready_event.clear()
 
     def _create_maintenance_task(self, coro: Coroutine, name: str) -> asyncio.Task:
         task = self.AD.loop.create_task(coro, name=name)
@@ -187,8 +191,7 @@ class HassPlugin(PluginBase):
                 self.updates_recv += 1
                 self.bytes_recv += len(data.encode("utf-8"))
                 self.record_payload(received=len(data.encode("utf-8")))
-                # Intentionally not using self._create_maintenance_task here
-                self.AD.loop.create_task(self.process_websocket_json(msg.json()), name="process_ws_msg")
+                self._create_maintenance_task(self.process_websocket_json(msg.json()), name="process_ws_msg")
             case aiohttp.WSMessage(type=WSMsgType.ERROR, data=WebSocketError() as err):
                 self.logger.error("Error from aiohttp websocket: %s", err)
             case aiohttp.WSMessage(type=WSMsgType.CLOSE):
@@ -198,6 +201,8 @@ class HassPlugin(PluginBase):
 
     @warning_decorator(error_text="Error during processing jSON", reraise=True)
     async def process_websocket_json(self, resp: dict[str, Any]) -> None:
+        if not self.is_current_plugin_instance():
+            return
         """Uses a :py:ref:`match <mapping-patterns>` statement around the JSON received from the websocket.
 
         It handles both authorization and routing the responses to :py:meth:`~HassPlugin.receive_event` and
@@ -248,7 +253,6 @@ class HassPlugin(PluginBase):
                 raise HAEventsSubError(-1, f"Unknown response from subscribe_events: {res}")
 
         self._create_maintenance_task(self.looped_coro(self.get_hass_config, self.config.config_sleep_time.total_seconds()), name="get_hass_config loop")
-        self._create_maintenance_task(self.looped_coro(self.get_hass_services, self.config.services_sleep_time.total_seconds()), name="get_hass_services loop")
 
         if self.first_time:
             conditions = self.config.appdaemon_startup_conditions
@@ -265,16 +269,26 @@ class HassPlugin(PluginBase):
         if not self.is_ready:
             self.logger.info("Waiting for Home Assistant to start")
             await self.ready_event.wait()
-            # Services registered while Home Assistant was starting are missing from the list fetched on connect
-            await self.get_hass_services()
-
         meta = await self.get_hass_config()
+        if meta is None:
+            self.logger.warning("Failed to get Home Assistant configuration during initialization; reconnecting")
+            await self.ws.close()
+            return
         state = await self.get_complete_state()
         if state is None:
             self.logger.warning("Failed to get Home Assistant state during initialization; reconnecting")
             await self.ws.close()
             return
 
+        services = await self.get_hass_services()
+        if services is None:
+            self.logger.warning("Failed to get Home Assistant services during initialization; reconnecting")
+            await self.ws.close()
+            return
+        if not self.connect_event.is_set() or not self.is_current_plugin_instance():
+            return
+
+        self._create_maintenance_task(self.looped_coro(self.get_hass_services, self.config.services_sleep_time.total_seconds()), name="get_hass_services loop")
         await self.notify_plugin_started(meta=meta, state=state)
         self.first_time = False
 
@@ -600,6 +614,10 @@ class HassPlugin(PluginBase):
         fails.
         """
         while not self.AD.stopping:
+            if getattr(self, "administrative_disconnect", False):
+                self.ready_event.clear()
+                await self._administrative_reconnect_event.wait()
+                continue
             try:
                 async for msg in self.websocket_msg_factory():
                     await self.match_ws_msg(msg)
@@ -607,6 +625,10 @@ class HassPlugin(PluginBase):
                 raise HassConnectionError("Websocket connection lost")
             except Exception as exc:
                 if not self.AD.stopping:
+                    if getattr(self, "administrative_disconnect", False):
+                        self.ready_event.clear()
+                        await self._administrative_reconnect_event.wait()
+                        continue
                     self.error.error(exc)
                     self.logger.info("Attempting reconnection in %s", format_timedelta(self.config.retry_secs))
                     if self.is_ready:
@@ -617,9 +639,11 @@ class HassPlugin(PluginBase):
 
             # always do this block, no matter what
             finally:
-                for task in self.maintenance_tasks:
-                    if not task.done():
-                        task.cancel()
+                tasks = [task for task in self.maintenance_tasks if not task.done()]
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
                 if not self.AD.stopping:
                     for fut in self._result_futures.values():
@@ -675,11 +699,10 @@ class HassPlugin(PluginBase):
             try:
                 await coro()
             except asyncio.CancelledError:
-                pass
+                raise
             except Exception as e:
                 self.logger.error("Error in looped coroutine: %s", e)
-            finally:
-                await self.AD.utility.sleep(sleep, timeout_ok=True)
+            await self.AD.utility.sleep(sleep, timeout_ok=True)
 
     @warning_decorator(error_text="Unexpected error while getting hass config")
     async def get_hass_config(self) -> dict[str, Any] | None:
@@ -701,6 +724,8 @@ class HassPlugin(PluginBase):
         `services` attribute the a deepcopy of the services dict as returned by Home Assistant.
         """
         resp = await self.websocket_send_json(type="get_services")
+        if not self.is_current_plugin_instance():
+            return
         match resp:
             case {"result": full_services, "success": True}:
                 with self.AD.services.services_lock:

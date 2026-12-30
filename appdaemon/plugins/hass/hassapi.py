@@ -43,8 +43,6 @@ class Hass(ADBase, ADAPI):
     This class provides an interface to the HassPlugin object that connects to Home Assistant.
     """
 
-    _plugin: HassPlugin
-
     def __init__(self, ad: AppDaemon, config_model: "AppConfig"):
         # Call Super Classes
         ADBase.__init__(self, ad, config_model)
@@ -61,7 +59,7 @@ class Hass(ADBase, ADAPI):
     @sync_decorator
     async def ping(self) -> float | None:
         """Gets the number of seconds """
-        if (plugin := self._plugin) is not None:
+        if isinstance(plugin := self._plugin, HassPlugin):
             match await plugin.ping():
                 case {"ad_status": "OK", "ad_duration": ad_duration}:
                     return ad_duration
@@ -629,9 +627,9 @@ class Hass(ADBase, ADAPI):
             Information about the service in a dict with the following keys: ``name``, ``description``, ``target``, and
             ``fields``.
         """
+        domain, service_name = service.split("/", 2)
         match self._plugin:
             case HassPlugin() as plugin:
-                domain, service_name = service.split("/", 2)
                 if info := plugin.services.get(domain, {}).get(service_name):
                     # Return a copy of the info dict to prevent accidental modification
                     return deepcopy(info)

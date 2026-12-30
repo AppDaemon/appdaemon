@@ -1,9 +1,10 @@
 import os
+import uuid
 from datetime import timedelta
 from ssl import _SSLMethod
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, SecretBytes, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PlainSerializer, PrivateAttr, SecretBytes, SecretStr, field_validator, model_validator
 from typing_extensions import deprecated
 from yarl import URL
 
@@ -11,6 +12,7 @@ from .common import CoercedPath, ParsedTimedelta
 
 
 class PluginConfig(BaseModel, extra="allow"):
+    _lifecycle_revision: str = PrivateAttr(default_factory=lambda: uuid.uuid4().hex)
     type: Annotated[str, BeforeValidator(lambda s: s.lower())]
     name: str
     """Name of the plugin, which is used by the plugin manager to track it.

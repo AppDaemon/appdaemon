@@ -24,6 +24,7 @@ def plugin(cls, name):
 async def test_payload_samples_measure_actual_elapsed_time_and_isolate_instances(monkeypatch):
     hass = plugin(HassPlugin, "hass")
     mqtt = plugin(MqttPlugin, "mqtt")
+    hass.maintenance_tasks = []
     hass.process_websocket_json = AsyncMock()
     mqtt.update_perf = MagicMock()
     mqtt.mqtt_wildcards = []

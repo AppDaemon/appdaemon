@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from .adapi import ADAPI
 from .models.config.app import AllAppConfig, AppConfig
+from .models.internal.app_management import ManagedObject
 from .utils.state import StateAttrs
 from .utils.threading import sync_decorator
 
@@ -26,6 +27,7 @@ if __name__ == Path(__file__).name:
 if TYPE_CHECKING:
     from .appdaemon import AppDaemon
     from .logging import Logging
+    from .plugin_management import PluginBase
 
 
 class Entities:  # @todo
@@ -126,10 +128,30 @@ class ADBase:
 
         self._namespace = new
 
-        # NOTE: This gets called as a side effect of the __init__ method, so the self._plugin attribute should always
-        # be available
-        self._plugin = self.AD.plugins.get_plugin_object(self.namespace)
-        # Sometimes this will be None. Namespaces are not guaranteed to be associated with a plugin
+        if hasattr(self.AD.app_management, "runtime_dependencies"):
+            managed = self.AD.app_management.objects.get(self.name)
+            cfg = self.app_config.root.get(self.name)
+            try:
+                plugin_name = self.AD.plugins.get_plugin_from_namespace(self.namespace)
+            except (NameError, KeyError):
+                plugin_name = None
+            if (
+                plugin_name is not None
+                and isinstance(managed, ManagedObject)
+                and managed.id == self._managed_id
+                and not managed.retiring
+                and isinstance(cfg, AppConfig)
+            ):
+                self.AD.app_management.runtime_dependencies.record_legacy_namespace(
+                    self.name,
+                    managed.id,
+                    cfg._lifecycle_revision,
+                    self.namespace,
+                    plugin_name,
+                )
+    @property
+    def _plugin(self) -> "PluginBase | None":
+        return self.AD.plugins.get_plugin_object(self.namespace)
 
     @property
     def app_config(self) -> AllAppConfig:
@@ -186,7 +208,24 @@ class ADBase:
         """Get the plugin API for a specific plugin."""
         if isinstance(cfg := self.app_config.root.get(self.name), AppConfig):
             if api := self.AD.plugins.get_plugin_api(plugin_name, cfg):
-                return self._share_generation(api)
+                api = self._share_generation(api)
+                managed = self.AD.app_management.objects.get(self.name)
+                if isinstance(managed, ManagedObject):
+                    self.AD.app_management.runtime_dependencies.record_plugin_relationship(
+                        self.name,
+                        managed.id,
+                        cfg._lifecycle_revision,
+                        plugin_name,
+                        provenance="get_plugin_api",
+                    )
+                    if cfg.plugin_dependencies:
+                        self.AD.app_management.runtime_dependencies.record_declared_plugins(
+                            self.name,
+                            managed.id,
+                            cfg._lifecycle_revision,
+                            cfg.plugin_dependencies,
+                        )
+                return api
             return None
         self.logger.warning("No plugin API available for app '%s'", self.name)
 

@@ -42,6 +42,7 @@ from .models.internal.app_management import (
     UpdateMode,
 )
 from .models.internal.file_check import FileCheck
+from .runtime_dependencies import RuntimeDependencyObserver
 from .utils.file import read_config_file, recursive_get_files, write_config_file
 from .utils.functools import format_exception, warning_decorator
 from .utils.log_context import log_event_processing
@@ -140,6 +141,7 @@ class AppManagement:
 
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
+        self.runtime_dependencies = RuntimeDependencyObserver()
         self.check_updates_lock = asyncio.Lock()
         self.scan_lock = asyncio.Lock()
         self._scanner_active = False
@@ -468,6 +470,42 @@ class AppManagement:
         )
         return {name for name, stopped_by in self.dependency_stopped_by.items() if stopped_by & prerequisites}
 
+    def _inactive_plugin_names(self) -> set[str]:
+        inactive: set[str] = set()
+        for name, entry in self.AD.plugins.plugin_objs.items():
+            if isinstance(entry, dict) and entry.get("active", True) is False:
+                plugin_name = entry.get("name")
+                if isinstance(plugin_name, str):
+                    inactive.add(plugin_name)
+        return inactive
+
+    def _plugin_names_for_app(self, app_name: str) -> tuple[set[str], bool]:
+        """Return plugin names relevant to an app and whether evidence is sufficient."""
+        evidence: set[str] = set()
+        config = self.app_config.root.get(app_name)
+        if isinstance(config, AppConfig):
+            evidence.update(config.plugin_dependencies)
+
+        relationships = self.runtime_dependencies.app_plugin_relationships(app_name)
+        evidence.update(
+            relationship.target
+            for relationship in relationships
+            if relationship.kind in {"observed_plugin", "declared_plugin", "legacy_namespace"}
+        )
+
+        managed = self.objects.get(app_name)
+        if isinstance(managed, ManagedObject) and managed.type == "app":
+            namespace = getattr(managed.object, "namespace", None)
+            if isinstance(namespace, str):
+                try:
+                    plugin_name = self.AD.plugins.get_plugin_from_namespace(namespace)
+                except (NameError, KeyError):
+                    plugin_name = None
+                if plugin_name is not None:
+                    evidence.add(plugin_name)
+
+        return evidence, bool(evidence)
+
     def get_app_dependency_status(self, app_name: str) -> dict[str, Any]:
         """Return authoritative runtime application dependency availability."""
         config = self.app_config.root.get(app_name)
@@ -486,9 +524,26 @@ class AppManagement:
 
         graph = self._runtime_app_dependency_graph()
         blocked_by = sorted(dependency for dependency in graph.get(app_name, set()) if not self.is_app_running(dependency))
+        blocked: list[dict[str, str]] = [
+            {"kind": "application", "name": dependency}
+            for dependency in blocked_by
+        ]
+        inactive_plugins = self._inactive_plugin_names()
+        plugin_names, evidence = self._plugin_names_for_app(app_name)
+        if evidence:
+            unavailable = sorted(plugin_names & inactive_plugins)
+            blocked.extend(
+                {"kind": "plugin", "name": plugin_name}
+                for plugin_name in unavailable
+            )
+        elif inactive_plugins:
+            blocked.extend(
+                {"kind": "plugin", "name": plugin_name}
+                for plugin_name in sorted(inactive_plugins)
+            )
         return {
-            "state": "blocked" if blocked_by else "clear",
-            "blocked_by": [{"kind": "application", "name": name} for name in blocked_by],
+            "state": "blocked" if blocked else "clear",
+            "blocked_by": blocked,
         }
 
     def get_lifecycle_impact(
@@ -886,7 +941,7 @@ class AppManagement:
             transition = await self._run_lifecycle_transition(
                 dependent,
                 "start",
-                generation=None,
+                generation=None if expected["running"] else expected["generation"],
                 config_revision=config._lifecycle_revision,
                 parent_operation_id=operation.id,
             )
@@ -1036,6 +1091,17 @@ class AppManagement:
         if managed is None or self.objects.get(app_name) is not managed:
             raise RuntimeError(f"Application generation for '{app_name}' is no longer current")
         app_obj = managed.object
+        try:
+            app_cfg = self.app_config.root.get(app_name)
+        except AttributeError:
+            app_cfg = None
+        if isinstance(app_cfg, AppConfig):
+            self.runtime_dependencies.record_declared_plugins(
+                app_name,
+                managed.id,
+                app_cfg._lifecycle_revision,
+                app_cfg.plugin_dependencies,
+            )
 
         # Get the path that will be used for the exception
         err_path = self.app_module_rel_path(app_obj)
@@ -1066,6 +1132,15 @@ class AppManagement:
 
     def validate_app_dependencies(self, app_name: str, app_cfg: AppConfig) -> None:
         dependencies = app_cfg.dependencies
+        for plugin_name in app_cfg.plugin_dependencies:
+            if plugin_name not in self.AD.plugins.config:
+                rel_path = self.app_cfg_rel_path(app_name)
+                raise ade.AppDependencyError(
+                    app_name,
+                    rel_path,
+                    plugin_name,
+                    app_cfg.dependencies,
+                )
         for dep_name in dependencies:
             rel_path = self.app_cfg_rel_path(app_name)
             exc_args = (
@@ -1223,6 +1298,18 @@ class AppManagement:
     async def _clear_app_non_http_resources(self, app_name: str, objectid: str | None = None) -> None:
         await self._cleanup_app_resources(app_name, objectid, include_http=False)
 
+    def _cleanup_app_mqtt_subscriptions(self, app_name: str, objectid: str | None) -> None:
+        if objectid is None:
+            return
+        self.runtime_dependencies.invalidate_generation(app_name, objectid)
+        for entry in self.AD.plugins.plugin_objs.values():
+            if not isinstance(entry, dict):
+                continue
+            plugin = entry.get("object")
+            cleanup = getattr(plugin, "unsubscribe_app_generation", None)
+            if callable(cleanup):
+                cleanup(app_name, objectid)
+
     async def _cleanup_app_resources(
         self,
         app_name: str,
@@ -1235,6 +1322,10 @@ class AppManagement:
             ("futures", lambda: self.AD.futures.cancel_futures(app_name, objectid)),
             ("services", lambda: self.AD.services.clear_services(app_name, objectid)),
             ("scheduler", lambda: self.AD.sched.terminate_app(app_name, objectid)),
+            (
+                "MQTT subscriptions",
+                lambda: self._cleanup_app_mqtt_subscriptions(app_name, objectid),
+            ),
         ]
         if include_http and self.AD.http is not None:
             cleanups.append(("HTTP handlers", lambda: self.AD.http.terminate_app(app_name, objectid)))
@@ -2056,6 +2147,8 @@ class AppManagement:
                     self.cancelled_app_start_seeds.discard(name)
                 if isinstance(cfg, AppConfig) and config_modified:
                     self.stale_namespace_apps.add(name)
+                    if previous_cfg is not None:
+                        self.runtime_dependencies.invalidate_app(name)
 
                 if cfg.disable:
                     if isinstance(cfg, AppConfig) and isinstance(previous_cfg, AppConfig) and not previous_cfg.disable and self.is_app_running(name):
@@ -2263,7 +2356,7 @@ class AppManagement:
                 await self.AD.sched.active_event.wait()
 
         request = ScannerRequest(plugin_ns, mode, update_actions)
-        nested = _scanner_plan_snapshot.get() is not None
+        nested = _scanner_plan_snapshot.get() is not None or bool(_lifecycle_path.get())
         async with self.scan_lock:
             if self._scanner_active:
                 if not nested:
@@ -2397,6 +2490,8 @@ class AppManagement:
                     retained_plugin_stops = await self._stop_plugin_apps(plugin_ns, update_actions)
                 case UpdateMode.PLUGIN_RESTART:
                     reconnect_candidates = await self._start_plugin_apps(plugin_ns, update_actions)
+
+            self._scanner_reserved_apps |= update_actions.apps.term_set | update_actions.apps.init_set
 
             if not await self._import_modules(update_actions, snapshot):
                 await self._rearm_scanner_changes(snapshot)
@@ -2699,6 +2794,65 @@ class AppManagement:
             and (app_name in self.manually_stopped_apps or (isinstance(managed := self.objects.get(app_name), ManagedObject) and managed.type == "app" and managed.manually_stopped))
         }
 
+    def get_plugin_impact(self, plugin_name: str) -> dict[str, Any]:
+        """Return conservative application impact for a plugin lifecycle operation."""
+        direct: set[str] = set()
+        uncertain: set[str] = set()
+        try:
+            namespace = self.AD.plugins.get_plugin_cfg(plugin_name).namespace
+        except (KeyError, NameError):
+            namespace = None
+
+        for app_name, cfg in self.app_config.root.items():
+            if not isinstance(cfg, AppConfig) or cfg.disable:
+                continue
+            plugin_names, evidence = self._plugin_names_for_app(app_name)
+            if evidence and plugin_name in plugin_names:
+                direct.add(app_name)
+            elif not evidence:
+                managed = self.objects.get(app_name)
+                if isinstance(managed, ManagedObject) and managed.type == "app":
+                    app_namespace = getattr(managed.object, "namespace", None)
+                    if app_namespace is not None and app_namespace == namespace:
+                        uncertain.add(app_name)
+
+        direct |= self.runtime_dependencies.plugin_apps(plugin_name)
+        direct |= uncertain
+        running = {name for name in direct if self.is_app_running(name)}
+        try:
+            stop_order = LoadingActions(term=running).term_sort(self.dependency_manager)
+        except CycleError as error:
+            raise LifecycleRequestRejected("conflict", "Application dependencies contain a cycle.") from error
+
+        return {
+            "to_stop": [name for name in stop_order if self.is_app_running(name)],
+            "confirmed": sorted(direct - uncertain),
+            "uncertain": sorted(uncertain),
+            "namespace": namespace,
+        }
+
+    async def stop_plugin_affected_apps(self, plugin_name: str) -> tuple[bool, list[str]]:
+        """Stop plugin-affected apps in app-dependent-first order."""
+        plan = self.get_plugin_impact(plugin_name)
+        stopped: list[str] = []
+        for app_name in plan["to_stop"]:
+            managed = self.objects.get(app_name)
+            if not isinstance(managed, ManagedObject) or not managed.running:
+                continue
+            successfully_stopped = await self.stop_app(app_name, delete=True, manual_stop=False)
+            if not successfully_stopped:
+                return False, stopped
+            stopped.append(app_name)
+            self.dependency_stopped_by.setdefault(app_name, set()).add(f"plugin:{plugin_name}")
+        namespace = plan["namespace"]
+        if isinstance(namespace, str):
+            snapshot = self.stopped_plugin_apps.setdefault(namespace, set())
+            snapshot.update(stopped)
+            snapshot.update(plan["uncertain"])
+        snapshot = self.stopped_plugin_apps.setdefault(plugin_name, set())
+        snapshot.update(stopped)
+        return True, stopped
+
     async def _stop_plugin_apps(self, plugin_ns: str | None, update_actions: UpdateActions) -> set[str]:
         """Stops the apps running in the namespace of a plugin that just failed, so they can be
         restored by :py:meth:`~_start_plugin_apps` when the plugin reconnects."""
@@ -2733,6 +2887,10 @@ class AppManagement:
         """
         if plugin_ns is not None:
             self.logger.info(f"Processing restart for plugin namespace '{plugin_ns}'")
+            try:
+                plugin_name = self.AD.plugins.get_plugin_from_namespace(plugin_ns)
+            except (NameError, KeyError):
+                plugin_name = plugin_ns
             app_names = self.get_namespace_apps(plugin_ns) & self.running_apps
             app_names |= {
                 name
@@ -2746,7 +2904,10 @@ class AppManagement:
             }
             retained_apps = self._retained_namespace_apps()
             namespace_retained_apps = {name for name in retained_apps if self.last_app_namespaces.get(name) == plugin_ns}
-            if popped := self.stopped_plugin_apps.pop(plugin_ns, set()):
+            app_names |= self.runtime_dependencies.plugin_apps(plugin_name)
+            popped = self.stopped_plugin_apps.pop(plugin_ns, set())
+            popped |= self.stopped_plugin_apps.pop(plugin_name, set())
+            if popped:
                 # Filter out apps whose config is gone, disabled, or not an app anymore
                 app_names |= {
                     name for name in popped
@@ -2850,8 +3011,18 @@ class AppManagement:
         inactive_namespaces = self._inactive_plugin_namespaces()
         if not inactive_namespaces:
             return set()
-
-        return {name for name, cfg in self.app_config.root.items() if isinstance(cfg, AppConfig)}
+        inactive_plugins = self._inactive_plugin_names()
+        blocked: set[str] = set()
+        for name, cfg in self.app_config.root.items():
+            if not isinstance(cfg, AppConfig):
+                continue
+            plugin_names, evidence = self._plugin_names_for_app(name)
+            if evidence:
+                if plugin_names & inactive_plugins:
+                    blocked.add(name)
+            else:
+                blocked.add(name)
+        return blocked
 
     async def _create_and_start_apps(
         self,
@@ -2896,6 +3067,7 @@ class AppManagement:
             self.running_apps,
             set(self.last_app_namespaces),
         )
+        self._scanner_reserved_apps.update(start_order)
         indirect_starts = set(start_order) - update_actions.apps.init_set
         self._filter_running_apps(indirect_starts, start_order)
         requested_apps = update_actions.apps.init_set - self.running_apps
@@ -2981,6 +3153,37 @@ class AppManagement:
                                 and not (isinstance(managed := self.objects.get(name), ManagedObject) and managed.manually_stopped)
                             )
                             break
+                        config = self.app_config.root.get(app_name)
+                        if not isinstance(config, AppConfig):
+                            continue
+                        for dependency in config.dependencies:
+                            if dependency in self._app_starts_in_progress and dependency not in _lifecycle_path.get():
+                                async with self._app_transition_lock(dependency):
+                                    pass
+                        if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
+                            return False
+                        if expected_generations is not None and not self._scanner_generations_are_current(expected_generations, {app_name}):
+                            return False
+                        if self._inactive_plugin_namespaces() - initial_inactive_namespaces:
+                            return False
+                        managed = self.objects.get(app_name)
+                        if app_name in self.manually_stopped_apps or (isinstance(managed, ManagedObject) and managed.manually_stopped):
+                            self.deferred_app_starts.discard(app_name)
+                            continue
+                        unavailable = {
+                            dependency
+                            for dependency in config.dependencies
+                            if isinstance(self.app_config.root.get(dependency), AppConfig)
+                            and (not self.is_app_running(dependency) or dependency in self._app_starts_in_progress)
+                        }
+                        if unavailable:
+                            self.dependency_stopped_by.setdefault(app_name, set()).update(unavailable)
+                            self.logger.warning(
+                                "App '%s' is blocked by unavailable prerequisites: %s",
+                                app_name,
+                                sorted(unavailable),
+                            )
+                            continue
                         await safe_start(self)
                         if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
                             return False

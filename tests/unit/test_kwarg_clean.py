@@ -150,7 +150,7 @@ async def test_call_service_does_not_forward_none_timeout():
     captured: dict[str, object] = {}
 
     class DummyServices:
-        async def call_service(self, namespace, domain, service, data):
+        async def call_service(self, namespace, domain, service, data, *, app_owner):
             captured["namespace"] = namespace
             captured["domain"] = domain
             captured["service"] = service
@@ -165,10 +165,15 @@ async def test_call_service_does_not_forward_none_timeout():
         namespace="default",
         name="dummy",
         logger=DummyLogger(),
-        AD=SimpleNamespace(services=DummyServices()),
+        AD=SimpleNamespace(
+            services=DummyServices(),
+            plugins=SimpleNamespace(get_plugin_from_namespace=lambda _namespace: None),
+        ),
     )
     dummy._check_service = lambda _service: None
     dummy._check_entity = lambda _namespace, _entity_id: None
+    dummy._ensure_active_generation = lambda: "generation"
+    dummy._observe_app_or_plugin_service = lambda *_args: None
 
     result = await ADAPI.call_service.__wrapped__(
         dummy,

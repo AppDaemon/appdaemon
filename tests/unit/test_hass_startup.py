@@ -40,11 +40,11 @@ def test_hass_websocket_message_size_rejects_negative_values():
     ("is_ready", "expected"),
     [
         (False, ["ready", "services", "started"]),
-        (True, ["started"]),
+        (True, ["services", "started"]),
     ],
 )
 async def test_services_refreshed_after_home_assistant_started(is_ready: bool, expected: list[str]):
-    """Services are fetched again only if the plugin had to wait for Home Assistant to start."""
+    """Service synchronization finishes before applications are notified."""
     calls = []
     plugin = MagicMock()
     plugin.first_time = True
@@ -53,7 +53,11 @@ async def test_services_refreshed_after_home_assistant_started(is_ready: bool, e
     plugin.websocket_send_json = AsyncMock(return_value={"success": True, "ad_duration": 0})
     plugin.wait_for_conditions = AsyncMock()
     plugin.ready_event.wait = AsyncMock(side_effect=lambda: calls.append("ready"))
-    plugin.get_hass_services = AsyncMock(side_effect=lambda: calls.append("services"))
+    async def get_services():
+        calls.append("services")
+        return {}
+
+    plugin.get_hass_services = AsyncMock(side_effect=get_services)
     plugin.get_hass_config = AsyncMock(return_value={})
     plugin.get_complete_state = AsyncMock(return_value={})
     plugin.notify_plugin_started = AsyncMock(side_effect=lambda **_: calls.append("started"))
@@ -61,6 +65,65 @@ async def test_services_refreshed_after_home_assistant_started(is_ready: bool, e
     await HassPlugin.__post_auth__(plugin)
 
     assert calls == expected
+
+
+@pytest.mark.asyncio
+async def test_failed_service_synchronization_does_not_start_plugin():
+    plugin = MagicMock()
+    plugin.first_time = True
+    plugin.is_ready = True
+    plugin.config.enable_started_event = True
+    plugin.websocket_send_json = AsyncMock(return_value={"success": True, "ad_duration": 0})
+    plugin.wait_for_conditions = AsyncMock()
+    plugin.get_hass_config = AsyncMock(return_value={})
+    plugin.get_complete_state = AsyncMock(return_value={})
+    plugin.get_hass_services = AsyncMock(return_value=None)
+    plugin.notify_plugin_started = AsyncMock()
+    plugin.ws.close = AsyncMock()
+
+    await HassPlugin.__post_auth__(plugin)
+
+    plugin.notify_plugin_started.assert_not_awaited()
+    plugin.ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_configuration_synchronization_does_not_start_plugin():
+    plugin = MagicMock()
+    plugin.first_time = True
+    plugin.is_ready = True
+    plugin.config.enable_started_event = True
+    plugin.websocket_send_json = AsyncMock(return_value={"success": True, "ad_duration": 0})
+    plugin.wait_for_conditions = AsyncMock()
+    plugin.get_hass_config = AsyncMock(return_value=None)
+    plugin.get_complete_state = AsyncMock()
+    plugin.notify_plugin_started = AsyncMock()
+    plugin.ws.close = AsyncMock()
+
+    await HassPlugin.__post_auth__(plugin)
+
+    plugin.get_complete_state.assert_not_awaited()
+    plugin.notify_plugin_started.assert_not_awaited()
+    plugin.ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_hass_maintenance_task_propagates_cancellation():
+    plugin = MagicMock()
+    plugin.AD.stopping = False
+    plugin.AD.utility.sleep = AsyncMock()
+    entered = asyncio.Event()
+
+    async def maintenance():
+        entered.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(HassPlugin.looped_coro(plugin, maintenance, 60))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    plugin.AD.utility.sleep.assert_not_awaited()
 
 
 @pytest.mark.asyncio

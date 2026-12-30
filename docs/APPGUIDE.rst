@@ -501,6 +501,30 @@ change. This can be done with the ``dependencies`` directive in the app configur
 In this example, both apps would get reloaded if anything in `provider.py` changes, and the ``my_consumer`` app is
 guaranteed to be loaded after the ``my_provider`` app.
 
+Plugin dependencies
+~~~~~~~~~~~~~~~~~~~
+
+Apps can optionally declare plugin names with ``plugin_dependencies``:
+
+.. code-block:: yaml
+
+    my_consumer:
+      module: consumer
+      class: Consumer
+      plugin_dependencies:
+        - HASS
+
+Plugin namespaces and application-owned services used at runtime also establish
+observed relationships for the current application execution. These relationships
+help identify affected apps; an observed app-to-app relationship does not replace
+the explicit ``dependencies`` initialization ordering.
+
+Plugin disconnection stops affected applications and their configured dependents.
+Recovery restores eligible apps only after the plugin is ready and their application
+dependencies have initialized. Independently stopped apps remain stopped, and another
+unavailable plugin dependency continues to block restoration. A plugin restart constructs
+a fresh plugin instance; disconnect and reconnect preserve the existing instance.
+
 Imports
 ~~~~~~~
 

@@ -57,6 +57,9 @@ STREAM_POLICIES = {
     "admin_app_lifecycle_status": ADMINISTRATOR,
     "admin_app_lifecycle_impact": ADMINISTRATOR,
     "admin_plugin_inventory": STATE_READ,
+    "admin_plugin_lifecycle": ADMINISTRATOR,
+    "admin_plugin_lifecycle_impact": ADMINISTRATOR,
+    "admin_plugin_lifecycle_status": ADMINISTRATOR,
     "admin_scheduler_clock": STATE_READ,
     "admin_invoke_scheduler": SCHEDULER_INVOKE,
     "admin_invoke_callback": CALLBACK_INVOKE,
@@ -370,6 +373,7 @@ class RequestHandler:
                     "admin_event_targets", "admin_runtime_inspection", "admin_scheduler_clock", "admin_invoke_scheduler", "admin_invoke_callback",
                     "admin_app_inventory", "admin_app_configuration", "admin_plugin_inventory",
                     "admin_app_lifecycle", "admin_app_lifecycle_status", "admin_app_lifecycle_impact",
+                    "admin_plugin_lifecycle", "admin_plugin_lifecycle_status", "admin_plugin_lifecycle_impact",
                 },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
@@ -469,6 +473,18 @@ class RequestHandler:
             self.logger.error("Plugin inventory failed: %s", type(error).__name__)
             raise MutationError("unavailable", "Plugin inventory is unavailable.") from None
 
+    async def admin_plugin_lifecycle(self, data, request_id):
+        from appdaemon.stream.plugin_lifecycle import submit
+        return await submit(self, data)
+
+    async def admin_plugin_lifecycle_impact(self, data, request_id):
+        from appdaemon.stream.plugin_lifecycle import impact
+        return impact(self, data)
+
+    async def admin_plugin_lifecycle_status(self, data, request_id):
+        from appdaemon.stream.plugin_lifecycle import status
+        return status(self.AD, data)
+
     async def admin_scheduler_clock(self, data, request_id):
         if data != {}:
             raise MutationError("invalid_argument", "Scheduler clock takes no arguments.")
@@ -513,7 +529,15 @@ class RequestHandler:
         self.stream.set_client_name(self.client_name)
 
         self.access.info("New Stream client connected")
-        response_data = {"version": utils.__version__, "stream_version": STREAM_PROTOCOL_VERSION, "features": ["ui_contributions"]}
+        response_data = {
+            "version": utils.__version__,
+            "stream_version": STREAM_PROTOCOL_VERSION,
+            "features": [
+                "ui_contributions",
+                "admin_plugin_lifecycle_v1",
+                "admin_plugin_lifecycle_impact_v1",
+            ],
+        }
 
         event_data = {
             "event_type": "stream_connected",

@@ -32,6 +32,8 @@ class BaseApp(BaseModel, ABC):
     dependencies: set[str] = Field(default_factory=set)
     """Other apps that this app depends on. They are guaranteed to be loaded and started before this one.
     """
+    plugin_dependencies: set[str] = Field(default_factory=set)
+    """Plugin instance names that this app requires at runtime."""
     disable: bool = False
     priority: float = 50.0
 

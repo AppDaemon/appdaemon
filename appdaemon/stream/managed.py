@@ -688,6 +688,8 @@ class ManagedRequestHandler(RequestHandler):
                     "admin_app_lifecycle_v1",
                     "admin_app_lifecycle_impact_v1",
                     "admin_app_dependency_status_v1",
+                    "admin_plugin_lifecycle_v1",
+                    "admin_plugin_lifecycle_impact_v1",
                 ],
                 "auth": identity,
             }

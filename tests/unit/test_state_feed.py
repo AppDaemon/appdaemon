@@ -199,9 +199,11 @@ async def test_plugin_startup_and_reconnect_publish_namespace_replacement():
     state.AD.plugins.plugin_meta = {}
     state.AD.plugins.plugin_objs = {}
     plugin = SimpleNamespace(
-        AD=state.AD, name="example", all_namespaces=["default"], first_time=True,
+        AD=state.AD, name="example", namespace="default", all_namespaces=["default"], first_time=True,
         config=SimpleNamespace(persist_entities=False), logger=state.logger, error=state.logger,
+        administrative_disconnect=False,
     )
+    state.AD.plugins.plugin_objs["default"] = {"object": plugin, "active": False}
     subscription, _, _ = subscribe(state)
     await PluginBase.notify_plugin_started(plugin, {}, {"sensor.test": {"state": "initial"}})
     changes = drain(subscription)

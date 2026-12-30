@@ -77,7 +77,7 @@ class ADAPI:
     constraints: list[dict]
 
     namespace: str
-    _plugin: "PluginBase"
+    _plugin: "PluginBase | None"
 
     def __init__(self, ad: AppDaemon, config_model: "AppConfig"):
         self.AD = ad
@@ -109,6 +109,39 @@ class ADAPI:
         if managed is None or managed.id != self._managed_id or managed.retiring:
             raise RuntimeError(f"Application generation for '{self.name}' is no longer active")
         return self._managed_id
+
+    def _observe_plugin_namespace(self, namespace: str) -> str | None:
+        generation = self._ensure_active_generation()
+        try:
+            plugin_name = self.AD.plugins.get_plugin_from_namespace(namespace)
+        except (NameError, KeyError):
+            return None
+        cfg = self.AD.app_management.app_config.root.get(self.name)
+        if hasattr(cfg, "_lifecycle_revision"):
+            self.AD.app_management.runtime_dependencies.record_plugin_relationship(
+                self.name,
+                generation,
+                cfg._lifecycle_revision,
+                plugin_name,
+                provenance=f"namespace:{namespace}",
+            )
+        return plugin_name
+
+    def _observe_app_or_plugin_service(self, namespace: str, domain: str, service: str) -> None:
+        generation = self._ensure_active_generation()
+        owner = self.AD.services.get_service_owner(namespace, domain, service)
+        if owner is not None:
+            owner_name, owner_id = owner
+            cfg = self.AD.app_management.app_config.root.get(self.name)
+            if hasattr(cfg, "_lifecycle_revision"):
+                self.AD.app_management.runtime_dependencies.record_app_relationship(
+                    self.name,
+                    generation,
+                    cfg._lifecycle_revision,
+                    owner_name,
+                    provenance=f"service:{namespace}/{domain}/{service}",
+                )
+        self._observe_plugin_namespace(namespace)
 
     @staticmethod
     def _sub_stack(msg):
@@ -784,7 +817,19 @@ class ADAPI:
             >>> MyApp.turn_light_on()
 
         """
-        return self.AD.app_management.get_app(name)
+        generation = self._ensure_active_generation()
+        target = self.AD.app_management.get_app(name)
+        if target is not None:
+            cfg = self.AD.app_management.app_config.root.get(self.name)
+            if hasattr(cfg, "_lifecycle_revision"):
+                self.AD.app_management.runtime_dependencies.record_app_relationship(
+                    self.name,
+                    generation,
+                    cfg._lifecycle_revision,
+                    name,
+                    provenance="get_app",
+                )
+        return target
 
     def _check_entity(self, namespace: str, entity_id: str | None) -> None:
         """Ensures that the entity exists in the given namespace"""
@@ -1620,6 +1665,7 @@ class ADAPI:
         kwargs = dict(new=new, old=old, duration=duration, attribute=attribute, **kwargs)
         kwargs = {k: v for k, v in kwargs.items() if v is not None}
         namespace = namespace if namespace is not None else self.namespace
+        self._observe_plugin_namespace(namespace)
 
         # pre-fill some arguments here
         add_callback = functools.partial(
@@ -2073,9 +2119,30 @@ class ADAPI:
 
         if timeout not in (-1, None):
             data["timeout"] = timeout
-
         domain, service_name = service.split("/", 2)
-        coro = self.AD.services.call_service(namespace=namespace, domain=domain, service=service_name, data=data)
+        generation = self._ensure_active_generation()
+        self._observe_app_or_plugin_service(namespace, domain, service_name)
+        try:
+            plugin_name = self.AD.plugins.get_plugin_from_namespace(namespace)
+        except (NameError, KeyError):
+            plugin_name = None
+        if plugin_name is not None:
+            cfg = self.AD.app_management.app_config.root.get(self.name)
+            if hasattr(cfg, "_lifecycle_revision"):
+                self.AD.app_management.runtime_dependencies.record_plugin_relationship(
+                    self.name,
+                    generation,
+                    cfg._lifecycle_revision,
+                    plugin_name,
+                    provenance=f"service:{namespace}/{domain}/{service_name}",
+                )
+        coro = self.AD.services.call_service(
+            namespace=namespace,
+            domain=domain,
+            service=service_name,
+            data=data,
+            app_owner=(self.name, generation),
+        )
         if callback is None:
             return await coro
         else:
@@ -2267,6 +2334,7 @@ class ADAPI:
         self.logger.debug(f"Calling listen_event() for {self.name} for {event}: {kwargs}")
 
         namespace = namespace if namespace is not None else self.namespace
+        self._observe_plugin_namespace(namespace)
         # pre-fill some arguments here
         add_callback = functools.partial(
             self.AD.events.add_event_callback,

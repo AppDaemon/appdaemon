@@ -1,15 +1,21 @@
 import asyncio
+import functools
 import os
 import uuid
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 
 import pytest
 import yaml
+from appdaemon.adapi import ADAPI
 from appdaemon.exceptions import DependencyNotRunning
-from appdaemon.models.config.plugin import PluginConfig
+from appdaemon.models.config.plugin import HASSConfig, MQTTConfig, PluginConfig
 from appdaemon.models.internal.app_management import ManagedObject, UpdateActions, UpdateMode
-from appdaemon.plugin_management import PluginBase
+from appdaemon.plugin_management import PluginBase, PluginLifecycleOperation
+from appdaemon.plugins.hass.hassapi import Hass
+from appdaemon.plugins.hass.hassplugin import HassPlugin
+from appdaemon.plugins.mqtt.mqttplugin import MqttPlugin
 
 from tests.conftest import ConfiguredAppDaemonFunc
 
@@ -69,6 +75,508 @@ async def start_coordinated(apps, app_name: str):
     )
     await asyncio.wait_for(completed.wait(), timeout=2)
     return operation
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("fail_prerequisite", [False, True])
+async def test_plugin_restoration_orders_shared_dependencies_during_scanner(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_prerequisite: bool,
+) -> None:
+    dependencies = {
+        "plugin_root": [],
+        "plugin_left": ["plugin_root"],
+        "plugin_right": ["plugin_root"],
+        "plugin_shared": ["plugin_left", "plugin_right"],
+        "plugin_leaf": ["plugin_shared"],
+        "plugin_manual": [],
+    }
+    configs = {
+        name: {"module": "hello", "class": "HelloWorld", "dependencies": deps}
+        for name, deps in dependencies.items()
+    }
+    async with configured_appdaemon(app_cfgs=configs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        ad.plugins.plugin_objs[PLUGIN_NS] = plugin_entry(active=True)
+        monkeypatch.setattr(ad.plugins, "get_plugin_from_namespace", lambda _namespace: "test")
+        monkeypatch.setattr(ad.plugins, "get_plugin_cfg", lambda _name: type("Config", (), {"namespace": PLUGIN_NS})())
+        assert await apps.stop_app("plugin_manual", delete=False, manual_stop=True)
+        success, stopped = await apps.stop_plugin_affected_apps("test")
+        assert success and set(stopped) == set(dependencies) - {"plugin_manual"}
+        ad.plugins.plugin_objs[PLUGIN_NS]["active"] = False
+        await apps.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_FAILED)
+        ad.plugins.plugin_objs[PLUGIN_NS]["active"] = True
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        attempts: list[str] = []
+        completed: list[str] = []
+        original_initialize = apps.initialize_app
+        original_start = apps.start_app
+
+        async def initialize(name):
+            if name == "plugin_root":
+                entered.set()
+                await release.wait()
+            if name == "plugin_left" and fail_prerequisite:
+                raise RuntimeError("intentional initialization failure")
+            await original_initialize(name)
+            completed.append(name)
+
+        async def start(name, **kwargs):
+            attempts.append(name)
+            return await original_start(name, **kwargs)
+
+        monkeypatch.setattr(apps, "initialize_app", initialize)
+        monkeypatch.setattr(apps, "start_app", start)
+        recovery = asyncio.create_task(apps.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART))
+        scanner = None
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            scanner = asyncio.create_task(apps.check_app_updates())
+            await asyncio.sleep(0)
+            assert attempts == ["plugin_root"]
+            release.set()
+            await asyncio.wait_for(recovery, 5)
+            await asyncio.wait_for(scanner, 5)
+        finally:
+            release.set()
+            if not recovery.done():
+                await asyncio.wait_for(recovery, 5)
+            if scanner is not None and not scanner.done():
+                await asyncio.wait_for(scanner, 5)
+
+        assert "plugin_manual" not in attempts
+        assert not apps.is_app_running("plugin_manual")
+        if fail_prerequisite:
+            assert "plugin_shared" not in attempts
+            assert "plugin_leaf" not in attempts
+            assert not apps.is_app_running("plugin_shared")
+            assert not apps.is_app_running("plugin_leaf")
+            monkeypatch.setattr(apps, "initialize_app", original_initialize)
+            operation = await start_coordinated(apps, "plugin_left")
+            assert operation.status == "succeeded"
+            assert apps.is_app_running("plugin_shared")
+            assert apps.is_app_running("plugin_leaf")
+        else:
+            assert set(completed) == set(dependencies) - {"plugin_manual"}
+            positions = {name: index for index, name in enumerate(completed)}
+            assert all(positions[dep] < positions[name] for name in completed for dep in dependencies[name])
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("nested_scan", [False, True])
+async def test_plugin_restoration_waits_for_overlapping_app_initialization(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    nested_scan: bool,
+) -> None:
+    configs = {
+        "plugin_root": {"module": "hello", "class": "HelloWorld"},
+        "plugin_child": {"module": "hello", "class": "HelloWorld", "dependencies": ["plugin_root"]},
+    }
+    async with configured_appdaemon(app_cfgs=configs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        ad.plugins.plugin_objs[PLUGIN_NS] = plugin_entry(active=True)
+        monkeypatch.setattr(ad.plugins, "get_plugin_from_namespace", lambda _namespace: "test")
+        monkeypatch.setattr(ad.plugins, "get_plugin_cfg", lambda _name: type("Config", (), {"namespace": PLUGIN_NS})())
+        success, _ = await apps.stop_plugin_affected_apps("test")
+        assert success
+        await apps.create_app_object("plugin_root")
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        child_started = asyncio.Event()
+        original_initialize = apps.initialize_app
+
+        async def initialize(name):
+            if name == "plugin_root":
+                entered.set()
+                await release.wait()
+                if nested_scan:
+                    await apps.check_app_updates()
+            elif name == "plugin_child":
+                child_started.set()
+            await original_initialize(name)
+
+        monkeypatch.setattr(apps, "initialize_app", initialize)
+        primary = asyncio.create_task(apps.start_app("plugin_root"))
+        recovery = None
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            recovery = asyncio.create_task(apps.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART))
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(recovery), 0.5)
+            assert not child_started.is_set()
+            release.set()
+            await asyncio.wait_for(primary, 5)
+            await asyncio.wait_for(recovery, 5)
+            assert child_started.is_set()
+            assert apps.is_app_running("plugin_child")
+        finally:
+            release.set()
+            if not primary.done():
+                await asyncio.wait_for(primary, 5)
+            if recovery is not None and not recovery.done():
+                await asyncio.wait_for(recovery, 5)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("plugin_class", [HassPlugin, MqttPlugin])
+@pytest.mark.parametrize("fail_root", [False, True])
+async def test_plugin_notification_reports_actual_restoration(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin_class,
+    fail_root: bool,
+) -> None:
+    configs = {
+        "plugin_root": {"module": "hello", "class": "HelloWorld"},
+        "plugin_child": {"module": "hello", "class": "HelloWorld", "dependencies": ["plugin_root"]},
+    }
+    async with configured_appdaemon(app_cfgs=configs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        plugin_name = "HASS" if plugin_class is HassPlugin else "MQTT"
+        config = PluginConfig(name=plugin_name, type="dummy", namespace=PLUGIN_NS)
+        ad.plugins.config[plugin_name] = config
+        plugin = object.__new__(plugin_class)
+        PluginBase.__init__(plugin, ad, plugin_name, config)
+        if plugin_class is MqttPlugin:
+            plugin.subscription_owners = {}
+            plugin.mqtt_connected = False
+            plugin.mqtt_client = SimpleNamespace(loop_stop=lambda: None)
+        plugin.first_time = False
+        plugin.ready_event.set()
+        ad.plugins._register_plugin(plugin_name, plugin, PLUGIN_NS)
+        success, _ = await apps.stop_plugin_affected_apps(plugin_name)
+        assert success
+        ad.plugins.plugin_objs[PLUGIN_NS]["active"] = False
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original_initialize = apps.initialize_app
+
+        async def initialize(name):
+            if name == "plugin_root":
+                entered.set()
+                await release.wait()
+                if fail_root:
+                    raise RuntimeError("intentional initialization failure")
+            await original_initialize(name)
+
+        monkeypatch.setattr(apps, "initialize_app", initialize)
+        operation = PluginLifecycleOperation(plugin_name, "reconnect", plugin.generation, status="running")
+        ad.plugins._plugin_lifecycle_operations.append(operation)
+        ad.plugins._active_plugin_lifecycle_operations[plugin_name] = operation
+        await plugin.notify_plugin_started({}, {})
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            assert operation.status == "running"
+            release.set()
+            async with asyncio.timeout(5):
+                while operation.status == "running":
+                    await asyncio.sleep(0)
+            assert operation.status == ("partial" if fail_root else "succeeded")
+            effects = {effect["app"]: effect["status"] for effect in operation.effects}
+            assert effects == {
+                "plugin_root": "failed" if fail_root else "succeeded",
+                "plugin_child": "blocked" if fail_root else "succeeded",
+            }
+            assert apps.is_app_running("plugin_child") is not fail_root
+        finally:
+            release.set()
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_hass_restart_dispatches_restored_app_services_to_replacement(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configs = {
+        "plugin_root": {"module": "hello", "class": "HelloWorld"},
+        "plugin_child": {"module": "hello", "class": "HelloWorld", "dependencies": ["plugin_root"]},
+        "plugin_manual": {"module": "hello", "class": "HelloWorld"},
+    }
+    async with configured_appdaemon(app_cfgs=configs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        cfg = HASSConfig(name="HASS", type="hass", namespace=PLUGIN_NS, token="fixture", ha_url="http://hass.invalid", enable_started_event=False)
+        ad.plugins.config["HASS"] = cfg
+        old = HassPlugin(ad, "HASS", cfg)
+        old.first_time = False
+        old.ready_event.set()
+        old.connect_event.set()
+        ad.plugins._register_plugin("HASS", old, PLUGIN_NS)
+        cached_api = Hass(ad, apps.app_config.root["plugin_manual"])
+        assert cached_api._plugin is old
+        assert await apps.stop_app("plugin_manual", delete=False, manual_stop=True)
+
+        calls = []
+        initializations = []
+        services_entered = asyncio.Event()
+        services_release = asyncio.Event()
+        stop_entered = asyncio.Event()
+        stop_release = asyncio.Event()
+        original_initialize = apps.initialize_app
+        original_stop_affected = apps.stop_plugin_affected_apps
+
+        async def send(plugin, **request):
+            if request["type"] == "get_services":
+                if plugin is not old:
+                    services_entered.set()
+                    await services_release.wait()
+                services = {"set_temperature": {"description": "fixture"}}
+                if plugin is old:
+                    services["retired_only"] = {}
+                return {"success": True, "result": {"climate": services}}
+            if request["type"] == "subscribe_events":
+                return {"success": True, "ad_duration": 0}
+            if request["type"] == "get_config":
+                return {"success": True, "result": {"state": "RUNNING"}}
+            if request["type"] == "get_states":
+                return {"success": True, "result": []}
+            if request["type"] == "ping":
+                assert plugin is not old
+                return {"ad_status": "OK", "ad_duration": 0.125}
+            if request["type"] == "call_service":
+                calls.append((plugin, request))
+                return {"success": True}
+            raise AssertionError(request)
+
+        async def initialize(name):
+            await original_initialize(name)
+            initializations.append(name)
+            result = await ADAPI.call_service.__wrapped__(
+                apps.objects[name].object, "climate/set_temperature", temperature=21
+            )
+            assert result == {"success": True}
+
+        async def updates(plugin):
+            plugin.connect_event.set()
+            await plugin.__post_auth__()
+            await asyncio.Event().wait()
+
+        async def stop_affected(name):
+            stop_entered.set()
+            await stop_release.wait()
+            return await original_stop_affected(name)
+
+        def no_maintenance(_plugin, coro, *, name):
+            coro.close()
+
+        monkeypatch.setattr(HassPlugin, "websocket_send_json", send)
+        monkeypatch.setattr(HassPlugin, "get_updates", updates)
+        monkeypatch.setattr(HassPlugin, "_create_maintenance_task", no_maintenance)
+        monkeypatch.setattr(apps, "initialize_app", initialize)
+        monkeypatch.setattr(apps, "stop_plugin_affected_apps", stop_affected)
+        await old.get_hass_services()
+        ad.services.register_service(
+            PLUGIN_NS, "climate", "wrapped_retired", functools.partial(old.call_plugin_service), silent=True
+        )
+        async def unrelated_service(_namespace, _domain, _service, _data):
+            return "unrelated"
+
+        ad.services.register_service(PLUGIN_NS, "climate", "unrelated", unrelated_service, silent=True)
+        assert ad.services.services[PLUGIN_NS]["climate"]["set_temperature"]["callback"].__self__ is old
+        old_task = asyncio.create_task(asyncio.Event().wait())
+        ad.plugins._plugin_tasks["HASS"] = old_task
+        operation = await ad.plugins.submit_plugin_lifecycle("HASS", "restart", generation=old.generation)
+        try:
+            await asyncio.wait_for(stop_entered.wait(), 5)
+            assert old.administrative_disconnect
+            assert not ad.plugins.plugin_objs[PLUGIN_NS]["active"]
+            await old.notify_plugin_started({}, {})
+            assert not ad.plugins.plugin_objs[PLUGIN_NS]["active"]
+            assert await ad.services.call_service(
+                PLUGIN_NS, "climate", "set_temperature", {"temperature": 18}
+            ) == {"success": True}
+            assert calls.pop()[0] is old
+            stop_release.set()
+            await asyncio.wait_for(services_entered.wait(), 5)
+            replacement = ad.plugins.get_plugin_object(PLUGIN_NS)
+            assert replacement is not old
+            assert replacement.is_ready and not ad.plugins.plugin_objs[PLUGIN_NS]["active"]
+            assert operation.status == "running"
+            await apps.check_app_updates()
+            assert initializations == []
+            services_release.set()
+            async with asyncio.timeout(5):
+                while operation.status == "running":
+                    await asyncio.sleep(0)
+            assert old_task.cancelled()
+            assert old.administrative_disconnect
+            assert operation.status == "succeeded"
+            assert initializations == ["plugin_root", "plugin_child"]
+            assert len(calls) == 2 and all(plugin is replacement for plugin, _ in calls)
+            assert ad.services.services[PLUGIN_NS]["climate"]["set_temperature"]["callback"].__self__ is replacement
+            assert "retired_only" not in ad.services.services[PLUGIN_NS]["climate"]
+            assert "wrapped_retired" not in ad.services.services[PLUGIN_NS]["climate"]
+            assert await ad.services.call_service(PLUGIN_NS, "climate", "unrelated", {}) == "unrelated"
+            assert cached_api._plugin is replacement
+            assert cached_api.get_service_info("climate/set_temperature") == {"description": "fixture"}
+            assert await Hass.ping.__wrapped__(cached_api) == 0.125
+            await old.get_hass_services()
+            assert ad.services.services[PLUGIN_NS]["climate"]["set_temperature"]["callback"].__self__ is replacement
+            await old.notify_plugin_started({}, {})
+            assert ad.plugins.get_plugin_object(PLUGIN_NS) is replacement
+            assert ad.plugins.plugin_objs[PLUGIN_NS]["active"]
+            assert not apps.is_app_running("plugin_manual")
+        finally:
+            stop_release.set()
+            services_release.set()
+            task = ad.plugins._plugin_tasks.get("HASS")
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_mqtt_restart_restores_generation_owned_shared_subscriptions(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configs = {
+        "plugin_root": {"module": "hello", "class": "HelloWorld"},
+        "plugin_child": {"module": "hello", "class": "HelloWorld", "dependencies": ["plugin_root"]},
+        "plugin_manual": {"module": "hello", "class": "HelloWorld"},
+    }
+
+    class Client:
+        def __init__(self, **_kwargs):
+            self.subscriptions = []
+            self.unsubscriptions = []
+            self.loop_stops = 0
+            self.disconnects = 0
+
+        def subscribe(self, topic, qos):
+            self.subscriptions.append((topic, qos))
+            return (0, 1)
+
+        def unsubscribe(self, topic):
+            self.unsubscriptions.append(topic)
+            return (0, 1)
+
+        def publish(self, *_args, **_kwargs):
+            return (0, 1)
+
+        def disconnect(self):
+            self.disconnects += 1
+
+        def loop_stop(self):
+            self.loop_stops += 1
+
+    monkeypatch.setattr("appdaemon.plugins.mqtt.mqttplugin.mqtt.Client", Client)
+    async with configured_appdaemon(app_cfgs=configs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        cfg = MQTTConfig(
+            name="MQTT", type="mqtt", namespace=PLUGIN_NS, client_host="broker.invalid",
+            client_topics=["configured/topic", "shared/topic"], birth_topic="birth", will_topic="will",
+        )
+        ad.plugins.config["MQTT"] = cfg
+        old = MqttPlugin(ad, "MQTT", cfg)
+        old.first_time = False
+        old.mqtt_connect_event = asyncio.Event()
+        ad.plugins._register_plugin("MQTT", old, PLUGIN_NS)
+        old.mqtt_on_connect(old.mqtt_client, None, None, 0)
+        old.ready_event.set()
+        old_generations = {}
+        for name in ("plugin_root", "plugin_child"):
+            app = apps.objects[name].object
+            old_generations[name] = apps.objects[name].id
+            await ADAPI.call_service.__wrapped__(app, "mqtt/subscribe", topic="shared/topic")
+        assert await apps.stop_app("plugin_manual", delete=False, manual_stop=True)
+
+        connection_entered = asyncio.Event()
+        connection_release = asyncio.Event()
+        restoration_scan_finished = asyncio.Event()
+        initializations = []
+        original_initialize = apps.initialize_app
+        original_check_updates = apps.check_app_updates
+
+        async def check_updates(**kwargs):
+            result = await original_check_updates(**kwargs)
+            if kwargs.get("plugin_ns") == PLUGIN_NS:
+                restoration_scan_finished.set()
+            return result
+
+        async def initialize(name):
+            await original_initialize(name)
+            initializations.append(name)
+            result = await ADAPI.call_service.__wrapped__(
+                apps.objects[name].object, "mqtt/subscribe", topic="shared/topic"
+            )
+            assert result[0] == 0
+
+        async def updates(plugin):
+            connection_entered.set()
+            await connection_release.wait()
+            plugin.mqtt_connect_event = asyncio.Event()
+            plugin.mqtt_on_connect(plugin.mqtt_client, None, None, 0)
+            plugin.ready_event.set()
+            await plugin.notify_plugin_started(plugin.get_metadata(), await plugin.get_complete_state())
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(apps, "initialize_app", initialize)
+        monkeypatch.setattr(apps, "check_app_updates", check_updates)
+        monkeypatch.setattr(MqttPlugin, "get_updates", updates)
+        old_task = asyncio.create_task(asyncio.Event().wait())
+        ad.plugins._plugin_tasks["MQTT"] = old_task
+        operation = await ad.plugins.submit_plugin_lifecycle("MQTT", "restart", generation=old.generation)
+        try:
+            await asyncio.wait_for(connection_entered.wait(), 5)
+            replacement = ad.plugins.get_plugin_object(PLUGIN_NS)
+            assert replacement is not old and not replacement.is_ready
+            assert not ad.plugins.plugin_objs[PLUGIN_NS]["active"]
+            await apps.check_app_updates()
+            assert initializations == [] and operation.status == "running"
+            connection_release.set()
+            async with asyncio.timeout(5):
+                await restoration_scan_finished.wait()
+                while operation.status == "running":
+                    await asyncio.sleep(0)
+            assert operation.status == "succeeded"
+            assert initializations == ["plugin_root", "plugin_child"]
+            assert old_task.cancelled()
+            assert old.mqtt_client.loop_stops == 1 and old.mqtt_client.disconnects == 1
+            assert cfg.client_topics == ["configured/topic", "shared/topic"]
+            assert replacement.subscription_owners["shared/topic"] == {
+                ("plugin", replacement.generation),
+                *(("app", f"{name}:{apps.objects[name].id}") for name in initializations),
+            }
+            assert all(apps.objects[name].id != old_generations[name] for name in initializations)
+            assert ("configured/topic", cfg.client_qos) in replacement.mqtt_client.subscriptions
+            assert ("shared/topic", cfg.client_qos) in replacement.mqtt_client.subscriptions
+            for service in ("subscribe", "unsubscribe", "publish"):
+                assert ad.services.services[PLUGIN_NS]["mqtt"][service]["callback"].__self__ is replacement
+            old.mqtt_on_connect(old.mqtt_client, None, None, 0)
+            assert ad.services.services[PLUGIN_NS]["mqtt"]["subscribe"]["callback"].__self__ is replacement
+            child_generation = apps.objects["plugin_child"].id
+            assert await apps.stop_app("plugin_child", delete=True, manual_stop=True)
+            assert ("app", f"plugin_child:{child_generation}") not in replacement.subscription_owners["shared/topic"]
+            assert ("app", f"plugin_root:{apps.objects['plugin_root'].id}") in replacement.subscription_owners["shared/topic"]
+            assert ("plugin", replacement.generation) in replacement.subscription_owners["shared/topic"]
+            assert "shared/topic" not in replacement.mqtt_client.unsubscriptions
+            assert not apps.is_app_running("plugin_manual")
+        finally:
+            connection_release.set()
+            task = ad.plugins._plugin_tasks.get("MQTT")
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.ci
