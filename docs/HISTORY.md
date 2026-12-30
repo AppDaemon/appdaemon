@@ -38,6 +38,7 @@
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix `Application generation ... is no longer active` when registering callbacks through APIs from `get_plugin_api()` or `get_ad_api()`, and fix `ADBase`-only apps failing to start
 - Fix endless logging loop at the `DEBUG` log level #2754
+- Fix leaked `/stream` handler when a WebSocket handshake fails
 
 **Breaking Changes**
 

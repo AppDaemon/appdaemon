@@ -956,6 +956,30 @@ async def test_ui_contributions_require_auth_and_current_scoped_capabilities(tmp
             }
 
 
+async def test_failed_upgrade_cleans_up_managed_handler_and_timer(tmp_path, monkeypatch):
+    async with managed_server(tmp_path, max_connections=1) as (_, stream, client):
+        created = []
+        create_handler = stream._create_handler
+
+        def capture_handler(handle, request):
+            handler = create_handler(handle, request)
+            created.append((handler, handler._handshake_timer))
+            return handler
+
+        monkeypatch.setattr(stream, "_create_handler", capture_handler)
+        response = await client.get("/stream")
+
+        assert response.status == 400
+        assert not stream.handlers
+        assert len(created) == 1
+        handler, timer = created[0]
+        assert handler._handshake_timer is None
+        assert timer.cancelled()
+
+        async with client.ws_connect("/stream"):
+            assert len(stream.handlers) == 1
+
+
 async def test_unauthenticated_connections_are_bounded_and_expire(tmp_path):
     async with managed_server(tmp_path, max_connections=1, handshake_timeout=0.2) as (_, stream, client):
         async with client.ws_connect("/stream") as first:
