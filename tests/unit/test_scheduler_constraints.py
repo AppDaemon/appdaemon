@@ -10,9 +10,16 @@ from appdaemon.models.config.app import AppConfig
 @pytest.mark.asyncio
 async def test_run_every_passes_constraint_kwargs_to_scheduler():
     api = object.__new__(ADAPI)
-    api.logger = SimpleNamespace(debug=lambda *args, **kwargs: None)
+    api.logger = SimpleNamespace(debug=lambda *args, **kwargs: None, warning=lambda *args, **kwargs: None)
+    api.name = "test_app"
+    api._managed_id = "generation"
     api.config_model = AppConfig(name="test_app", module="test_module", **{"class": "TestApp"})
     api.AD = SimpleNamespace(
+        app_management=SimpleNamespace(
+            objects={
+                "test_app": SimpleNamespace(id="generation", retiring=False),
+            }
+        ),
         sched=SimpleNamespace(
             get_next_period=AsyncMock(
                 return_value=datetime(2026, 1, 1, 12, tzinfo=UTC)
