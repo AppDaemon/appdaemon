@@ -179,7 +179,7 @@ The following options are available under the ``appdaemon`` section:
   * - thread_duration_warning_threshold
     - AppDaemon monitors the time that each thread spends in an App.
       If a thread is taking too long to finish a callback, it may impact other apps.
-      AppDaemon will log a warning if any thread is over the duration specified in seconds. The default is ``10`` seconds, setting this value to ``00`` will disable this check.
+      AppDaemon will log a warning if any thread is over the duration specified in seconds, and again each time that duration passes until the callback completes. The default is ``10`` seconds, setting this value to ``00`` will disable this check.
     - No
 
   * - log_thread_actions
@@ -422,7 +422,11 @@ The directives are as follows:
   This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. journald starts a new entry at each newline or NUL character, and after ``LineMax`` bytes, so each of those parts is prefixed: every line of a traceback carries the level, and a line longer than journald's default ``LineMax`` (48K) is broken there.
   Only valid when ``filename`` is ``STDOUT`` or ``STDERR``. Log callbacks receive lines without the prefix.
 
-Diagnostics generated internally while processing a log event, including core API calls made by a log callback, remain in the configured logs but are not emitted as further log events. Application logger records remain eligible for subscriptions, subject to the existing log-loop avoidance rules.
+Diagnostics generated internally while processing a log event, including core API calls made by a log callback, are not emitted as further log events. Application logger records remain eligible for subscriptions, subject to the existing log-loop avoidance rules.
+
+If a ``DEBUG`` message led to the log event, records that are more severe than every message that led to them are emitted, and ``DEBUG`` records are not, including those of applications. Records from work in the executor are then only emitted if they are more severe. A log callback can still loop if it makes another application log at ``INFO`` or above, or if it handles ``DEBUG`` messages by setting timers or calling Home Assistant services.
+
+Diagnostics remain in the configured logs, except for AppDaemon's own ``DEBUG`` messages that a ``DEBUG`` message led to.
 
 Note: Filter parameters are set globally, but are applied to individual apps and modules within AppDaemon. This means that log messages interspersed from different apps or from AppDaemon itself even though different, will not reset the filtering of log messages from an individual app if they carry on repeating.
 

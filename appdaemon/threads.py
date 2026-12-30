@@ -55,6 +55,7 @@ class Threading:
     """
 
     last_stats_time: datetime.datetime = datetime.datetime.min
+    last_overdue_check: datetime.datetime = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     last_callbacks: deque[dict[str, Any]]
 
     _roundrobin_cycle: Iterable[str]
@@ -376,7 +377,10 @@ class Threading:
                 raise RuntimeError(f"Invalid thread id {tid} for app '{args['name']}'")
 
     async def check_overdue_and_dead_threads(self):
-        if self.AD.real_time is True and self.AD.thread_duration_warning_threshold != 0:
+        threshold = self.AD.thread_duration_warning_threshold
+        if self.AD.real_time is True and threshold != 0:
+            now = await self.AD.sched.get_now()
+            last_check, self.last_overdue_check = self.last_overdue_check, now
             for thread_id in self.threads:
                 if not self.get_thread(thread_id).is_alive():
                     self.logger.critical("Thread %s has died", thread_id)
@@ -384,16 +388,19 @@ class Threading:
                     self.logger.critical("Thread will be restarted")
                     id = thread_id.split("-")[1]
                     await self.add_thread(silent=False, id=id)
-                if await self.get_state(f"thread.{thread_id}") != "idle":
+                callback = await self.get_state(f"thread.{thread_id}")
+                if callback != "idle":
                     start = datetime.datetime.fromisoformat(
                         await self.get_state(f"thread.{thread_id}", attribute="time_called")
                     )
-                    dur = (await self.AD.sched.get_now() - start).total_seconds()
-                    if dur >= self.AD.thread_duration_warning_threshold and dur % self.AD.thread_duration_warning_threshold == 0:
+                    dur = (now - start).total_seconds()
+                    last_dur = (last_check - start).total_seconds()
+                    # Warn if at least one more threshold interval has passed since the last check
+                    if dur // threshold > max(last_dur // threshold, 0):
                         self.logger.warning(
                             "Excessive time spent in callback: %s - %s",
-                            await self.get_state(f"thread.{thread_id}", attribute="callback"),
-                            dur,
+                            callback,
+                            format_timedelta(dur),
                         )
 
     async def check_q_size(self, warning_step, warning_iterations):
@@ -450,13 +457,14 @@ class Threading:
             else:
                 duration = (now - start).total_seconds()
 
-            if self.AD.real_time and duration >= self.AD.thread_duration_warning_threshold:
+            threshold = self.AD.thread_duration_warning_threshold
+            if self.AD.real_time and threshold != 0 and duration >= threshold:
                 thread_name = f"thread.{thread_id}"
                 completed_callback = await self.get_state(thread_name)
                 self.logger.warning(
                     f"Excessive time spent in callback {completed_callback}. "
                     f"Thread entity: '{thread_name}' - now complete after {format_timedelta(duration)} "
-                    f"(limit={format_timedelta(self.AD.thread_duration_warning_threshold)})"
+                    f"(limit={format_timedelta(threshold)})"
                 )
             await self.add_to_state("sensor.threads_current_busy", -1)
 
@@ -641,9 +649,9 @@ class Threading:
         unconstrained = True
         if hasattr(app, "constraints") and key in app.constraints:
             method = getattr(app, key)
-            if log_event_processing.get() and not inspect.iscoroutinefunction(method):
+            if (levels := log_event_processing.get()) and not inspect.iscoroutinefunction(method):
                 def call_constraint():
-                    token = log_event_processing.set(True)
+                    token = log_event_processing.set(levels)
                     app_token = log_event_app.set(app.name)
                     try:
                         return method(value)
@@ -889,8 +897,8 @@ class Threading:
         # Callback level constraints
         #
         myargs = ad_deepcopy(args)
-        if log_event_processing.get():
-            myargs[LOG_EVENT_CONTEXT_KEY] = True
+        if levels := log_event_processing.get():
+            myargs[LOG_EVENT_CONTEXT_KEY] = levels
         if "kwargs" in myargs:
             for arg in myargs["kwargs"].keys():
                 constrained = await self.check_constraint(
@@ -1047,7 +1055,7 @@ class Threading:
                     return
 
             app = self.AD.app_management.get_app_instance(name, objectid)
-            log_token = log_event_processing.set(bool(args.get(LOG_EVENT_CONTEXT_KEY)))
+            log_token = log_event_processing.set(args.get(LOG_EVENT_CONTEXT_KEY))
             if app is not None:
                 try:
                     pos_args = tuple()

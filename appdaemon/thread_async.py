@@ -47,7 +47,7 @@ class ThreadAsync:
                         break
                     case {"function": function, "args": myargs, "kwargs": mykwargs}:
                         if args.get(LOG_EVENT_CONTEXT_KEY):
-                            token = log_event_processing.set(True)
+                            token = log_event_processing.set(args[LOG_EVENT_CONTEXT_KEY])
                         self.logger.debug("thread_async loop, args=%s", args)
                         asyncio.create_task(function(*myargs, **mykwargs))
                     case _:
@@ -65,6 +65,6 @@ class ThreadAsync:
 
     def call_async_no_wait(self, function, *args, **kwargs):
         item = {"function": function, "args": args, "kwargs": kwargs}
-        if log_event_processing.get():
-            item[LOG_EVENT_CONTEXT_KEY] = True
+        if levels := log_event_processing.get():
+            item[LOG_EVENT_CONTEXT_KEY] = levels
         self.appq.put_nowait(item)
