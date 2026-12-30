@@ -38,6 +38,7 @@ def hass_plugin():
     plugin._result_futures = {}
     plugin._silent_results = {}
     plugin._request_context = {}
+    plugin.maintenance_tasks = []
     return plugin
 
 

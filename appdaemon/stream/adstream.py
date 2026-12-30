@@ -532,11 +532,7 @@ class RequestHandler:
         response_data = {
             "version": utils.__version__,
             "stream_version": STREAM_PROTOCOL_VERSION,
-            "features": [
-                "ui_contributions",
-                "admin_plugin_lifecycle_v1",
-                "admin_plugin_lifecycle_impact_v1",
-            ],
+            "features": ["ui_contributions"],
         }
 
         event_data = {

@@ -62,6 +62,7 @@ async def test_inventory_and_unresolved_configuration(tmp_path):
 
 async def test_dependency_status_reports_all_unavailable_runtime_apps_only():
     from appdaemon.app_management import AppManagement
+    from appdaemon.runtime_dependencies import RuntimeDependencyObserver
 
     configs = {
         name: AppConfig.model_validate(
@@ -101,7 +102,11 @@ async def test_dependency_status_reports_all_unavailable_runtime_apps_only():
     manager.objects = {name: ManagedObject(type="app", object=None, pin_app=True) for name in configs}
     manager.objects["first"].running = True
     manager.manually_stopped_apps = {"manual"}
-    manager.AD = SimpleNamespace(state=SimpleNamespace(state={"admin": {"app.failed": {"state": "initialize_error"}}}))
+    manager.runtime_dependencies = RuntimeDependencyObserver()
+    manager.AD = SimpleNamespace(
+        state=SimpleNamespace(state={"admin": {"app.failed": {"state": "initialize_error"}}}),
+        plugins=SimpleNamespace(plugin_objs={}),
+    )
 
     assert manager.get_app_dependency_status("dependent") == {
         "state": "blocked",
