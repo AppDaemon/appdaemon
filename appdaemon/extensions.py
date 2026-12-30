@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import inspect
+import hashlib
 import json
 import re
 import tomllib
@@ -104,6 +105,7 @@ class ExtensionRecord:
     manifest_path: Path | None = None
     package_root: Path | None = None
     error: str | None = None
+    diagnostic: str | None = None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -273,6 +275,8 @@ class ExtensionManager:
         self.extension_config = self._normalize_config(extension_config or {})
         self.pending_static_handlers: dict[str, PendingHTTPRoute] = {}
         self.committed_routes: dict[tuple[str, str], str] = {}
+        self.configuration_lock = asyncio.Lock()
+        self.discovery_failures: dict[str, ExtensionRecord] = {}
         self._discover()
 
     def _normalize_config(self, raw: dict[str, Any]) -> dict[str, ExtensionConfig]:
@@ -287,6 +291,7 @@ class ExtensionManager:
         return result
 
     def _discover(self) -> None:
+        self.discovery_failures.clear()
         self._discovery_failures = 0
         self._discovery_duplicates = 0
         self.logger.debug("Discovering installed AppDaemon extension entry points")
@@ -312,6 +317,7 @@ class ExtensionManager:
                         first = existing.distribution
                     existing.status = "failed"
                     existing.error = f"Duplicate extension identifier; package entry points {first} and {ep.value}"
+                    existing.diagnostic = "DuplicateExtensionIdentifier"
                     existing.entry_point = None
                     self.logger.error("Rejected duplicate extension identifier '%s' from %s and %s", record.id, first, ep.value)
                     continue
@@ -321,6 +327,16 @@ class ExtensionManager:
             except Exception as exc:
                 # Discovery must never execute extension code or make startup fail.
                 self._discovery_failures += 1
+                identity = hashlib.sha256(f"{ep.dist.metadata.get('Name')}:{ep.name}:{ep.value}".encode()).hexdigest()
+                self.discovery_failures[identity] = ExtensionRecord(
+                    id=f"discovery:{identity}",
+                    name=ep.dist.metadata.get("Name") or ep.name,
+                    version=ep.dist.version or "unknown",
+                    distribution=ep.dist.metadata.get("Name") or ep.name,
+                    status="failed",
+                    entry_point=ep,
+                    diagnostic=f"DiscoveryFailed:{type(exc).__name__[:80]}",
+                )
                 self.logger.error(
                     "Failed to discover AppDaemon extension entry point %s (%s); check its manifest and package resources",
                     ep.name,
@@ -416,6 +432,7 @@ class ExtensionManager:
             self._validate_manifest(record)
         except Exception as exc:
             record.status = "incompatible"
+            record.diagnostic = f"ManifestIncompatible:{type(exc).__name__[:80]}"
             record.error = str(exc)
             self.logger.warning(
                 "AppDaemon extension %s is incompatible or has an invalid manifest (%s)",
@@ -764,6 +781,7 @@ class ExtensionManager:
             raise
         except Exception as exc:
             record.status = "failed"
+            record.diagnostic = f"ActivationFailed:{phase}:{type(exc).__name__[:80]}"
             if isinstance(exc, asyncio.TimeoutError):
                 record.error = f"Activation timed out after {self.ACTIVATION_TIMEOUT} seconds"
                 self.logger.warning(

@@ -60,6 +60,9 @@ STREAM_POLICIES = {
     "admin_plugin_lifecycle": ADMINISTRATOR,
     "admin_plugin_lifecycle_impact": ADMINISTRATOR,
     "admin_plugin_lifecycle_status": ADMINISTRATOR,
+    "admin_extension_inventory": STATE_READ,
+    "admin_extension_details": ADMINISTRATOR,
+    "admin_extension_enablement": ADMINISTRATOR,
     "admin_scheduler_clock": STATE_READ,
     "admin_invoke_scheduler": SCHEDULER_INVOKE,
     "admin_invoke_callback": CALLBACK_INVOKE,
@@ -301,7 +304,7 @@ class RequestHandler:
     def _response_request(msg):
         if msg.get("request_type") == "call_service" and isinstance(msg.get("data"), dict) and msg["data"].get("admin_v1") is True:
             return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
-        if msg.get("request_type") not in ("hello", "get_auth_context", "auth_manage"):
+        if msg.get("request_type") not in ("hello", "get_auth_context", "auth_manage", "admin_extension_enablement"):
             return msg
         return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
 
@@ -374,6 +377,7 @@ class RequestHandler:
                     "admin_app_inventory", "admin_app_configuration", "admin_plugin_inventory",
                     "admin_app_lifecycle", "admin_app_lifecycle_status", "admin_app_lifecycle_impact",
                     "admin_plugin_lifecycle", "admin_plugin_lifecycle_status", "admin_plugin_lifecycle_impact",
+                    "admin_extension_inventory", "admin_extension_details", "admin_extension_enablement",
                 },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
@@ -476,6 +480,20 @@ class RequestHandler:
     async def admin_plugin_lifecycle(self, data, request_id):
         from appdaemon.stream.plugin_lifecycle import submit
         return await submit(self, data)
+
+    async def admin_extension_inventory(self, data, request_id):
+        if data != {}:
+            raise MutationError("invalid_argument", "Extension inventory takes no arguments.")
+        from appdaemon.stream.extension_management import inventory
+        return await inventory(self.AD, self.auth_context.effective_capabilities)
+
+    async def admin_extension_details(self, data, request_id):
+        from appdaemon.stream.extension_management import details
+        return details(self.AD, data, self.auth_context.effective_capabilities)
+
+    async def admin_extension_enablement(self, data, request_id):
+        from appdaemon.stream.extension_management import set_enabled
+        return await set_enabled(self, data)
 
     async def admin_plugin_lifecycle_impact(self, data, request_id):
         from appdaemon.stream.plugin_lifecycle import impact

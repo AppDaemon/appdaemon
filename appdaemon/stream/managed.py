@@ -690,7 +690,10 @@ class ManagedRequestHandler(RequestHandler):
                     "admin_app_dependency_status_v1",
                     "admin_plugin_lifecycle_v1",
                     "admin_plugin_lifecycle_impact_v1",
-                ],
+                ] + ([] if legacy_attempt else [
+                    "admin_extensions_inspection_v1",
+                    "admin_extension_enablement_v1",
+                ]),
                 "auth": identity,
             }
         finally:

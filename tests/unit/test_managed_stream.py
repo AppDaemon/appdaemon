@@ -78,6 +78,65 @@ async def message(socket, kind, data=None, request_id="1"):
     return await socket.receive_json(timeout=5)
 
 
+async def test_extension_stream_inspection_and_enablement_authorization(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+
+    from appdaemon.extensions import ExtensionConfig, ExtensionRecord
+
+    async with managed_server(tmp_path, legacy=True) as (auth, stream, client):
+        ad = stream.AD
+        ad.config_file = str(tmp_path / "appdaemon.yaml")
+        (tmp_path / "appdaemon.yaml").write_text("extensions: {example: {enabled: true, secret: fixture-private}}\n")
+        ad.extensions = SimpleNamespace(
+            records={"example": ExtensionRecord(id="example", name="Example", version="1", status="active")},
+            extension_config={"example": ExtensionConfig(enabled=True)}, discovery_failures={},
+            configuration_lock=asyncio.Lock(), committed_routes={}, logger=logging.getLogger("extension-inspection"),
+        )
+        reader = await auth.create_user("reader", "Reader")
+        group = await auth.create_group("readers", "Readers")
+        await auth.assign_group_capability(group.id, "state.read")
+        await auth.add_user_to_group(reader.id, group.id)
+        _, credential = await auth.create_access_token(reader.id, "reader", capabilities={"state.read"})
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "reader", "token": credential})
+            assert "admin_extensions_inspection_v1" in hello["data"]["features"]
+            inspected = await message(socket, "admin_extension_inventory")
+            assert inspected["data"]["extensions"][0]["status"] == "active"
+            revision = inspected["data"]["config_revision"]
+            assert (await message(socket, "admin_extension_details", {"extension": "example"}))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_extension_enablement", {"extension": "example", "enabled": False, "config_revision": revision}))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_extension_inventory", {"extra": True}))["error_code"] == "invalid_argument"
+
+        administrator = await auth.create_user("administrator", "Administrator", password="Admin-ADM33-Password")
+        administrators = await auth.get_group("Administrators")
+        await auth.add_user_to_group(administrator.id, administrators["id"])
+        _, cookie = await auth.login("administrator", "Admin-ADM33-Password")
+        async with client.ws_connect("/stream", headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={cookie}"}) as socket:
+            await message(socket, "hello", {"client_name": "administrator"})
+            inspected = await message(socket, "admin_extension_details", {"extension": "example"})
+            assert inspected["response_success"]
+            revision = hashlib.sha256((tmp_path / "appdaemon.yaml").read_bytes()).hexdigest()
+            response = await message(socket, "admin_extension_enablement", {"extension": "example", "enabled": False, "config_revision": revision})
+            assert response["data"]["configured_enabled"] is False and response["data"]["runtime_changed"] is False
+            assert "fixture-private" not in json.dumps(response) and revision not in json.dumps(response)
+            snapshot = (await message(socket, "admin_extension_inventory"))["data"]
+            assert snapshot["extensions"][0]["status"] == "active"
+            assert snapshot["extensions"][0]["restart_required"] is True
+            assert "fixture-private" not in json.dumps(snapshot)
+            assert (await message(socket, "admin_extension_enablement", {"extension": "admin", "enabled": False, "config_revision": snapshot["config_revision"]}))["error_code"] == "forbidden"
+
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "legacy", "password": "legacy-secret"})
+            assert "admin_extensions_inspection_v1" not in hello["data"]["features"]
+            for request, data in (
+                ("admin_extension_inventory", {}),
+                ("admin_extension_details", {"extension": "example"}),
+                ("admin_extension_enablement", {"extension": "example", "enabled": False, "config_revision": revision}),
+            ):
+                assert (await message(socket, request, data))["error_code"] == "forbidden"
+
+
 async def test_scheduler_clock_is_authorized_and_distinguishes_simulated_time(tmp_path):
     async with managed_server(tmp_path) as (auth, stream, client):
         ad = stream.AD

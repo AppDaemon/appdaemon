@@ -44,6 +44,44 @@ registration details. Extension configuration values and exception messages are
 not included in framework log messages. An enabled extension that cannot be
 discovered produces a warning but does not prevent AppDaemon from starting.
 
+Operational inspection and enablement
+-------------------------------------
+
+The managed stream advertises ``admin_extensions_inspection_v1`` and
+``admin_extension_enablement_v1`` without changing its protocol version.
+``admin_extension_inventory`` requires ``state.read``; package/resource details
+and persisted enablement changes require a managed administrator. Legacy
+authentication cannot invoke these requests.
+
+Inventory identities represent discovered packages and configured-but-undiscovered
+extensions, not runtime generations. Runtime status remains authoritative and is
+separate from current persisted intent and the configuration captured at startup.
+The inactive statistic includes disabled, incompatible and failed discovered
+extensions; the failed statistic does not include incompatible extensions.
+Inspection exposes allowlisted public package metadata, capability-filtered UI
+declarations, managed storage and attributable HTTP routes, not configuration
+values, exception messages or dependency download URLs.
+
+Enable/Disable edits only a directly editable YAML main configuration. TOML,
+symlinks, referenced/ambiguous settings and nonliteral boolean values remain
+inspectable but cannot be edited here. Requests capture the exact configuration
+revision and serialize writes, preserve unrelated YAML text and file permissions,
+reject detected concurrent changes and atomically replace the file. Noncooperating
+external writers must still serialize edits: filesystem comparison followed by
+replacement cannot eliminate every external check-to-rename race.
+
+An acknowledgement confirms persisted intent, never activation or teardown.
+Existing runtime instances, routes, tasks and contributions remain unchanged until
+the owner uses the established AppDaemon restart mechanism. There is no hot unload,
+automatic restart or package installation API. A lost acknowledgement is not proof
+of failure; clients must reconcile before retrying and must not automatically
+replay the write.
+
+Admin cannot disable itself through this interface. Out-of-band recovery remains
+available by editing ``extensions.admin.enabled`` in the main configuration and
+restarting AppDaemon. Extension configuration forms remain under each extension's
+existing contributed Configuration hierarchy, independently of this inventory.
+
 Manifest
 --------
 

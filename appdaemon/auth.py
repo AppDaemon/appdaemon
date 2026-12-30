@@ -416,7 +416,7 @@ class AuthManager:
                     "background-graphics": PreferenceDefinition(bool),
                     **{
                         f"metrics.{page}.collapsed": PreferenceDefinition(bool)
-                        for page in ("threads", "states", "callbacks", "scheduler", "apps", "plugins", "events", "services", "logs")
+                        for page in ("threads", "states", "callbacks", "scheduler", "apps", "plugins", "extensions", "events", "services", "logs")
                     },
                 }),
             ),

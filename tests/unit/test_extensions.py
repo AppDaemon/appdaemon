@@ -1,7 +1,10 @@
+import asyncio
+import hashlib
 import json
 import logging
 from importlib.metadata import EntryPoint, PackagePath
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -18,6 +21,252 @@ from appdaemon.http import HTTP
 from appdaemon.storage import Storage
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit]
+
+
+def inspection_ad(tmp_path, text="appdaemon: {}\nextensions:\n  example:\n    enabled: true\n"):
+    ad = fake_ad(tmp_path)
+    ad.config_file = str(tmp_path / "appdaemon.yaml")
+    Path(ad.config_file).write_bytes(text.encode())
+    ad.storage = Storage(tmp_path)
+    ad.extensions = make_manager(ad, [])
+    ad.extensions.extension_config = {"example": ExtensionConfig(enabled=True)}
+    ad.extensions.records = {"example": ExtensionRecord(id="example", name="Example", version="1", status="active")}
+    return ad
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# owner comment\nappdaemon: {}\n...",
+        "appdaemon: {}\nextensions: {}\n",
+        "appdaemon: {}\nextensions: {example: {other: value}}\n",
+        "appdaemon: {}\nextensions:\n  example:\n    # preserved comment\n    other: !secret value\n",
+        "appdaemon: {}\r\nextensions:\r\n  example:\r\n    enabled: false # owner comment\r\n    other: !env_var PRIVATE\r\n",
+    ],
+)
+def test_extension_intent_edits_preserve_unrelated_yaml(text):
+    import yaml
+    from appdaemon.stream.extension_management import _change_enabled
+    from appdaemon.utils.file.yaml import _RoundTripLoader
+
+    changed = _change_enabled(text, "example", True)
+    before = yaml.load(text, Loader=_RoundTripLoader)
+    after = yaml.load(changed, Loader=_RoundTripLoader)
+    assert after["extensions"]["example"]["enabled"] is True
+    after["extensions"]["example"].pop("enabled")
+    if "extensions" not in before:
+        after.pop("extensions")
+    elif "example" not in before["extensions"]:
+        after["extensions"].pop("example")
+    else:
+        before["extensions"]["example"].pop("enabled", None)
+    assert before == after
+    for line in text.splitlines():
+        if "enabled:" not in line and line not in {"extensions: {}", "appdaemon: {}\nextensions:"} and "extensions: {" not in line:
+            assert line in changed
+    assert changed.count("\r\n") == changed.count("\n") if "\r\n" in text else "\r" not in changed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "extensions: {example: {enabled: true, enabled: false}}",
+        "extensions: {example: {enabled: 'false'}}",
+        "base: &settings {enabled: true}\nextensions: {example: *settings}",
+        "base: &flag true\nextensions: {example: {enabled: *flag}}",
+        "extensions: &extensions {example: {enabled: true}}",
+        "extensions: {example: &settings {enabled: true}}",
+        "extensions: {example: !secret SETTINGS}",
+        "extensions: {example: {<<: {enabled: true}}}",
+    ],
+)
+def test_extension_intent_rejects_ambiguous_provenance(text):
+    from appdaemon.stream.adstream import MutationError
+    from appdaemon.stream.extension_management import _change_enabled
+
+    with pytest.raises(MutationError):
+        _change_enabled(text, "example", False)
+
+
+@pytest.mark.asyncio
+async def test_extension_inventory_separates_runtime_and_persisted_intent(tmp_path):
+    from appdaemon.stream.extension_management import _persist, inventory
+
+    ad = inspection_ad(tmp_path)
+    for status in ("discovered", "disabled", "failed", "incompatible"):
+        ad.extensions.records[status] = ExtensionRecord(id=status, name=status, version="1", status=status)
+    snapshot = await inventory(ad, frozenset())
+    resources = ad.extensions.active_contexts
+    acknowledged = _persist(ad, "example", False, snapshot["config_revision"])
+    changed = await inventory(ad, frozenset())
+    row = next(item for item in changed["extensions"] if item["id"] == "example")
+    assert row["status"] == "active" and row["configured_enabled"] is False
+    assert row["restart_required"] is True and acknowledged["runtime_changed"] is False
+    assert ad.extensions.active_contexts is resources
+    assert ad.extensions.extension_config["example"].enabled is True
+    assert {item["status"] for item in changed["extensions"]} == {"active", "discovered", "disabled", "failed", "incompatible"}
+    restored = _persist(ad, "example", True, changed["config_revision"])
+    assert restored["restart_required"] is False
+
+
+@pytest.mark.asyncio
+async def test_extension_inventory_adds_and_removes_only_authoritative_configuration(tmp_path):
+    from appdaemon.stream.extension_management import inventory
+
+    ad = inspection_ad(tmp_path)
+    ad.extensions.extension_config["missing"] = ExtensionConfig(enabled=True)
+    path = Path(ad.config_file)
+    path.write_text("extensions: {missing: {enabled: true}}\n")
+    snapshot = await inventory(ad, frozenset())
+    assert [item["id"] for item in snapshot["extensions"]] == ["example", "missing"]
+    assert snapshot["extensions"][1]["status"] == "not_discovered"
+    path.write_text("extensions: {}\n")
+    assert [item["id"] for item in (await inventory(ad, frozenset()))["extensions"]] == ["example"]
+    path.write_text("extensions: !secret SETTINGS\n")
+    unavailable = await inventory(ad, frozenset())
+    assert unavailable["configuration_available"] is False and unavailable["config_revision"] is None
+
+
+def test_extension_intent_preserves_mode_and_rejects_detected_concurrent_edits(tmp_path, monkeypatch):
+    from appdaemon.stream import extension_management as module
+    from appdaemon.stream.adstream import MutationError
+
+    ad = inspection_ad(tmp_path)
+    path = Path(ad.config_file)
+    path.chmod(0o600)
+    revision = hashlib.sha256(path.read_bytes()).hexdigest()
+    module._persist(ad, "example", False, revision)
+    assert path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(MutationError, match="Configuration changed"):
+        module._persist(ad, "example", True, revision)
+    revision = hashlib.sha256(path.read_bytes()).hexdigest()
+    external = path.read_bytes() + b"# concurrent owner edit\n"
+    monkeypatch.setattr(module.os, "fsync", lambda descriptor: path.write_bytes(external))
+    with pytest.raises(MutationError, match="Configuration changed"):
+        module._persist(ad, "example", True, revision)
+    assert path.read_bytes() == external
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["appdaemon.yaml"]
+
+
+@pytest.mark.asyncio
+async def test_extension_enablement_authorizes_and_protects_admin(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from appdaemon.authorization import AuthenticationRequired, AuthorizationDenied
+    from appdaemon.stream import extension_management as module
+    from appdaemon.stream.adstream import MutationError
+
+    ad = inspection_ad(tmp_path)
+    ad.auth = object()
+    handler = SimpleNamespace(AD=ad, auth_context=SimpleNamespace(method="session"), source="test")
+    payload = {"extension": "example", "enabled": False, "config_revision": hashlib.sha256(Path(ad.config_file).read_bytes()).hexdigest()}
+    denied = AsyncMock(side_effect=AuthorizationDenied("Administrator required"))
+    monkeypatch.setattr(module, "authorize", denied)
+    with pytest.raises(AuthorizationDenied):
+        await module.set_enabled(handler, payload)
+    assert b"enabled: true" in Path(ad.config_file).read_bytes()
+    authorized = AsyncMock()
+    monkeypatch.setattr(module, "authorize", authorized)
+    result = await module.set_enabled(handler, payload)
+    assert result["configured_enabled"] is False and result["runtime_changed"] is False
+    authorized.assert_awaited_once()
+    with pytest.raises(MutationError, match="cannot disable itself"):
+        await module.set_enabled(handler, {**payload, "extension": "admin"})
+    handler.auth_context.method = "legacy.authenticated"
+    with pytest.raises(AuthenticationRequired):
+        await module.set_enabled(handler, payload)
+
+
+@pytest.mark.asyncio
+async def test_extension_enablement_cancellation_keeps_write_reservation(tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from appdaemon.stream import extension_management as module
+
+    ad = inspection_ad(tmp_path)
+    ad.auth = object()
+    handler = SimpleNamespace(AD=ad, auth_context=SimpleNamespace(method="session"), source="test")
+    payload = {"extension": "example", "enabled": False, "config_revision": hashlib.sha256(Path(ad.config_file).read_bytes()).hexdigest()}
+    started = threading.Event()
+    released = threading.Event()
+    persist = module._persist
+
+    def writing(*args):
+        started.set()
+        assert released.wait(3)
+        return persist(*args)
+
+    monkeypatch.setattr(module, "authorize", AsyncMock())
+    monkeypatch.setattr(module, "_persist", writing)
+    task = asyncio.create_task(module.set_enabled(handler, payload))
+    assert await asyncio.to_thread(started.wait, 3)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert ad.extensions.configuration_lock.locked() and not task.done()
+    released.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not ad.extensions.configuration_lock.locked()
+    assert b"enabled: false" in Path(ad.config_file).read_bytes()
+
+
+def test_extension_details_allowlist_metadata_and_owned_routes(tmp_path):
+    from appdaemon.extensions import ExtensionManifest, NavigationContribution
+    from appdaemon.stream.extension_management import details
+
+    ad = inspection_ad(tmp_path)
+    record = ad.extensions.records["example"]
+    record.error = "credentials: secret"
+    record.diagnostic = "ActivationFailed:start:RuntimeError"
+    record.manifest = ExtensionManifest(
+        id="example",
+        manifest_version=1,
+        metadata={
+            "author": "Author",
+            "license": "Apache-2.0",
+            "password": "secret",
+            "homepage": "https://example.test/project?token=secret",
+            "repository": "https://user:secret@example.test/project",
+        },
+        navigation=(
+            NavigationContribution(id="allowed", label="Allowed", path="/", group="Extensions", order=0),
+            NavigationContribution(id="restricted", label="Restricted", path="/private", group="Extensions", order=0, capabilities=frozenset({"state.write"})),
+        ),
+    )
+    distribution = FakeDistribution(tmp_path)
+    distribution.requires = ["requests>=2", "private-package @ https://user:secret@example.test/file.whl"]
+    record.entry_point = EntryPoint(name="example", value="example:extension", group="appdaemon.extensions")._for(distribution)
+    ad.extensions.committed_routes = {("GET", "/example/"): "example", ("GET", "/other/"): "other"}
+    result = details(ad, {"extension": "example"}, frozenset({"state.read"}))
+    assert "secret" not in json.dumps(result) and "credentials" not in json.dumps(result)
+    assert result["links"] == [{"label": "homepage", "url": "https://example.test/project"}]
+    assert result["routes"] == [{"method": "GET", "path": "/example/"}]
+    assert [item["id"] for item in result["navigation"]] == ["allowed"]
+    assert result["python_dependencies"][1] == {"name": "private-package", "specifier": ""}
+    assert result["registered_capabilities"] is None
+
+
+@pytest.mark.asyncio
+async def test_failed_extension_discovery_retains_safe_stable_inventory(tmp_path, monkeypatch):
+    from appdaemon.stream.extension_management import inventory
+
+    ad = inspection_ad(tmp_path)
+    entry = EntryPoint(name="broken", value="broken:extension", group="appdaemon.extensions")._for(FakeDistribution(tmp_path))
+    monkeypatch.setattr("appdaemon.extensions.importlib.metadata.entry_points", lambda **kwargs: [entry])
+    def failed(entry_point):
+        raise ValueError("credential=fixture-private")
+    monkeypatch.setattr(ad.extensions, "_discover_entry_point", failed)
+    ad.extensions._discover()
+    first = await inventory(ad, frozenset())
+    row = next(item for item in first["extensions"] if item["id"].startswith("discovery:"))
+    assert row["status"] == "failed" and row["diagnostic"] == "DiscoveryFailed:ValueError"
+    assert not row["mutable"] and row["open_path"] is None
+    assert "fixture-private" not in json.dumps(first)
+    ad.extensions._discover()
+    assert [item["id"] for item in (await inventory(ad, frozenset()))["extensions"]] == [item["id"] for item in first["extensions"]]
 
 
 @pytest.mark.asyncio
@@ -235,6 +484,7 @@ class FakeDistribution:
             }
         )
         self.version = "0.1.0"
+        self.requires = []
         self._direct_url = direct_url
 
     def locate_file(self, path):
@@ -433,6 +683,8 @@ def make_manager(ad, entry_points):
     manager.extension_config = {}
     manager.pending_static_handlers = {}
     manager.committed_routes = {}
+    manager.discovery_failures = {}
+    manager.configuration_lock = asyncio.Lock()
     return manager
 
 
