@@ -33,7 +33,6 @@ class UpdateMode(Enum):
     TESTING = auto()
 
 
-
 @dataclass
 class LoadingActions:
     """Stores what's going to happen to apps/modules during check_app_updates.
@@ -90,45 +89,20 @@ class LoadingActions:
         running_apps = running_apps or set()
         unavailable = set(blocked_apps or ())
         unavailable |= get_all_nodes(dm.app_deps.dep_graph) - app_config.keys()
-        disabled = {
-            app_name
-            for app_name, cfg in app_config.items()
-            if (isinstance(cfg, AppConfig) and cfg.disable)
-            or (isinstance(cfg, GlobalModule) and not cfg.module_is_loaded)
-        }
+        disabled = {app_name for app_name, cfg in app_config.items() if (isinstance(cfg, AppConfig) and cfg.disable) or (isinstance(cfg, GlobalModule) and not cfg.module_is_loaded)}
         unavailable |= disabled - running_apps
         if eligible_apps is not None:
-            loaded_globals = {
-                name
-                for name, cfg in app_config.items()
-                if isinstance(cfg, GlobalModule) and cfg.module_is_loaded
-            }
-            unavailable |= (
-                get_all_nodes(dm.app_deps.dep_graph)
-                - eligible_apps
-                - running_apps
-                - loaded_globals
-                - (known_namespace_apps or set())
-            )
+            loaded_globals = {name for name, cfg in app_config.items() if isinstance(cfg, GlobalModule) and cfg.module_is_loaded}
+            unavailable |= get_all_nodes(dm.app_deps.dep_graph) - eligible_apps - running_apps - loaded_globals - (known_namespace_apps or set())
         unavailable |= find_all_dependents(unavailable, dm.app_deps.rev_graph)
         candidates -= unavailable
         candidates -= set(self.init_set) - app_config.keys()
 
-        items = candidates | find_all_dependents(candidates, dm.app_deps.dep_graph)
+        items = candidates | find_all_dependents(candidates, dm.app_deps.rev_graph)
         items -= unavailable
 
-        priorities = {
-            app_name: app_cfg.priority
-            for app_name in items
-            if isinstance(app_cfg := app_config[app_name], AppConfig)
-        }
-        priority_deps = {
-            app_name: set(
-                dep for dep, dep_priority in priorities.items()
-                if dep_priority < app_priority
-            )
-            for app_name, app_priority in priorities.items()
-        }
+        priorities = {app_name: app_cfg.priority for app_name in items if isinstance(app_cfg := app_config[app_name], AppConfig)}
+        priority_deps = {app_name: set(dep for dep, dep_priority in priorities.items() if dep_priority < app_priority) for app_name, app_priority in priorities.items()}
 
         dep_graph = deepcopy(dm.app_deps.dep_graph)
         for app, deps in dep_graph.items():
@@ -137,7 +111,7 @@ class LoadingActions:
                 sub_deps = find_all_dependents({app}, dm.app_deps.rev_graph)
                 if dep in sub_deps:
                     if logger is not None:
-                        logger.warning(f'Applying priority will cause a circular dependency: {app} -> {dep}')
+                        logger.warning(f"Applying priority will cause a circular dependency: {app} -> {dep}")
                 else:
                     deps.add(dep)
 
@@ -160,10 +134,7 @@ class LoadingActions:
         items = copy(self.term_set)
         rev_graph = dm.app_deps.rev_graph if rev_graph is None else rev_graph
         items |= find_all_dependents(items, rev_graph)
-        sort_graph = {
-            name: set(rev_graph.get(name, set())) & items
-            for name in items
-        }
+        sort_graph = {name: set(rev_graph.get(name, set())) & items for name in items}
         order = [n for n in topo_sort(sort_graph) if n in items]
         return order
 
@@ -171,6 +142,7 @@ class LoadingActions:
 @dataclass
 class UpdateActions:
     """Class to wrap various statuses for the `AppManagement.check_app_updates` method"""
+
     modules: LoadingActions = field(init=False, default_factory=LoadingActions)
     apps: LoadingActions = field(init=False, default_factory=LoadingActions)
     sequences: LoadingActions = field(init=False, default_factory=LoadingActions)
@@ -197,11 +169,20 @@ class ManagedObject:
 
 
 @dataclass
+class LifecycleEffect:
+    app: str
+    requested: Literal["start", "stop"]
+    status: Literal["succeeded", "failed", "blocked"]
+    diagnostic: str | None = None
+
+
+@dataclass
 class LifecycleOperation:
     target: str
     requested: Literal["start", "stop", "restart"]
     generation: str | None = None
     result_generation: str | None = None
+    config_revision: str | None = None
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     status: Literal[
         "pending",
@@ -210,6 +191,9 @@ class LifecycleOperation:
         "conflict",
         "cancelled",
         "failed",
+        "partial",
         "blocked",
+        "stale",
     ] = "pending"
     diagnostic: str | None = None
+    effects: list[LifecycleEffect] = field(default_factory=list)

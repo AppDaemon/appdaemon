@@ -1,5 +1,7 @@
 import asyncio
+import logging
 import os
+import uuid
 from pathlib import Path
 from shutil import copyfile
 from types import SimpleNamespace
@@ -7,10 +9,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from appdaemon.app_management import _lifecycle_path
+from appdaemon.app_management import LifecycleRequestRejected, _lifecycle_path
 from appdaemon.http import HTTP
-from appdaemon.models.config import MainConfig
+from appdaemon.models.config import AppConfig, MainConfig
 from appdaemon.models.config.http import HTTPConfig
+from appdaemon.models.internal.app_management import UpdateActions, UpdateMode
 from pydantic import HttpUrl
 
 from tests.conftest import ConfiguredAppDaemonFunc
@@ -77,11 +80,12 @@ async def test_retiring_generation_cannot_clean_replacement(
                     "test",
                     raise_errors=True,
                 )
-            assert await apps.stop_app(APP_NAME, delete=True)
+            assert not await apps.stop_app(APP_NAME, delete=True)
+            assert await apps._terminate_app_transition(APP_NAME, delete=True)
             assert old_future.cancelled()
 
             assert await apps.create_app_object(APP_NAME) is not None
-            await apps.start_app(APP_NAME)
+            await apps._start_app_transition(APP_NAME)
             replacement = apps.objects[APP_NAME]
             assert replacement is not old and replacement.running
 
@@ -136,9 +140,7 @@ async def test_derived_apis_share_the_app_generation(
         apps = ad.app_management
         assert apps.objects[APP_NAME].running
         app = apps.objects[APP_NAME].object
-        mqtt = SimpleNamespace(
-            api_module="appdaemon.plugins.mqtt.mqttapi", api_class="Mqtt", namespace="default", namespaces=[]
-        )
+        mqtt = SimpleNamespace(api_module="appdaemon.plugins.mqtt.mqttapi", api_class="Mqtt", namespace="default", namespaces=[])
         monkeypatch.setitem(ad.plugins.config, "MQTT", mqtt)
 
         async def callback(*_args, **_kwargs):
@@ -180,6 +182,634 @@ async def test_restart_constructs_a_fresh_application_instance(
         assert restart.status == "succeeded"
         assert restart.generation == old.id
         assert restart.result_generation == replacement.id
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_external_lifecycle_operations_preserve_identity_and_manual_stop(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+) -> None:
+    async with configured_appdaemon(
+        app_cfgs={APP_NAME: {"module": "hello", "class": "HelloWorld"}},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+
+        async def submit(action: str, generation: str | None):
+            completed = asyncio.Event()
+
+            async def no_op() -> None:
+                pass
+
+            async def on_complete(_operation) -> None:
+                completed.set()
+
+            operation = await apps.submit_lifecycle_operation(
+                APP_NAME,
+                action,
+                generation,
+                apps.app_config.root[APP_NAME]._lifecycle_revision,
+                uuid.uuid4().hex,
+                before_execute=no_op,
+                on_accepted=no_op,
+                on_complete=on_complete,
+            )
+            await asyncio.wait_for(completed.wait(), timeout=2)
+            return operation
+
+        original = apps.objects[APP_NAME]
+        stopped = await submit("stop", original.id)
+        assert stopped.status == "succeeded"
+        assert not original.running and original.manually_stopped
+
+        started = await submit("start", original.id)
+        assert started.status == "succeeded"
+        assert original.running and not original.manually_stopped
+        assert APP_NAME not in apps.manually_stopped_apps
+
+        restarted = await submit("restart", original.id)
+        replacement = apps.objects[APP_NAME]
+        assert restarted.status == "succeeded"
+        assert replacement is not original
+        assert restarted.result_generation == replacement.id
+        assert APP_NAME not in apps.manually_stopped_apps
+        assert apps.get_lifecycle_operation(restarted.id) is restarted
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_administrative_lifecycle_orders_and_restores_dependency_closure(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dependent = "generation_lifecycle_dependent"
+    transitive = "generation_lifecycle_transitive"
+    unrelated = "generation_lifecycle_unrelated"
+    app_cfgs = {
+        APP_NAME: {"module": "hello", "class": "HelloWorld"},
+        dependent: {
+            "module": "hello",
+            "class": "HelloWorld",
+            "dependencies": [APP_NAME],
+        },
+        transitive: {
+            "module": "hello",
+            "class": "HelloWorld",
+            "dependencies": [dependent],
+        },
+        unrelated: {"module": "hello", "class": "HelloWorld"},
+    }
+
+    async with configured_appdaemon(app_cfgs=app_cfgs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        initial = {name: apps.objects[name] for name in app_cfgs}
+        transitions: list[tuple[str, str]] = []
+
+        async def initialize(app):
+            transitions.append(("start", app.name))
+
+        async def terminate(app):
+            transitions.append(("stop", app.name))
+
+        monkeypatch.setattr(type(initial[APP_NAME].object), "initialize", initialize)
+        monkeypatch.setattr(type(initial[APP_NAME].object), "terminate", terminate, raising=False)
+
+        async def operate(requested: str):
+            completed = asyncio.Event()
+
+            async def no_op() -> None:
+                pass
+
+            async def on_complete(_operation) -> None:
+                completed.set()
+
+            plan = apps.get_lifecycle_impact(APP_NAME, requested)
+            operation = await apps.submit_lifecycle_operation(
+                APP_NAME,
+                requested,
+                apps.objects[APP_NAME].id if APP_NAME in apps.objects else None,
+                apps.app_config.root[APP_NAME]._lifecycle_revision,
+                uuid.uuid4().hex,
+                impact_revision=plan["impact_revision"],
+                before_execute=no_op,
+                on_accepted=no_op,
+                on_complete=on_complete,
+            )
+            await asyncio.wait_for(completed.wait(), timeout=2)
+            return operation
+
+        stop_plan = apps.get_lifecycle_impact(APP_NAME, "stop")
+        assert stop_plan["to_stop"] == [transitive, dependent]
+        stopped = await operate("stop")
+        assert stopped.status == "succeeded"
+        assert transitions == [
+            ("stop", transitive),
+            ("stop", dependent),
+            ("stop", APP_NAME),
+        ]
+        assert apps.is_app_running(unrelated)
+        assert not apps.is_app_running(dependent)
+        assert not apps.is_app_running(transitive)
+
+        transitions.clear()
+        start_plan = apps.get_lifecycle_impact(APP_NAME, "start")
+        assert start_plan["to_restore"] == [dependent, transitive]
+        started = await operate("start")
+        assert started.status == "succeeded"
+        assert transitions == [
+            ("start", APP_NAME),
+            ("start", dependent),
+            ("start", transitive),
+        ]
+        assert apps.objects[dependent] is not initial[dependent]
+        assert apps.objects[transitive] is not initial[transitive]
+        assert apps.objects[unrelated] is initial[unrelated]
+
+        before_restart = {name: apps.objects[name] for name in (APP_NAME, dependent, transitive, unrelated)}
+        transitions.clear()
+        restarted = await operate("restart")
+        assert restarted.status == "succeeded"
+        assert transitions == [
+            ("stop", transitive),
+            ("stop", dependent),
+            ("stop", APP_NAME),
+            ("start", APP_NAME),
+            ("start", dependent),
+            ("start", transitive),
+        ]
+        assert all(apps.objects[name] is not before_restart[name] for name in (APP_NAME, dependent, transitive))
+        assert apps.objects[unrelated] is before_restart[unrelated]
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(
+    ("action", "fail_shared", "scan_during_initialize"),
+    [("start", False, False), ("restart", False, False), ("start", True, False), ("start", False, True)],
+)
+async def test_restoration_completes_during_concurrent_scanner_pass(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    fail_shared: bool,
+    scan_during_initialize: bool,
+) -> None:
+    prerequisite = "restore_race_prerequisite"
+    left = "restore_race_left"
+    right = "restore_race_right"
+    shared = "restore_race_shared"
+    leaf = "restore_race_leaf"
+    unrelated = "restore_race_unrelated"
+    dependencies = {
+        APP_NAME: [],
+        prerequisite: [],
+        left: [APP_NAME, prerequisite],
+        right: [APP_NAME, prerequisite],
+        shared: [left, right],
+        leaf: [shared, right],
+        unrelated: [],
+    }
+    configs = {name: {"module": "hello", "class": "HelloWorld", "dependencies": deps} for name, deps in dependencies.items()}
+
+    async with configured_appdaemon(app_cfgs=configs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        initial = {name: apps.objects[name] for name in configs}
+
+        async def submit(action: str):
+            completed = asyncio.Event()
+
+            async def no_op() -> None:
+                pass
+
+            async def on_complete(_operation) -> None:
+                completed.set()
+
+            plan = apps.get_lifecycle_impact(APP_NAME, action)
+            operation = await apps.submit_lifecycle_operation(
+                APP_NAME,
+                action,
+                apps.objects[APP_NAME].id if APP_NAME in apps.objects else None,
+                apps.app_config.root[APP_NAME]._lifecycle_revision,
+                uuid.uuid4().hex,
+                impact_revision=plan["impact_revision"],
+                before_execute=no_op,
+                on_accepted=no_op,
+                on_complete=on_complete,
+            )
+            return operation, completed
+
+        if action == "start":
+            stopped, stop_complete = await submit("stop")
+            await asyncio.wait_for(stop_complete.wait(), timeout=5)
+            assert stopped.status == "succeeded"
+
+        primary_started = asyncio.Event()
+        proceed = asyncio.Event()
+        scanner_entered = asyncio.Event()
+        scanner_release = asyncio.Event()
+        original_transition = apps._run_lifecycle_transition
+        original_stop_apps = apps._stop_apps
+        initialized: list[str] = []
+        original_initialize = apps.initialize_app
+
+        async def record_initialize(name: str) -> None:
+            if name == APP_NAME and scan_during_initialize:
+                primary_started.set()
+                await proceed.wait()
+            if name == shared and fail_shared:
+                raise RuntimeError("intentional initialization failure")
+            await original_initialize(name)
+            if name != unrelated:
+                initialized.append(name)
+
+        async def pause_after_primary(name, requested, **kwargs):
+            transition = await original_transition(name, requested, **kwargs)
+            if name == APP_NAME and requested == action and not scan_during_initialize:
+                primary_started.set()
+                await proceed.wait()
+            return transition
+
+        async def pause_scanner(*args, **kwargs):
+            scanner_entered.set()
+            await scanner_release.wait()
+            return await original_stop_apps(*args, **kwargs)
+
+        monkeypatch.setattr(apps, "initialize_app", record_initialize)
+        monkeypatch.setattr(apps, "_run_lifecycle_transition", pause_after_primary)
+        monkeypatch.setattr(apps, "_stop_apps", pause_scanner)
+        started, start_complete = await submit(action)
+        scanner = None
+        try:
+            await asyncio.wait_for(primary_started.wait(), timeout=5)
+            if scan_during_initialize:
+                apps.deferred_app_starts.update({left, right})
+            update_actions = UpdateActions()
+            update_actions.apps.reload.add(unrelated)
+            scanner = asyncio.create_task(apps.check_app_updates(update_actions=update_actions))
+            await asyncio.wait_for(scanner_entered.wait(), timeout=5)
+            assert apps._scanner_reserved_apps == {unrelated}
+            if scan_during_initialize:
+                scanner_release.set()
+                await asyncio.wait_for(scanner, timeout=5)
+                assert all(not apps.is_app_running(name) for name in (left, right, shared, leaf))
+            proceed.set()
+            await asyncio.wait_for(start_complete.wait(), timeout=5)
+            effects = {effect.app: effect for effect in started.effects}
+            assert started.status == ("partial" if fail_shared else "succeeded"), [(effect.app, effect.status, effect.diagnostic) for effect in started.effects]
+            assert all(effects[name].status == "succeeded" for name in (APP_NAME, left, right))
+            if fail_shared:
+                assert effects[shared].status == "failed"
+                assert effects[shared].diagnostic == "InitializationFail"
+                assert effects[leaf].status == "blocked"
+                assert effects[leaf].diagnostic == "DependencyUnavailable"
+                assert not apps.is_app_running(shared)
+                assert not apps.is_app_running(leaf)
+            else:
+                assert all(effect.status == "succeeded" for effect in started.effects)
+                assert apps.is_app_running(shared)
+                assert apps.is_app_running(leaf)
+            assert set(initialized) == set(configs) - {unrelated, prerequisite} - ({shared, leaf} if fail_shared else set())
+            positions = {name: index for index, name in enumerate(initialized)}
+            assert all(positions[dependency] < positions[name] for name in initialized for dependency in dependencies[name] if dependency != prerequisite)
+            assert apps.is_app_running(prerequisite)
+            assert apps.objects[prerequisite] is initial[prerequisite]
+            assert (apps.objects[unrelated] is initial[unrelated]) != scan_during_initialize
+            assert all(apps.objects[name] is not initial[name] for name in (left, right, shared))
+            if not fail_shared:
+                assert apps.objects[leaf] is not initial[leaf]
+            assert (apps.objects[APP_NAME] is initial[APP_NAME]) == (action == "start")
+        finally:
+            proceed.set()
+            scanner_release.set()
+            if scanner is not None:
+                await asyncio.wait_for(scanner, timeout=5)
+        assert apps.is_app_running(unrelated)
+        assert apps.objects[unrelated] is not initial[unrelated]
+        assert apps.is_app_running(shared) is not fail_shared
+        assert apps.is_app_running(leaf) is not fail_shared
+        if not fail_shared:
+            assert not ({left, right, shared, leaf} & apps.deferred_app_starts)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_dependency_restore_waits_for_all_prerequisites(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+) -> None:
+    other_dependency = "generation_lifecycle_other_dependency"
+    dependent = "generation_lifecycle_multi_dependency"
+    app_cfgs = {
+        APP_NAME: {"module": "hello", "class": "HelloWorld"},
+        other_dependency: {"module": "hello", "class": "HelloWorld"},
+        dependent: {
+            "module": "hello",
+            "class": "HelloWorld",
+            "dependencies": [APP_NAME, other_dependency],
+        },
+    }
+
+    async with configured_appdaemon(app_cfgs=app_cfgs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+
+        async def operate(app_name: str, requested: str):
+            completed = asyncio.Event()
+
+            async def no_op() -> None:
+                pass
+
+            async def on_complete(_operation) -> None:
+                completed.set()
+
+            plan = apps.get_lifecycle_impact(app_name, requested)
+            operation = await apps.submit_lifecycle_operation(
+                app_name,
+                requested,
+                apps.objects[app_name].id if app_name in apps.objects else None,
+                apps.app_config.root[app_name]._lifecycle_revision,
+                uuid.uuid4().hex,
+                impact_revision=plan["impact_revision"],
+                before_execute=no_op,
+                on_accepted=no_op,
+                on_complete=on_complete,
+            )
+            await asyncio.wait_for(completed.wait(), timeout=2)
+            return operation
+
+        assert (await operate(APP_NAME, "stop")).status == "succeeded"
+        assert (await operate(other_dependency, "stop")).status == "succeeded"
+
+        plan = apps.get_lifecycle_impact(APP_NAME, "start")
+        assert dependent not in plan["to_restore"]
+        assert {
+            "app": dependent,
+            "blocked_by": [other_dependency],
+        } in plan["conditional_restore"]
+        started = await operate(APP_NAME, "start")
+        assert started.status == "partial"
+        assert any(effect.app == dependent and effect.status == "blocked" and effect.diagnostic == "DependenciesUnavailable" for effect in started.effects)
+        assert not apps.is_app_running(dependent)
+
+        assert (await operate(other_dependency, "start")).status == "succeeded"
+        assert apps.is_app_running(dependent)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_administrative_stop_survives_scanner_cycles_and_restores_eligible_dependents(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    prerequisite = "manual_stop_alarm_prerequisite"
+    alarm = "Alarm"
+    second_prerequisite = "manual_stop_alarm_second_prerequisite"
+    independent = "manual_stop_independent_app"
+    direct = [f"manual_stop_direct_{index}" for index in range(9)]
+    transitive = [f"manual_stop_transitive_{index}" for index in range(9)]
+    source = tmp_path / "manual_stop_lifecycle.py"
+    copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+
+    definitions = {
+        prerequisite: {"module": source.stem, "class": "HelloWorld"},
+        alarm: {
+            "module": source.stem,
+            "class": "HelloWorld",
+            "dependencies": [prerequisite],
+        },
+        second_prerequisite: {"module": source.stem, "class": "HelloWorld"},
+        independent: {"module": source.stem, "class": "HelloWorld"},
+        **{
+            name: {
+                "module": source.stem,
+                "class": "HelloWorld",
+                "dependencies": [alarm] + ([second_prerequisite] if index == 0 else []),
+            }
+            for index, name in enumerate(direct)
+        },
+        **{
+            name: {
+                "module": source.stem,
+                "class": "HelloWorld",
+                "dependencies": [direct[index]],
+            }
+            for index, name in enumerate(transitive)
+        },
+        "manual_stop_disabled_dependent": {
+            "module": source.stem,
+            "class": "HelloWorld",
+            "dependencies": [alarm],
+            "disable": True,
+        },
+    }
+    config = tmp_path / "apps.yaml"
+    config.write_text(yaml.safe_dump(definitions))
+    app_configs = {name: {**definition, "config_path": config} for name, definition in definitions.items()}
+
+    async with configured_appdaemon(
+        app_cfgs=app_configs,
+        extra_ad_cfg={"app_dir": tmp_path},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        assert all(apps.is_app_running(name) for name in [prerequisite, alarm, second_prerequisite, *direct, *transitive, independent])
+        initial = {
+            name: apps.objects[name]
+            for name in [
+                prerequisite,
+                alarm,
+                second_prerequisite,
+                *direct,
+                *transitive,
+                independent,
+            ]
+        }
+        initial_mtime = apps.config_filecheck.mtimes[config]
+
+        async def operate(app_name: str, action: str):
+            managed = apps.objects.get(app_name)
+            app_config = apps.app_config.root[app_name]
+            impact = apps.get_lifecycle_impact(app_name, action)
+            completed = asyncio.Event()
+
+            async def no_op() -> None:
+                pass
+
+            async def on_complete(_operation) -> None:
+                completed.set()
+
+            operation = await apps.submit_lifecycle_operation(
+                app_name,
+                action,
+                managed.id if managed is not None else None,
+                app_config._lifecycle_revision,
+                uuid.uuid4().hex,
+                impact_revision=impact["impact_revision"],
+                origin="Admin stream",
+                before_execute=no_op,
+                on_accepted=no_op,
+                on_complete=on_complete,
+            )
+            await asyncio.wait_for(completed.wait(), timeout=5)
+            return operation
+
+        caplog.set_level(logging.INFO, logger="AppDaemon")
+        caplog.clear()
+        assert (await operate(independent, "stop")).status == "succeeded"
+        stop_plan = apps.get_lifecycle_impact(alarm, "stop")
+        assert set(stop_plan["to_stop"]) == set(direct + transitive)
+        stopped = await operate(alarm, "stop")
+        assert stopped.status == "succeeded"
+        assert all(effect.status == "succeeded" for effect in stopped.effects)
+        assert any("Administrative application stop requested for 'Alarm'" in record.getMessage() for record in caplog.records)
+        assert sum("because prerequisite 'Alarm' is unavailable" in record.getMessage() for record in caplog.records) == len(direct + transitive)
+
+        affected = [alarm, *direct, *transitive]
+        assert all(not apps.is_app_running(name) for name in affected)
+        assert apps.objects[alarm] is initial[alarm]
+        assert not apps.objects[alarm].running
+        assert all(name not in apps.objects for name in [*direct, *transitive])
+        assert alarm in apps.manually_stopped_apps
+        assert independent in apps.manually_stopped_apps
+        assert all(apps.dependency_stopped_by.get(name) for name in direct + transitive)
+        assert "manual_stop_disabled_dependent" not in apps.objects
+        assert (await operate(second_prerequisite, "stop")).status == "succeeded"
+
+        changed = dict(definitions)
+        changed[direct[1]] = {**definitions[direct[1]], "revision": 1}
+        config.write_text(yaml.safe_dump(changed))
+        os.utime(config, (initial_mtime + 1, initial_mtime + 1))
+        caplog.clear()
+        await apps.check_app_updates()
+        restarted_by_scan = [name for name in affected if apps.is_app_running(name)]
+        assert not restarted_by_scan, f"Scanner restarted {restarted_by_scan}:\n{caplog.text}"
+
+        await apps.check_app_updates()
+        await apps.check_app_updates(
+            plugin_ns=initial[alarm].object.namespace,
+            mode=UpdateMode.PLUGIN_RESTART,
+        )
+        restarted_by_recovery = [name for name in affected if apps.is_app_running(name)]
+        assert not restarted_by_recovery, f"Scanner recovery restarted {restarted_by_recovery}:\n{caplog.text}"
+        assert all(not apps.is_app_running(name) for name in affected)
+        assert apps.objects[alarm] is initial[alarm]
+        assert independent in apps.manually_stopped_apps
+        assert apps.objects[independent] is initial[independent]
+        assert not apps.objects[independent].running
+        assert not apps.is_app_running(second_prerequisite)
+        assert apps.objects[second_prerequisite] is initial[second_prerequisite]
+
+        started = await operate(alarm, "start")
+        assert started.status == "partial"
+        assert any(effect.app == direct[0] and effect.status == "blocked" and effect.diagnostic == "DependenciesUnavailable" for effect in started.effects)
+        assert apps.is_app_running(alarm)
+        assert apps.objects[alarm].id == initial[alarm].id
+        for index in range(1, len(direct)):
+            assert apps.is_app_running(direct[index])
+            assert apps.is_app_running(transitive[index])
+            assert apps.objects[direct[index]] is not initial[direct[index]]
+            assert apps.objects[transitive[index]] is not initial[transitive[index]]
+        assert not apps.is_app_running(direct[0])
+        assert not apps.is_app_running(transitive[0])
+        assert any("prerequisites remain unavailable" in record.getMessage() for record in caplog.records)
+        assert "manual_stop_disabled_dependent" not in apps.objects
+        assert independent in apps.manually_stopped_apps
+        assert apps.objects[independent] is initial[independent]
+        assert not apps.objects[independent].running
+
+        second_started = await operate(second_prerequisite, "start")
+        assert second_started.status == "succeeded"
+        assert apps.is_app_running(direct[0])
+        assert apps.is_app_running(transitive[0])
+        assert apps.objects[direct[0]] is not initial[direct[0]]
+        assert apps.objects[transitive[0]] is not initial[transitive[0]]
+        assert not apps.is_app_running(independent)
+        assert not apps.is_app_running("manual_stop_disabled_dependent")
+        assert apps.objects[independent] is initial[independent]
+        assert apps.objects[prerequisite] is initial[prerequisite]
+        assert apps.objects[second_prerequisite].id == initial[second_prerequisite].id
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_external_lifecycle_rejects_stale_config_and_conflicting_requests(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+) -> None:
+    async with configured_appdaemon(
+        app_cfgs={APP_NAME: {"module": "hello", "class": "HelloWorld"}},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        managed = apps.objects[APP_NAME]
+        original_config = apps.app_config.root[APP_NAME]
+        completed = asyncio.Event()
+
+        async def replace_config() -> None:
+            apps.app_config.root[APP_NAME] = AppConfig.model_validate(original_config.model_dump(by_alias=True))
+
+        async def no_op() -> None:
+            pass
+
+        async def on_complete(_operation) -> None:
+            completed.set()
+
+        stale = await apps.submit_lifecycle_operation(
+            APP_NAME,
+            "stop",
+            managed.id,
+            original_config._lifecycle_revision,
+            uuid.uuid4().hex,
+            before_execute=replace_config,
+            on_accepted=no_op,
+            on_complete=on_complete,
+        )
+        await asyncio.wait_for(completed.wait(), timeout=2)
+        assert stale.status == "stale"
+        assert managed.running
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        completed.clear()
+
+        async def pause_execution() -> None:
+            entered.set()
+            await release.wait()
+
+        active = await apps.submit_lifecycle_operation(
+            APP_NAME,
+            "stop",
+            managed.id,
+            apps.app_config.root[APP_NAME]._lifecycle_revision,
+            uuid.uuid4().hex,
+            before_execute=pause_execution,
+            on_accepted=no_op,
+            on_complete=on_complete,
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        with pytest.raises(LifecycleRequestRejected, match="Another lifecycle operation"):
+            await apps.submit_lifecycle_operation(
+                APP_NAME,
+                "stop",
+                managed.id,
+                apps.app_config.root[APP_NAME]._lifecycle_revision,
+                uuid.uuid4().hex,
+                before_execute=no_op,
+                on_accepted=no_op,
+                on_complete=on_complete,
+            )
+        assert active.status == "pending"
+        release.set()
+        await asyncio.wait_for(completed.wait(), timeout=2)
+        assert active.status == "succeeded"
+        assert not managed.running and managed.manually_stopped
 
 
 @pytest.mark.ci

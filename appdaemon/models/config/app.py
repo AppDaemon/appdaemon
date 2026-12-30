@@ -1,12 +1,13 @@
 import logging
 import sys
+import uuid
 from abc import ABC
 from collections.abc import Generator, Iterable, Iterator
 from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, RootModel, Tag, field_validator
+from pydantic import BaseModel, Discriminator, Field, PrivateAttr, RootModel, Tag, field_validator
 from pydantic_core import PydanticUndefinedType
 
 from appdaemon import exceptions as ade
@@ -52,6 +53,8 @@ class GlobalModule(BaseApp):
 
 
 class AppConfig(BaseApp, extra="allow"):
+    _lifecycle_revision: str = PrivateAttr(default_factory=lambda: uuid.uuid4().hex)
+
     class_name: str = Field(alias="class")
     """Name of the class to use for the app. Must be accessible as an attribute of the imported `module_name`
     """

@@ -105,11 +105,7 @@ class ADAPI:
 
     def _ensure_active_generation(self) -> str:
         managed = self.AD.app_management.objects.get(self.name)
-        if (
-            managed is None
-            or managed.id != self._managed_id
-            or managed.retiring
-        ):
+        if managed is None or managed.id != self._managed_id or managed.retiring:
             raise RuntimeError(f"Application generation for '{self.name}' is no longer active")
         return self._managed_id
 
@@ -764,17 +760,23 @@ class ADAPI:
 
     @sync_decorator
     async def get_app(self, name: str) -> "ADAPI":
-        """Gets the instantiated object of another app running within the system.
+        """Gets the instantiated object of another currently running app.
 
         This is useful for calling functions or accessing variables that reside
         in different apps without requiring duplication of code.
+
+        Returns ``None`` when the app is stopped, terminating, or unavailable.
+        A previously obtained Python reference is not revoked when its app
+        stops; AppDaemon-owned API registrations made through that retired
+        generation are rejected, but arbitrary Python calls and external
+        side-effects cannot be undone.
 
         Args:
             name (str): Name of the app required. This is the name specified in
                 header section of the config file, not the module or class.
 
         Returns:
-            An object reference to the class.
+            An object reference to the running app, or ``None``.
 
         Examples:
             >>> MyApp = self.get_app("MotionLights")
@@ -1327,9 +1329,7 @@ class ADAPI:
         endpoint = endpoint or self.name
 
         if self.AD.http is not None:
-            return await self.AD.http.register_endpoint(
-                callback, endpoint, self.name, objectid=self._ensure_active_generation(), **kwargs
-            )
+            return await self.AD.http.register_endpoint(callback, endpoint, self.name, objectid=self._ensure_active_generation(), **kwargs)
         else:
             self.logger.warning(
                 "register_endpoint for %s failed - HTTP component is not configured",
@@ -1407,9 +1407,7 @@ class ADAPI:
             route = self.name
 
         if self.AD.http is not None:
-            return await self.AD.http.register_route(
-                callback, route, self.name, objectid=self._ensure_active_generation(), **kwargs
-            )
+            return await self.AD.http.register_route(callback, route, self.name, objectid=self._ensure_active_generation(), **kwargs)
         else:
             self.logger.warning("register_route for %s filed - HTTP component is not configured", route)
             return None

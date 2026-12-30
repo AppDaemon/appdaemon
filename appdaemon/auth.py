@@ -137,6 +137,7 @@ class _AuditAction(str, Enum):
     RUNTIME_RECOVERY = "auth.runtime.recovery"
     MANAGEMENT_REJECTED = "auth.management.rejected"
     RUNTIME_MANUAL_INVOKE = "runtime.manual.invoke"
+    RUNTIME_APP_LIFECYCLE = "runtime.app.lifecycle"
 
 
 user_group = Table(
@@ -901,6 +902,34 @@ class AuthManager:
             target=handle,
             source=source,
             metadata={**self._audit_identity(context), "kind": kind, "dispatch_outcome": outcome},
+        )
+
+    async def audit_app_lifecycle(
+        self,
+        context: AuthContext,
+        *,
+        app: str,
+        operation_id: str,
+        requested: str,
+        outcome: str,
+        source: str | None = None,
+    ) -> None:
+        success = outcome in {"accepted", "succeeded"}
+        await self._audit(
+            self.storage,
+            _AuditAction.RUNTIME_APP_LIFECYCLE,
+            outcome="success" if success else "failure",
+            actor=context.principal,
+            method=context.method,
+            target=app,
+            source=source,
+            failure_category=None if success else f"lifecycle_{outcome}",
+            metadata={
+                **self._audit_identity(context),
+                "operation_id": operation_id,
+                "requested": requested,
+                "operation_outcome": outcome,
+            },
         )
 
     def _audit_identity(self, context: AuthContext | None) -> dict[str, str]:

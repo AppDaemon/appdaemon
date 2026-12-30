@@ -685,6 +685,9 @@ class ManagedRequestHandler(RequestHandler):
                     "structured_logs_v1", "admin_runtime_inspection_v1", "admin_scheduler_clock_v1",
                     "admin_app_args_redacted_v1", "admin_apps_inspection_v1", "admin_plugins_inspection_v1",
                     "admin_callback_args_redacted_v1",
+                    "admin_app_lifecycle_v1",
+                    "admin_app_lifecycle_impact_v1",
+                    "admin_app_dependency_status_v1",
                 ],
                 "auth": identity,
             }

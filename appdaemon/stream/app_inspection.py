@@ -109,6 +109,18 @@ def _dependencies(raw: dict | None) -> list[str] | None:
     return None
 
 
+def _lifecycle_busy(manager, app_name: str) -> bool:
+    lock = getattr(manager, "_app_transition_locks", {}).get(app_name)
+    if app_name in getattr(manager, "_scanner_reserved_apps", set()):
+        return True
+    if lock is not None and lock.locked():
+        return True
+    return any(
+        operation.target == app_name and operation.status in {"pending", "running"}
+        for operation in getattr(manager, "lifecycle_operations", ())
+    )
+
+
 @dataclass
 class _LegacyIdentityCache:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -190,10 +202,13 @@ async def inventory(ad) -> list[dict[str, Any]]:
                 "name": name,
                 "module": _plain_string(raw.get("module")) if raw else None,
                 "class": _plain_string(raw.get("class")) if raw else None,
+                "config_revision": cfg._lifecycle_revision,
                 "disabled": disabled,
                 "generation": managed.id if managed else None,
                 "running": managed.running if managed else None,
+                "lifecycle_busy": _lifecycle_busy(manager, name) or bool(managed and managed.retiring),
                 "manually_stopped": managed.manually_stopped if managed else None,
+                "dependency_status": manager.get_app_dependency_status(name),
                 "pin_app": managed.pin_app if managed else None,
                 "pin_thread": managed.pin_thread if managed else None,
                 "dependencies": _dependencies(raw),

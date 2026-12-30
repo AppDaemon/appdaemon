@@ -395,7 +395,10 @@ async def test_app_inspection_requires_managed_administrator_for_configuration(t
         stream.AD.config_dir = tmp_path
         stream.AD.app_dir = tmp_path / "apps"
         stream.AD.app_management = SimpleNamespace(
-            app_config=SimpleNamespace(root={"fixture": cfg}), objects={}, logger=logging.getLogger(__name__),
+            app_config=SimpleNamespace(root={"fixture": cfg}),
+            objects={},
+            get_app_dependency_status=lambda _name: {"state": "clear", "blocked_by": []},
+            logger=logging.getLogger(__name__),
         )
         await auth.bootstrap_administrator("user", "a long test password")
         await auth.create_user("reader", "Reader")
@@ -404,16 +407,33 @@ async def test_app_inspection_requires_managed_administrator_for_configuration(t
         reader_id = (await auth.get_user("reader"))["id"]
         await auth.add_user_to_group(reader_id, (await auth.get_group("readers"))["id"])
         _, token = await auth.create_access_token(reader_id, "reader", capabilities={"state.read"})
+        lifecycle_request = {
+            "operation_id": "a" * 32,
+            "app": "fixture",
+            "action": "start",
+            "generation": None,
+            "config_revision": cfg._lifecycle_revision,
+        }
         async with client.ws_connect("/stream") as socket:
             hello = await message(socket, "hello", {"client_name": "reader", "token": token})
             assert "admin_apps_inspection_v1" in hello["data"]["features"]
+            assert "admin_app_lifecycle_v1" in hello["data"]["features"]
+            assert "admin_app_dependency_status_v1" in hello["data"]["features"]
             result = await message(socket, "admin_app_inventory")
             assert result["response_success"] and result["data"][0]["name"] == "fixture"
+            assert result["data"][0]["dependency_status"] == {
+                "state": "clear",
+                "blocked_by": [],
+            }
             assert "fixture_secret" not in repr(result) and "resolved-secret" not in repr(result)
+            assert (await message(socket, "admin_app_lifecycle", lifecycle_request))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_app_lifecycle_status", {"operation_id": "a" * 32}))["error_code"] == "forbidden"
             denied = await message(socket, "admin_app_configuration", {"app": "fixture"})
             assert not denied["response_success"] and denied["error_code"] == "forbidden"
         async with client.ws_connect("/stream") as socket:
             assert (await message(socket, "hello", {"client_name": "legacy", "password": "legacy-secret"}))["response_success"]
+            assert (await message(socket, "admin_app_lifecycle", lifecycle_request))["error_code"] == "forbidden"
+            assert (await message(socket, "admin_app_lifecycle_status", {"operation_id": "a" * 32}))["error_code"] == "forbidden"
             denied = await message(socket, "admin_app_configuration", {"app": "fixture"})
             assert not denied["response_success"] and denied["error_code"] == "forbidden"
         await http_login(client)
@@ -423,6 +443,64 @@ async def test_app_inspection_requires_managed_administrator_for_configuration(t
             assert result["response_success"]
             assert result["data"]["configuration"]["secret"] == "!secret fixture_secret"
             assert "resolved-secret" not in repr(result)
+
+
+async def test_admin_app_lifecycle_stream_contract_and_operation_status(tmp_path):
+    from appdaemon.models.config import AppConfig
+    from appdaemon.models.internal.app_management import LifecycleOperation
+
+    async with managed_server(tmp_path) as (auth, stream, client):
+        await auth.bootstrap_administrator("user", "a long test password")
+        cfg = AppConfig.model_validate({"name": "fixture", "module": "hello", "class": "Hello"})
+        operation_id = "b" * 32
+
+        class LifecycleManager:
+            def __init__(self):
+                self.operation = None
+
+            async def submit_lifecycle_operation(self, app, requested, generation, revision, identifier, **callbacks):
+                await callbacks["on_accepted"]()
+                await callbacks["before_execute"]()
+                self.operation = LifecycleOperation(
+                    target=app,
+                    requested=requested,
+                    generation=generation,
+                    config_revision=revision,
+                    id=identifier,
+                    status="running",
+                )
+                return self.operation
+
+            def get_lifecycle_operation(self, identifier):
+                return self.operation if self.operation and self.operation.id == identifier else None
+
+        stream.AD.apps_enabled = True
+        stream.AD.app_management = LifecycleManager()
+        cookie = await http_login(client)
+        async with client.ws_connect(
+            "/stream",
+            headers={"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={cookie}"},
+        ) as socket:
+            hello = await message(socket, "hello", {"client_name": "administrator"})
+            assert "admin_app_lifecycle_v1" in hello["data"]["features"]
+            request = {
+                "operation_id": operation_id,
+                "app": "fixture",
+                "action": "start",
+                "generation": None,
+                "config_revision": cfg._lifecycle_revision,
+            }
+            accepted = await message(socket, "admin_app_lifecycle", request)
+            assert accepted["response_success"]
+            assert accepted["data"] == {"accepted": True, "operation_id": operation_id}
+            status = await message(
+                socket,
+                "admin_app_lifecycle_status",
+                {"operation_id": operation_id},
+            )
+            assert status["response_success"]
+            assert status["data"]["available"] is True
+            assert status["data"]["operation"]["status"] == "running"
 
 
 async def test_plugin_inventory_authorization_and_safe_runtime_status(tmp_path):

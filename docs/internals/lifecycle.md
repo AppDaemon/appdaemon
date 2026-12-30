@@ -42,6 +42,48 @@ ADMain runs AppDaemon by calling the {py:meth}`~appdaemon.appdaemon.AppDaemon.st
 :emphasize-lines: 10
 ```
 
+### Application lifecycle
+
+Runtime application dependencies define an availability contract. When an
+application is stopped or restarted through the coordinated lifecycle path,
+running dependent applications are stopped first, in reverse dependency
+order. A successful start or restart restores only eligible dependents, after
+their prerequisites are available. Module-only dependencies are not treated
+as runtime application dependencies.
+
+An explicit application stop remains in effect for the current AppDaemon
+runtime. Configuration/source scans and plugin reconnection do not clear that
+intent or start applications blocked by the stopped prerequisite. An
+intentional start restores only eligible dependency-stopped applications;
+independently stopped and disabled applications remain stopped. If another
+prerequisite is unavailable, the dependent remains blocked and the operation
+reports the partial outcome. Manual-stop intent is not persisted across a full
+AppDaemon runtime reload.
+
+While a coordinated lifecycle operation restores dependents, scanner
+repopulation and deferred starts leave those applications to that operation.
+An independent scanner update can still proceed.
+
+The Admin inventory reports dependency-blocked status and unavailable
+application prerequisites from the current runtime dependency graph. This
+metadata is feature-negotiated and distinguishes blocked applications from
+independently stopped, disabled, and failed applications. It is runtime
+information, not persisted lifecycle state.
+
+Restart retires the current application generation and creates a fresh Python
+object. An application can retrieve another application's current running
+object with ``get_app()``; the method returns ``None`` for stopped or retiring
+applications. AppDaemon removes services owned by a stopped generation and
+checks the generation again before dispatch, so a call cannot invoke a stale
+registration. If a replacement registers the same service, later calls target
+that replacement's registration.
+
+Python references previously retained by user code are not revoked. Code can
+still invoke methods on such a reference, but AppDaemon rejects new
+AppDaemon-managed registrations made through its retired API generation.
+AppDaemon cannot stop arbitrary user-created threads, prevent arbitrary Python
+side effects, or undo external effects.
+
 ## Shutdown
 
 Shutdown is initiated by the process running AppDaemon receiving either a {py:obj}`~signal.SIGINT` or {py:obj}`~signal.SIGTERM` signal.

@@ -3,9 +3,11 @@ import contextlib
 import copy
 import cProfile
 import functools
+import hashlib
 import importlib
 import inspect
 import io
+import json
 import logging
 import os
 import pstats
@@ -13,11 +15,13 @@ import subprocess
 import sys
 import threading
 import traceback
+import uuid
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Callable, Generator, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, reduce, wraps
+from graphlib import CycleError
 from logging import Logger
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -25,12 +29,13 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from pydantic import ValidationError
 
 from . import exceptions as ade
-from .dependency import DependencyResolutionFail, find_all_dependents, get_full_module_name
+from .dependency import DependencyResolutionFail, find_all_dependents, get_full_module_name, reverse_graph, topo_sort
 from .dependency_manager import DependencyManager
 from .models.config import AllAppConfig, AppConfig, GlobalModule
 from .models.config.app import SequenceConfig
 from .models.internal.app_management import (
     LifecycleOperation,
+    LifecycleEffect,
     LoadingActions,
     ManagedObject,
     UpdateActions,
@@ -62,6 +67,12 @@ class LifecycleCycleError(RuntimeError):
 
 class LifecycleConflictError(RuntimeError):
     pass
+
+
+class LifecycleRequestRejected(RuntimeError):
+    def __init__(self, code: Literal["not_found", "stale", "conflict"], message: str):
+        self.code = code
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -145,6 +156,8 @@ class AppManagement:
         self.stopped_plugin_apps: dict[str, set[str]] = {}
         self.last_app_namespaces: dict[str, str] = {}
         self.stale_namespace_apps: set[str] = set()
+        self.dependency_stopped_by: dict[str, set[str]] = {}
+        self.manually_stopped_apps: set[str] = set()
         self.deferred_app_starts: set[str] = set()
         self.cancelled_app_start_seeds: set[str] = set()
         self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
@@ -156,16 +169,8 @@ class AppManagement:
         #
         # Register App Services
         #
-        register = partial(
-            self.AD.services.register_service,
-            namespace="admin",
-            domain="app",
-            callback=self.manage_services
-        )
-        services = {
-            "start", "stop", "restart", "disable",
-            "enable", "reload", "create", "edit", "remove"
-        }
+        register = partial(self.AD.services.register_service, namespace="admin", domain="app", callback=self.manage_services)
+        services = {"start", "stop", "restart", "disable", "enable", "reload", "create", "edit", "remove"}
         for service in services:
             register(service=service)
 
@@ -207,11 +212,7 @@ class AppManagement:
 
     @property
     def loaded_globals(self) -> set[str]:
-        return set(
-            g
-            for g, cfg in self.app_config.root.items()
-            if isinstance(cfg, GlobalModule) and cfg.module_name in sys.modules
-        )
+        return set(g for g, cfg in self.app_config.root.items() if isinstance(cfg, GlobalModule) and cfg.module_name in sys.modules)
 
     @property
     def sequence_config(self) -> SequenceConfig | None:
@@ -222,11 +223,9 @@ class AppManagement:
 
     @property
     def valid_apps(self) -> set[str]:
-        manually_stopped = {
-            name for name, managed in self.objects.items()
-            if managed.type == "app" and managed.manually_stopped
-        }
-        return self.running_apps | self.loaded_globals | manually_stopped
+        manually_stopped = {name for name, managed in self.objects.items() if managed.type == "app" and managed.manually_stopped}
+        dependency_stopped = {name for name, prerequisites in self.dependency_stopped_by.items() if prerequisites}
+        return self.running_apps | self.loaded_globals | manually_stopped | self.manually_stopped_apps | dependency_stopped
 
     async def start(self) -> None:
         """Start the app management subsystem.
@@ -365,9 +364,7 @@ class AppManagement:
         # create sensors
         await self.add_entity(self.active_apps_sensor, 0, {"friendly_name": "Active Apps"})
         await self.add_entity(self.inactive_apps_sensor, 0, {"friendly_name": "Inactive Apps"})
-        await self.add_entity(
-            self.total_apps_sensor, self.configured_app_count(), {"friendly_name": "Total Apps"}
-        )
+        await self.add_entity(self.total_apps_sensor, self.configured_app_count(), {"friendly_name": "Total Apps"})
 
     def configured_app_count(self) -> int:
         """Count configured apps, including disabled apps but excluding global modules and sequences."""
@@ -404,8 +401,10 @@ class AppManagement:
         self.diag.info("--------------------------------------------------")
 
     def get_app(self, name: str):
-        if obj := self.objects.get(name):
-            return obj.object
+        match self.objects.get(name):
+            case ManagedObject(type="app", object=obj, running=True, retiring=False):
+                return obj
+        return None
 
     def get_app_info(self, name: str):
         return self.objects.get(name)
@@ -417,12 +416,7 @@ class AppManagement:
 
     def require_app_generation(self, name: str, objectid: str) -> ManagedObject:
         managed = self.objects.get(name)
-        if (
-            not isinstance(managed, ManagedObject)
-            or managed.type != "app"
-            or managed.id != objectid
-            or managed.retiring
-        ):
+        if not isinstance(managed, ManagedObject) or managed.type != "app" or managed.id != objectid or managed.retiring:
             raise RuntimeError(f"Application generation for '{name}' is no longer active")
         return managed
 
@@ -439,16 +433,567 @@ class AppManagement:
         target: str,
         requested: Literal["start", "stop", "restart"],
         generation: str | None,
+        *,
+        config_revision: str | None = None,
+        operation_id: str | None = None,
     ) -> LifecycleOperation:
-        operation = LifecycleOperation(target=target, requested=requested, generation=generation)
+        operation = LifecycleOperation(
+            target=target,
+            requested=requested,
+            generation=generation,
+            config_revision=config_revision,
+            id=operation_id if operation_id is not None else uuid.uuid4().hex,
+        )
         self.lifecycle_operations.append(operation)
         operation.status = "running"
+        return operation
+
+    def get_lifecycle_operation(self, operation_id: str) -> LifecycleOperation | None:
+        return next(
+            (operation for operation in reversed(self.lifecycle_operations) if operation.id == operation_id),
+            None,
+        )
+
+    def _runtime_app_dependency_graph(self) -> dict[str, set[str]]:
+        app_names = {name for name, cfg in self.app_config.root.items() if isinstance(cfg, AppConfig)}
+        graph = self.dependency_manager.app_deps.dep_graph
+        return {name: set(graph.get(name, set())) & app_names for name in app_names}
+
+    def _coordinated_dependency_stops(self) -> set[str]:
+        prerequisites = (
+            self.manually_stopped_apps
+            | {name for name, managed in self.objects.items() if managed.type == "app" and managed.manually_stopped}
+            | {operation.target for operation in self.lifecycle_operations if operation.status in {"pending", "running"}}
+        )
+        return {name for name, stopped_by in self.dependency_stopped_by.items() if stopped_by & prerequisites}
+
+    def get_app_dependency_status(self, app_name: str) -> dict[str, Any]:
+        """Return authoritative runtime application dependency availability."""
+        config = self.app_config.root.get(app_name)
+        managed = self.objects.get(app_name)
+        state_entity = self.AD.state.state.get("admin", {}).get(f"app.{app_name}", {})
+        state = state_entity.get("state") if isinstance(state_entity, dict) else None
+        if (
+            not isinstance(config, AppConfig)
+            or config.disable
+            or app_name in self.manually_stopped_apps
+            or (isinstance(managed, ManagedObject) and (managed.manually_stopped or managed.retiring))
+            or self.is_app_running(app_name)
+            or (isinstance(state, str) and state.endswith("_error"))
+        ):
+            return {"state": "not_applicable", "blocked_by": []}
+
+        graph = self._runtime_app_dependency_graph()
+        blocked_by = sorted(dependency for dependency in graph.get(app_name, set()) if not self.is_app_running(dependency))
+        return {
+            "state": "blocked" if blocked_by else "clear",
+            "blocked_by": [{"kind": "application", "name": name} for name in blocked_by],
+        }
+
+    def get_lifecycle_impact(
+        self,
+        app_name: str,
+        requested: Literal["start", "stop", "restart"],
+    ) -> dict[str, Any]:
+        """Return a revision-bound impact plan using runtime application edges only."""
+        graph = self._runtime_app_dependency_graph()
+        reverse = reverse_graph(graph)
+        closure = find_all_dependents({app_name}, reverse) & graph.keys()
+        running_dependents = {name for name in closure if self.is_app_running(name)}
+        try:
+            stop_order = topo_sort({name: set(reverse.get(name, set())) & running_dependents for name in running_dependents})
+        except CycleError as error:
+            raise LifecycleRequestRejected("conflict", "Application dependencies contain a cycle.") from error
+        restore_candidates = {name for name in closure if self.dependency_stopped_by.get(name)}
+        if requested == "restart":
+            restore_candidates |= running_dependents
+
+        target_config = self.app_config.root.get(app_name)
+        target_blocked_by: list[str] = []
+        if isinstance(target_config, AppConfig) and requested in {"start", "restart"}:
+            for dependency in target_config.dependencies:
+                dep_cfg = self.app_config.root.get(dependency)
+                if isinstance(dep_cfg, AppConfig):
+                    if dependency != app_name and not self.is_app_running(dependency):
+                        target_blocked_by.append(dependency)
+                elif isinstance(dep_cfg, GlobalModule):
+                    if dep_cfg.module_name not in sys.modules:
+                        target_blocked_by.append(dependency)
+                else:
+                    target_blocked_by.append(dependency)
+
+        restore: list[str] = []
+        conditional: list[dict[str, Any]] = []
+        available = {name for name in graph if self.is_app_running(name)}
+        if target_blocked_by:
+            available.discard(app_name)
+        else:
+            available.add(app_name)
+        try:
+            restore_order = topo_sort({app: graph.get(app, set()) & restore_candidates for app in restore_candidates})
+        except CycleError as error:
+            raise LifecycleRequestRejected("conflict", "Application dependencies contain a cycle.") from error
+        for name in restore_order:
+            if self.is_app_running(name) and requested != "restart":
+                continue
+            config = self.app_config.root.get(name)
+            managed = self.objects.get(name)
+            blocked_by: list[str] = []
+            if isinstance(config, AppConfig) and config.disable:
+                blocked_by.append("disabled")
+            if name in self.manually_stopped_apps or (isinstance(managed, ManagedObject) and managed.manually_stopped):
+                blocked_by.append("manually_stopped")
+            if isinstance(config, AppConfig):
+                blocked_by.extend(dependency for dependency in sorted(graph.get(name, set())) if dependency not in available)
+            if blocked_by:
+                conditional.append({"app": name, "blocked_by": blocked_by})
+            else:
+                restore.append(name)
+                available.add(name)
+
+        relevant = {app_name} | closure
+        relevant.update({dependency for name in relevant for dependency in graph.get(name, set())})
+        app_states = {
+            name: {
+                "config_revision": (config._lifecycle_revision if isinstance(config := self.app_config.root.get(name), AppConfig) else None),
+                "generation": (managed.id if isinstance(managed := self.objects.get(name), ManagedObject) else None),
+                "running": self.is_app_running(name),
+                "retiring": bool(isinstance(managed := self.objects.get(name), ManagedObject) and managed.retiring),
+                "manually_stopped": bool(name in self.manually_stopped_apps or (isinstance(managed := self.objects.get(name), ManagedObject) and managed.manually_stopped)),
+                "disabled": bool(isinstance(config := self.app_config.root.get(name), AppConfig) and config.disable),
+                "dependency_stopped_by": sorted(self.dependency_stopped_by.get(name, set())),
+            }
+            for name in sorted(relevant)
+        }
+        snapshot = {
+            "target": app_name,
+            "requested": requested,
+            "graph": {name: sorted(graph.get(name, set())) for name in sorted(relevant)},
+            "apps": app_states,
+        }
+        revision = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return {
+            "impact_revision": revision,
+            "to_stop": stop_order if requested in {"stop", "restart"} else [],
+            "to_restore": restore if requested in {"start", "restart"} else [],
+            "conditional_restore": conditional if requested in {"start", "restart"} else [],
+            "target_blocked_by": sorted(target_blocked_by),
+            "_app_snapshot": app_states,
+        }
+
+    def _validate_lifecycle_request(
+        self,
+        app_name: str,
+        requested: Literal["start", "stop", "restart"],
+        generation: str | None,
+        config_revision: str,
+        *,
+        operation_id: str | None = None,
+        ignore_operation_ids: set[str] | None = None,
+        impact_revision: str | None = None,
+        validate_impact: bool = True,
+    ) -> None:
+        config = self.app_config.root.get(app_name)
+        if not isinstance(config, AppConfig):
+            raise LifecycleRequestRejected("not_found", "The configured application is unavailable.")
+        if config._lifecycle_revision != config_revision:
+            raise LifecycleRequestRejected("stale", "Application configuration changed.")
+        managed = self.objects.get(app_name)
+        current_generation = managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None
+        if current_generation != generation:
+            raise LifecycleRequestRejected("stale", "Application execution changed.")
+        if managed is not None and (not isinstance(managed, ManagedObject) or managed.type != "app"):
+            raise LifecycleRequestRejected("conflict", "Another managed object owns this application name.")
+        if requested in {"start", "restart"} and config.disable:
+            raise LifecycleRequestRejected("conflict", "The application is disabled in configuration.")
+        if requested == "start":
+            if isinstance(managed, ManagedObject) and (managed.running or managed.retiring):
+                raise LifecycleRequestRejected("conflict", "The application is already running or retiring.")
+        elif not isinstance(managed, ManagedObject) or not managed.running or managed.retiring:
+            raise LifecycleRequestRejected("conflict", "The application is not available for this operation.")
+        impact = self.get_lifecycle_impact(app_name, requested)
+        if requested in {"start", "restart"} and impact["target_blocked_by"]:
+            raise LifecycleRequestRejected(
+                "conflict",
+                "Application prerequisites are unavailable.",
+            )
+        if validate_impact:
+            if impact_revision is not None and impact_revision != impact["impact_revision"]:
+                raise LifecycleRequestRejected("stale", "Application dependency impact changed.")
+            if impact_revision is None and (impact["to_stop"] or impact["to_restore"] or impact["conditional_restore"]):
+                raise LifecycleRequestRejected("conflict", "A current dependency impact confirmation is required.")
+        impacted_apps = set(impact["to_stop"]) | set(impact["to_restore"])
+        for impacted_app in impacted_apps:
+            if impacted_app in self._scanner_reserved_apps:
+                raise LifecycleRequestRejected("conflict", "An affected application is reserved by an update.")
+            lock = self._app_transition_locks.get(impacted_app)
+            if lock is not None and lock.locked():
+                raise LifecycleRequestRejected("conflict", "An affected application is transitioning.")
+            if any(
+                active.target == impacted_app and active.id != operation_id and active.id not in (ignore_operation_ids or set()) and active.status in {"pending", "running"}
+                for active in self.lifecycle_operations
+            ):
+                raise LifecycleRequestRejected("conflict", "An affected application has another lifecycle operation.")
+        if app_name in self._scanner_reserved_apps:
+            raise LifecycleRequestRejected("conflict", "The application is reserved by an update.")
+        lock = self._app_transition_locks.get(app_name)
+        if lock is not None and lock.locked():
+            raise LifecycleRequestRejected("conflict", "Another lifecycle transition is active.")
+        if any(
+            operation.target == app_name and operation.id != operation_id and operation.id not in (ignore_operation_ids or set()) and operation.status in {"pending", "running"}
+            for operation in self.lifecycle_operations
+        ):
+            raise LifecycleRequestRejected("conflict", "Another lifecycle operation is active.")
+
+    async def _run_lifecycle_transition(
+        self,
+        app_name: str,
+        requested: Literal["start", "stop", "restart"],
+        *,
+        generation: str | None,
+        config_revision: str | None,
+        parent_operation_id: str,
+        delete: bool = False,
+        manual_stop: bool | None = None,
+        validate_request: bool = False,
+        reservation: asyncio.Event | None = None,
+    ) -> LifecycleOperation:
+        operation = LifecycleOperation(
+            target=app_name,
+            requested=requested,
+            generation=generation,
+            config_revision=config_revision,
+            status="running",
+        )
+        if requested == "stop":
+            await self.stop_app(
+                app_name,
+                delete=delete,
+                operation=operation,
+                expected_generation=generation,
+                expected_config_revision=config_revision,
+                manual_stop=manual_stop,
+            )
+        else:
+            await self._start_configured_app(
+                app_name,
+                restart=requested == "restart",
+                operation=operation,
+                expected_generation=generation,
+                expected_config_revision=config_revision,
+                validate_request=validate_request,
+                parent_operation_id=parent_operation_id,
+                reservation=reservation,
+            )
+        return operation
+
+    @staticmethod
+    def _effect_status(operation: LifecycleOperation) -> Literal["succeeded", "failed", "blocked"]:
+        if operation.status == "succeeded":
+            return "succeeded"
+        if operation.status in {"blocked", "conflict", "stale", "cancelled"}:
+            return "blocked"
+        return "failed"
+
+    def _record_lifecycle_effect(
+        self,
+        operation: LifecycleOperation,
+        app_name: str,
+        requested: Literal["start", "stop"],
+        transition: LifecycleOperation,
+    ) -> None:
+        operation.effects.append(
+            LifecycleEffect(
+                app=app_name,
+                requested=requested,
+                status=self._effect_status(transition),
+                diagnostic=transition.diagnostic,
+            )
+        )
+
+    async def _execute_lifecycle_plan(
+        self,
+        operation: LifecycleOperation,
+        *,
+        generation: str | None,
+        config_revision: str,
+        impact_revision: str | None,
+        origin: str,
+        reservation: asyncio.Event | None = None,
+        validate_request: bool = True,
+    ) -> None:
+        app_name = operation.target
+        requested = operation.requested
+        operation.status = "running"
+        self.logger.info(
+            "Administrative application %s requested for '%s' via %s",
+            requested,
+            app_name,
+            origin[:80],
+        )
+        plan = self.get_lifecycle_impact(app_name, requested)
+        if impact_revision is not None and impact_revision != plan["impact_revision"]:
+            raise LifecycleRequestRejected("stale", "Application dependency impact changed.")
+        config = self.app_config.root.get(app_name)
+        managed = self.objects.get(app_name)
+        current_generation = managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None
+        if not isinstance(config, AppConfig) or config._lifecycle_revision != config_revision or current_generation != generation:
+            raise LifecycleRequestRejected("stale", "Application identity changed.")
+        if requested in {"start", "restart"} and plan["target_blocked_by"]:
+            raise LifecycleRequestRejected(
+                "conflict",
+                "Application prerequisites are unavailable.",
+            )
+
+        app_snapshot = plan["_app_snapshot"]
+        transitioned: list[str] = []
+        for dependent in plan["to_stop"]:
+            if reservation is not None and reservation.is_set():
+                operation.status = "partial" if transitioned else "cancelled"
+                return
+            expected = app_snapshot[dependent]
+            config = self.app_config.root.get(dependent)
+            managed = self.objects.get(dependent)
+            if not isinstance(config, AppConfig) or config._lifecycle_revision != expected["config_revision"]:
+                raise LifecycleRequestRejected("stale", "An affected application configuration changed.")
+            if not self.is_app_running(dependent):
+                if expected["running"] and isinstance(managed, ManagedObject) and managed.manually_stopped:
+                    continue
+                if expected["running"]:
+                    continue
+                raise LifecycleRequestRejected("stale", "An affected application started after confirmation.")
+            if not expected["running"] or not isinstance(managed, ManagedObject) or managed.id != expected["generation"]:
+                raise LifecycleRequestRejected("stale", "An affected application execution changed.")
+            self.logger.info(
+                "Stopping dependent app '%s' because prerequisite '%s' is unavailable",
+                dependent,
+                app_name,
+            )
+            transition = await self._run_lifecycle_transition(
+                dependent,
+                "stop",
+                generation=managed.id,
+                config_revision=config._lifecycle_revision,
+                parent_operation_id=operation.id,
+                delete=True,
+                manual_stop=False,
+            )
+            self._record_lifecycle_effect(operation, dependent, "stop", transition)
+            if transition.status != "succeeded":
+                operation.status = "partial" if transitioned else transition.status
+                operation.diagnostic = transition.diagnostic or "DependentStopFailed"
+                return
+            self.dependency_stopped_by.setdefault(dependent, set()).add(app_name)
+            transitioned.append(dependent)
+
+        if reservation is not None and reservation.is_set():
+            operation.status = "partial" if transitioned else "cancelled"
+            return
+
+        if requested in {"stop", "restart"}:
+            remaining = self.get_lifecycle_impact(app_name, requested)["to_stop"]
+            if remaining:
+                for dependent in remaining:
+                    operation.effects.append(
+                        LifecycleEffect(
+                            app=dependent,
+                            requested="stop",
+                            status="blocked",
+                            diagnostic="DependencyImpactChanged",
+                        )
+                    )
+                operation.status = "partial" if transitioned else "conflict"
+                operation.diagnostic = "DependencyImpactChanged"
+                return
+
+        config = self.app_config.root.get(app_name)
+        managed = self.objects.get(app_name)
+        current_generation = managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None
+        if not isinstance(config, AppConfig) or config._lifecycle_revision != config_revision or current_generation != generation:
+            raise LifecycleRequestRejected("stale", "Application identity changed.")
+
+        primary = await self._run_lifecycle_transition(
+            app_name,
+            requested,
+            generation=generation,
+            config_revision=config_revision,
+            parent_operation_id=operation.id,
+            delete=requested == "restart",
+            manual_stop=requested == "stop",
+            validate_request=validate_request,
+            reservation=reservation,
+        )
+        self._record_lifecycle_effect(
+            operation,
+            app_name,
+            "stop" if requested == "stop" else "start",
+            primary,
+        )
+        if primary.status != "succeeded":
+            operation.status = "partial" if transitioned else primary.status
+            operation.diagnostic = primary.diagnostic
+            return
+        operation.result_generation = primary.result_generation
+
+        if requested == "stop":
+            operation.status = "succeeded"
+            return
+
+        for item in plan["conditional_restore"]:
+            blocked_by = item["blocked_by"]
+            unavailable_dependencies = [dependency for dependency in blocked_by if dependency not in {"disabled", "manually_stopped"}]
+            operation.effects.append(
+                LifecycleEffect(
+                    item["app"],
+                    "start",
+                    "blocked",
+                    "DependenciesUnavailable" if unavailable_dependencies else "NotEligible",
+                )
+            )
+            if unavailable_dependencies:
+                self.logger.warning(
+                    "App '%s' was not restored after prerequisite '%s' became available; prerequisites remain unavailable: %s",
+                    item["app"],
+                    app_name,
+                    unavailable_dependencies,
+                )
+                operation.status = "partial"
+
+        for dependent in plan["to_restore"]:
+            if reservation is not None and reservation.is_set():
+                operation.status = "partial"
+                return
+            expected = app_snapshot.get(dependent)
+            config = self.app_config.root.get(dependent)
+            managed = self.objects.get(dependent)
+            if expected is None or not isinstance(config, AppConfig) or config._lifecycle_revision != expected["config_revision"]:
+                operation.effects.append(LifecycleEffect(dependent, "start", "blocked", "AffectedApplicationChanged"))
+                operation.status = "partial"
+                continue
+            if config.disable or dependent in self.manually_stopped_apps or (isinstance(managed, ManagedObject) and managed.manually_stopped):
+                operation.effects.append(LifecycleEffect(dependent, "start", "blocked", "NotEligible"))
+                continue
+            if any(not self.is_app_running(dep) for dep in config.dependencies if dep != app_name):
+                operation.effects.append(LifecycleEffect(dependent, "start", "blocked", "DependencyUnavailable"))
+                operation.status = "partial"
+                continue
+            self.logger.info(
+                "Restoring app '%s' after prerequisite '%s' became available",
+                dependent,
+                app_name,
+            )
+            transition = await self._run_lifecycle_transition(
+                dependent,
+                "start",
+                generation=None,
+                config_revision=config._lifecycle_revision,
+                parent_operation_id=operation.id,
+            )
+            self._record_lifecycle_effect(operation, dependent, "start", transition)
+            if transition.status == "succeeded":
+                self.dependency_stopped_by.pop(dependent, None)
+            else:
+                operation.status = "partial"
+                operation.diagnostic = transition.diagnostic or "DependentRestoreFailed"
+
+        if operation.status == "running":
+            operation.status = "succeeded"
+
+    async def submit_lifecycle_operation(
+        self,
+        app_name: str,
+        requested: Literal["start", "stop", "restart"],
+        generation: str | None,
+        config_revision: str,
+        operation_id: str,
+        *,
+        impact_revision: str | None = None,
+        origin: str = "administrative request",
+        reservation: asyncio.Event | None = None,
+        before_execute: Callable[[], Awaitable[None]],
+        on_accepted: Callable[[], Awaitable[None]],
+        on_complete: Callable[[LifecycleOperation], Awaitable[None]],
+    ) -> LifecycleOperation:
+        existing = self.get_lifecycle_operation(operation_id)
+        if existing is not None:
+            if existing.target == app_name and existing.requested == requested and existing.generation == generation and existing.config_revision == config_revision:
+                return existing
+            raise LifecycleRequestRejected("conflict", "The operation identifier is already in use.")
+        self._validate_lifecycle_request(
+            app_name,
+            requested,
+            generation,
+            config_revision,
+            impact_revision=impact_revision,
+        )
+        operation = self._new_lifecycle_operation(
+            app_name,
+            requested,
+            generation,
+            config_revision=config_revision,
+            operation_id=operation_id,
+        )
+        operation.status = "pending"
+        await on_accepted()
+
+        async def run() -> None:
+            try:
+                await before_execute()
+                self._validate_lifecycle_request(
+                    app_name,
+                    requested,
+                    generation,
+                    config_revision,
+                    operation_id=operation.id,
+                    impact_revision=impact_revision,
+                )
+                await self._execute_lifecycle_plan(
+                    operation,
+                    generation=generation,
+                    config_revision=config_revision,
+                    impact_revision=impact_revision,
+                    origin=origin,
+                    reservation=reservation,
+                )
+            except LifecycleRequestRejected as error:
+                self._finish_lifecycle_operation(
+                    operation,
+                    ("partial" if any(effect.status == "succeeded" for effect in operation.effects) else "stale" if error.code in {"not_found", "stale"} else "conflict"),
+                    error,
+                )
+            except asyncio.CancelledError:
+                self._finish_lifecycle_operation(
+                    operation,
+                    "partial" if any(effect.status == "succeeded" for effect in operation.effects) else "cancelled",
+                )
+                raise
+            except Exception as error:
+                self._finish_lifecycle_operation(
+                    operation,
+                    "partial" if any(effect.status == "succeeded" for effect in operation.effects) else "failed",
+                    error,
+                )
+                self.logger.exception("Application lifecycle operation failed for '%s'", app_name)
+            finally:
+                if operation.status not in {"pending", "running"}:
+                    self.logger.info(
+                        "Administrative application %s for '%s' completed with status %s",
+                        requested,
+                        app_name,
+                        operation.status,
+                    )
+                    try:
+                        await on_complete(operation)
+                    except Exception:
+                        self.logger.exception("Application lifecycle audit failed for '%s'", app_name)
+
+        asyncio.create_task(run())
         return operation
 
     @staticmethod
     def _finish_lifecycle_operation(
         operation: LifecycleOperation,
-        status: Literal["succeeded", "conflict", "cancelled", "failed", "blocked"],
+        status: Literal["succeeded", "conflict", "cancelled", "failed", "partial", "blocked", "stale"],
         error: BaseException | None = None,
         result_generation: str | None = None,
     ) -> None:
@@ -527,7 +1072,8 @@ class AppManagement:
             )
             match self.app_config.root.get(dep_name):
                 case AppConfig():
-                    if not self.is_app_running(dep_name):
+                    managed = self.objects.get(dep_name)
+                    if not isinstance(managed, ManagedObject) or managed.type != "app" or not managed.running or managed.retiring:
                         raise ade.DependencyNotRunning(*exc_args)
                 case GlobalModule() as dep_cfg:
                     if dep_cfg.module_name not in sys.modules:
@@ -542,13 +1088,15 @@ class AppManagement:
         return self._module_locks.setdefault(module_name, asyncio.Lock())
 
     def _scanner_conflicts_with_external_operation(self, app_name: str) -> bool:
-        return (
-            app_name in self._scanner_reserved_apps
-            and _scanner_plan_snapshot.get() is None
-            and not _lifecycle_path.get()
-        )
+        return app_name in self._scanner_reserved_apps and _scanner_plan_snapshot.get() is None and not _lifecycle_path.get()
 
-    async def terminate_app(self, app_name: str, *, delete: bool = True) -> bool:
+    async def terminate_app(
+        self,
+        app_name: str,
+        *,
+        delete: bool = True,
+        manual_stop: bool | None = None,
+    ) -> bool:
         lifecycle_path = _lifecycle_path.get()
         if self._scanner_conflicts_with_external_operation(app_name):
             operation = self._new_lifecycle_operation(app_name, "stop", None)
@@ -573,11 +1121,21 @@ class AppManagement:
 
         token = _lifecycle_path.set((*lifecycle_path, app_name))
         try:
-            return await self._terminate_app_transition(app_name, delete=delete)
+            return await self._terminate_app_transition(
+                app_name,
+                delete=delete,
+                manual_stop=manual_stop,
+            )
         finally:
             _lifecycle_path.reset(token)
 
-    async def _terminate_app_transition(self, app_name: str, *, delete: bool = True) -> bool:
+    async def _terminate_app_transition(
+        self,
+        app_name: str,
+        *,
+        delete: bool = True,
+        manual_stop: bool | None = None,
+    ) -> bool:
         managed = self.objects.get(app_name)
         if not isinstance(managed, ManagedObject) or managed.type != "app":
             return True
@@ -585,8 +1143,10 @@ class AppManagement:
         was_running = managed.running
         managed.retiring = True
         if isinstance(self.app_config.root.get(app_name), AppConfig):
-            if not delete:
+            if manual_stop is True or (manual_stop is None and not delete):
+                self.manually_stopped_apps.add(app_name)
                 managed.manually_stopped = True
+                self.dependency_stopped_by.pop(app_name, None)
             if was_running and isinstance(namespace := getattr(managed.object, "namespace", None), str):
                 self.last_app_namespaces[app_name] = namespace
 
@@ -612,7 +1172,7 @@ class AppManagement:
             error_logger = logging.getLogger(f"Error.{app_name}")
             error_logger.error("-" * 60)
             error_logger.error("Unexpected error running terminate() for %s", app_name)
-            error_logger.error("-" * 60 + '\n' + traceback.format_exc())
+            error_logger.error("-" * 60 + "\n" + traceback.format_exc())
             error_logger.error("-" * 60)
             if self.AD.logging.separate_error_log() is True:
                 self.logger.warning(
@@ -690,11 +1250,9 @@ class AppManagement:
                     objectid,
                 )
         if errors:
-            raise RuntimeError(
-                f"Failed to clean up {len(errors)} resource type(s) for app '{app_name}'"
-            ) from errors[0]
+            raise RuntimeError(f"Failed to clean up {len(errors)} resource type(s) for app '{app_name}'") from errors[0]
 
-    async def start_app(self, app_name: str) -> None:
+    async def start_app(self, app_name: str, *, expected_config_revision: str | None = None) -> None:
         lifecycle_path = _lifecycle_path.get()
         if self._scanner_conflicts_with_external_operation(app_name):
             operation = self._new_lifecycle_operation(
@@ -714,15 +1272,32 @@ class AppManagement:
             self._finish_lifecycle_operation(operation, "conflict", LifecycleCycleError())
             self.logger.warning("Rejecting cyclic lifecycle start for '%s'", app_name)
             return
+        transition_lock = self._app_transition_lock(app_name)
+        if transition_lock.locked():
+            operation = self._new_lifecycle_operation(
+                app_name,
+                "start",
+                (managed.id if isinstance(managed := self.objects.get(app_name), ManagedObject) else None),
+            )
+            self._finish_lifecycle_operation(operation, "conflict", LifecycleConflictError())
+            return
 
-        async with self._app_transition_lock(app_name):
+        async with transition_lock:
             self._app_starts_in_progress.add(app_name)
             try:
-                await self._start_app_transition(app_name)
+                await self._start_app_transition(
+                    app_name,
+                    expected_config_revision=expected_config_revision,
+                )
             finally:
                 self._app_starts_in_progress.discard(app_name)
 
-    async def _start_app_transition(self, app_name: str):
+    async def _start_app_transition(
+        self,
+        app_name: str,
+        *,
+        expected_config_revision: str | None = None,
+    ):
         """Initializes a new object and runs the initialize function of the app.
 
         This does not work on global module apps because they only exist as imported modules.
@@ -736,6 +1311,8 @@ class AppManagement:
         match self.app_config.root.get(app_name):
             case AppConfig() as app_cfg:
                 requested_config = copy.deepcopy(app_cfg)
+                if expected_config_revision is not None and app_cfg._lifecycle_revision != expected_config_revision:
+                    raise LifecycleRequestRejected("stale", "Application configuration changed.")
                 # Don't respect the disable here to enable disabled apps to be manually started
                 # if app_cfg.disable:
                 #     self.logger.debug(f"Skip starting disabled app: '{app_name}'")
@@ -765,10 +1342,7 @@ class AppManagement:
             return
 
         plan_snapshot = _scanner_plan_snapshot.get() if not lifecycle_path else None
-        if (
-            plan_snapshot is not None
-            and not await self._scanner_snapshot_is_current(plan_snapshot)
-        ):
+        if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
             self._finish_lifecycle_operation(operation, "cancelled")
             return
 
@@ -824,15 +1398,20 @@ class AppManagement:
             self._finish_lifecycle_operation(operation, "failed", e)
             raise ade.InitializationFail(app_name) from e
         else:
-            snapshot_stale = (
-                plan_snapshot is not None
-                and not await self._scanner_snapshot_is_current(plan_snapshot)
-            )
+            snapshot_stale = plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot)
             if (
                 self.objects.get(app_name) is not managed
                 or managed.retiring
                 or snapshot_stale
                 or self.app_config.root.get(app_name) != requested_config
+                or (
+                    expected_config_revision is not None
+                    and not isinstance(
+                        current_config := self.app_config.root.get(app_name),
+                        AppConfig,
+                    )
+                )
+                or (expected_config_revision is not None and isinstance(current_config, AppConfig) and current_config._lifecycle_revision != expected_config_revision)
             ):
                 self._finish_lifecycle_operation(operation, "cancelled")
                 await self._cleanup_app_resources(app_name, managed.id)
@@ -854,59 +1433,100 @@ class AppManagement:
                 return
             managed.running = True
             managed.manually_stopped = False
+            self.manually_stopped_apps.discard(app_name)
+            self.dependency_stopped_by.pop(app_name, None)
             self.last_app_namespaces.pop(app_name, None)
             self.stale_namespace_apps.discard(app_name)
             self.deferred_app_starts.discard(app_name)
             self.cancelled_app_start_seeds.discard(app_name)
 
-            event_data = {
-                "event_type": "app_initialized",
-                "data": {"app": app_name}
-            }
+            event_data = {"event_type": "app_initialized", "data": {"app": app_name}}
             await self.AD.events.process_event("admin", event_data)
+            self.logger.info("App '%s' initialized", app_name)
             self._finish_lifecycle_operation(operation, "succeeded", result_generation=managed.id)
 
-    async def stop_app(self, app_name: str, *, delete: bool = False) -> bool:
+    async def stop_app(
+        self,
+        app_name: str,
+        *,
+        delete: bool = False,
+        operation: LifecycleOperation | None = None,
+        expected_generation: str | None = None,
+        expected_config_revision: str | None = None,
+        manual_stop: bool | None = None,
+    ) -> bool:
         """Stops the app
 
         Returns:
             bool: Whether stopping was successful or not
         """
         managed = self.objects.get(app_name)
-        operation = self._new_lifecycle_operation(
-            app_name,
-            "stop",
-            managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None,
-        )
+        if operation is None:
+            operation = self._new_lifecycle_operation(
+                app_name,
+                "stop",
+                managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None,
+                config_revision=expected_config_revision,
+            )
+        else:
+            operation.status = "running"
         if self._scanner_conflicts_with_external_operation(app_name):
             self._finish_lifecycle_operation(operation, "conflict", LifecycleConflictError())
             return False
-        try:
-            if isinstance(self.app_config.root.get(app_name), AppConfig):
-                self.logger.debug("Stopping app '%s'", app_name)
-            succeeded = await self.terminate_app(app_name, delete=delete)
-        except asyncio.CancelledError:
-            self._finish_lifecycle_operation(operation, "cancelled")
-            raise
-        except Exception as error:
-            self._finish_lifecycle_operation(operation, "failed", error)
-            error_logger = logging.getLogger(f"Error.{app_name}")
-            error_logger.error("-" * 60)
-            error_logger.error("Unexpected error terminating app: %s:", app_name)
-            error_logger.error("-" * 60)
-            error_logger.error(traceback.format_exc())
-            error_logger.error("-" * 60)
-            if self.AD.logging.separate_error_log() is True:
-                self.logger.warning("Logged an error to %s", self.AD.logging.get_filename("error_log"))
+        transition_lock = self._app_transition_lock(app_name)
+        if transition_lock.locked():
+            self._finish_lifecycle_operation(operation, "conflict", LifecycleConflictError())
             return False
-        else:
-            if not succeeded:
-                self._finish_lifecycle_operation(operation, "failed")
+        async with transition_lock:
+            if expected_generation is not None:
+                current = self.objects.get(app_name)
+                if not isinstance(current, ManagedObject) or current.type != "app" or current.id != expected_generation:
+                    self._finish_lifecycle_operation(
+                        operation,
+                        "stale",
+                        LifecycleRequestRejected("stale", "Application execution changed."),
+                    )
+                    return False
+            if expected_config_revision is not None:
+                current_config = self.app_config.root.get(app_name)
+                if not isinstance(current_config, AppConfig) or current_config._lifecycle_revision != expected_config_revision:
+                    self._finish_lifecycle_operation(
+                        operation,
+                        "stale",
+                        LifecycleRequestRejected("stale", "Application configuration changed."),
+                    )
+                    return False
+            try:
+                if isinstance(self.app_config.root.get(app_name), AppConfig):
+                    self.logger.info("Stopping app '%s'", app_name)
+                succeeded = await self.terminate_app(
+                    app_name,
+                    delete=delete,
+                    manual_stop=manual_stop,
+                )
+            except asyncio.CancelledError:
+                self._finish_lifecycle_operation(operation, "cancelled")
+                raise
+            except Exception as error:
+                self._finish_lifecycle_operation(operation, "failed", error)
+                error_logger = logging.getLogger(f"Error.{app_name}")
+                error_logger.error("-" * 60)
+                error_logger.error("Unexpected error terminating app: %s:", app_name)
+                error_logger.error("-" * 60)
+                error_logger.error(traceback.format_exc())
+                error_logger.error("-" * 60)
+                if self.AD.logging.separate_error_log() is True:
+                    self.logger.warning("Logged an error to %s", self.AD.logging.get_filename("error_log"))
                 return False
-            if not delete:
-                self.deferred_app_starts.discard(app_name)
-            self._finish_lifecycle_operation(operation, "succeeded")
-            return True
+            else:
+                if not succeeded:
+                    self._finish_lifecycle_operation(operation, "failed")
+                    return False
+                if not delete:
+                    self.deferred_app_starts.discard(app_name)
+                self.logger.info("App '%s' stopped", app_name)
+                self._finish_lifecycle_operation(operation, "succeeded")
+                return True
 
     async def restart_app(self, app: str) -> None:
         await self._start_configured_app(app, restart=True)
@@ -925,22 +1545,63 @@ class AppManagement:
             self.pending_app_start_reservations.pop(app_name, None)
 
     def _schedule_app_start(self, app_name: str, *, restart: bool = False) -> None:
-        reservation = self._reserve_app_start(app_name)
+        self._schedule_app_lifecycle(app_name, "restart" if restart else "start")
+
+    def _schedule_app_lifecycle(
+        self,
+        app_name: str,
+        requested: Literal["start", "stop", "restart"],
+    ) -> None:
+        if requested == "stop":
+            reservations = self.pending_app_start_reservations.get(app_name, ())
+            for reservation in reservations:
+                reservation.set()
+
+        config = self.app_config.root.get(app_name)
+        if not isinstance(config, AppConfig):
+            return
         managed = self.objects.get(app_name)
         operation = self._new_lifecycle_operation(
             app_name,
-            "restart" if restart else "start",
-            managed.id if isinstance(managed, ManagedObject) else None,
+            requested,
+            managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None,
+            config_revision=config._lifecycle_revision,
         )
         operation.status = "pending"
-        asyncio.create_task(
-            self._start_configured_app(
-                app_name,
-                restart=restart,
-                reservation=reservation,
-                operation=operation,
-            )
-        )
+        reservation = self._reserve_app_start(app_name) if requested in {"start", "restart"} else None
+
+        async def run() -> None:
+            try:
+                plan = self.get_lifecycle_impact(app_name, requested)
+                if reservation is not None and reservation.is_set():
+                    self._finish_lifecycle_operation(operation, "cancelled")
+                    return
+                await self._execute_lifecycle_plan(
+                    operation,
+                    generation=operation.generation,
+                    config_revision=config._lifecycle_revision,
+                    impact_revision=plan["impact_revision"],
+                    origin="admin app service",
+                    reservation=reservation,
+                    validate_request=False,
+                )
+            except LifecycleRequestRejected as error:
+                self._finish_lifecycle_operation(
+                    operation,
+                    "stale" if error.code in {"not_found", "stale"} else "conflict",
+                    error,
+                )
+            except asyncio.CancelledError:
+                self._finish_lifecycle_operation(operation, "cancelled")
+                raise
+            except Exception as error:
+                self._finish_lifecycle_operation(operation, "failed", error)
+                self.logger.exception("Application lifecycle service failed for '%s'", app_name)
+            finally:
+                if reservation is not None:
+                    self._release_app_start(app_name, reservation)
+
+        asyncio.create_task(run())
 
     async def _start_configured_app(
         self,
@@ -949,6 +1610,10 @@ class AppManagement:
         restart: bool = False,
         reservation: asyncio.Event | None = None,
         operation: LifecycleOperation | None = None,
+        expected_generation: str | None = None,
+        expected_config_revision: str | None = None,
+        validate_request: bool = False,
+        parent_operation_id: str | None = None,
     ) -> None:
         reservation = reservation or self._reserve_app_start(app_name)
         if operation is None:
@@ -970,11 +1635,31 @@ class AppManagement:
             self._release_app_start(app_name, reservation)
             return
         try:
+            if validate_request:
+                self._validate_lifecycle_request(
+                    app_name,
+                    "restart" if restart else "start",
+                    expected_generation,
+                    expected_config_revision or "",
+                    operation_id=operation.id,
+                    ignore_operation_ids={parent_operation_id} if parent_operation_id else None,
+                    validate_impact=False,
+                )
             await self._start_configured_app_impl(
                 app_name,
                 restart=restart,
                 reservation=reservation,
                 operation=operation,
+                expected_generation=expected_generation,
+                expected_config_revision=expected_config_revision,
+                validate_request=validate_request,
+                parent_operation_id=parent_operation_id,
+            )
+        except LifecycleRequestRejected as error:
+            self._finish_lifecycle_operation(
+                operation,
+                "stale" if error.code in {"not_found", "stale"} else "conflict",
+                error,
             )
         except asyncio.CancelledError:
             self._finish_lifecycle_operation(operation, "cancelled")
@@ -986,11 +1671,7 @@ class AppManagement:
             if operation.status == "running":
                 if reservation.is_set():
                     self._finish_lifecycle_operation(operation, "cancelled")
-                elif (
-                    (managed := self.objects.get(app_name)) is not None
-                    and managed.running
-                    and not managed.retiring
-                ):
+                elif (managed := self.objects.get(app_name)) is not None and managed.running and not managed.retiring:
                     self._finish_lifecycle_operation(
                         operation,
                         "succeeded",
@@ -1008,6 +1689,10 @@ class AppManagement:
         restart: bool,
         reservation: asyncio.Event,
         operation: LifecycleOperation,
+        expected_generation: str | None = None,
+        expected_config_revision: str | None = None,
+        validate_request: bool = False,
+        parent_operation_id: str | None = None,
     ) -> None:
         # A scanner-held initializer can start an app whose object already exists.
         creation_lock = contextlib.nullcontext() if app_name in self.objects else self.check_updates_lock
@@ -1015,6 +1700,26 @@ class AppManagement:
             async with creation_lock:
                 if reservation.is_set() or not self.AD.apps_enabled:
                     return
+
+                if parent_operation_id is not None:
+                    managed = self.objects.get(app_name)
+                    current_generation = managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None
+                    if current_generation != expected_generation:
+                        raise LifecycleRequestRejected("stale", "Application execution changed.")
+                    current_config = self.app_config.root.get(app_name)
+                    if not isinstance(current_config, AppConfig) or current_config._lifecycle_revision != expected_config_revision:
+                        raise LifecycleRequestRejected("stale", "Application configuration changed.")
+
+                if validate_request:
+                    self._validate_lifecycle_request(
+                        app_name,
+                        "restart" if restart else "start",
+                        expected_generation,
+                        expected_config_revision or "",
+                        operation_id=operation.id,
+                        ignore_operation_ids={parent_operation_id} if parent_operation_id else None,
+                        validate_impact=False,
+                    )
 
                 match self.app_config.root.get(app_name):
                     case AppConfig() as app_cfg:
@@ -1039,13 +1744,24 @@ class AppManagement:
                     await self.AD.threading.assign_app_threads()
 
             if restart and not reservation.is_set():
-                if not await self.stop_app(app_name, delete=True):
+                if not await self.stop_app(
+                    app_name,
+                    delete=True,
+                    expected_generation=expected_generation,
+                    expected_config_revision=expected_config_revision,
+                ):
                     return
 
             if restart and app_name not in self.objects and not reservation.is_set():
                 async with self.check_updates_lock:
-                    if self.app_config.root.get(app_name) != requested_config:
+                    current_config = self.app_config.root.get(app_name)
+                    if current_config != requested_config or (validate_request and (not isinstance(current_config, AppConfig) or current_config._lifecycle_revision != expected_config_revision)):
                         self.logger.info("Skipping stale restart plan for '%s'", app_name)
+                        self._finish_lifecycle_operation(
+                            operation,
+                            "stale",
+                            LifecycleRequestRejected("stale", "Application configuration changed."),
+                        )
                         return
                     if not self.cached_app_module_source_exists(app_name):
                         self.logger.warning("Cannot restart app '%s' because its module source is missing", app_name)
@@ -1055,7 +1771,22 @@ class AppManagement:
                     await self.AD.threading.assign_app_threads()
 
             if not reservation.is_set():
-                await self.start_app(app_name)
+                await self.start_app(
+                    app_name,
+                    expected_config_revision=expected_config_revision,
+                )
+                if validate_request and (
+                    not isinstance(
+                        current_config := self.app_config.root.get(app_name),
+                        AppConfig,
+                    )
+                    or current_config._lifecycle_revision != expected_config_revision
+                ):
+                    self._finish_lifecycle_operation(
+                        operation,
+                        "stale",
+                        LifecycleRequestRejected("stale", "Application configuration changed."),
+                    )
         except ade.AppDaemonException as e:
             self.logger.warning(e)
             self._finish_lifecycle_operation(operation, "failed", e)
@@ -1113,10 +1844,7 @@ class AppManagement:
                         if cfg.pin_thread < 0:
                             raise ade.NegativePinThread(cfg.pin_thread)
                         if cfg.pin_thread > self.AD.threading.thread_count:
-                            raise ade.PinOutofRange(
-                                pin_thread=cfg.pin_thread,
-                                total_threads=self.AD.threading.thread_count
-                            )
+                            raise ade.PinOutofRange(pin_thread=cfg.pin_thread, total_threads=self.AD.threading.thread_count)
 
                     # Assign a thread ID if necessary
                     if should_be_pinned and cfg.pin_thread is None:
@@ -1275,10 +2003,7 @@ class AppManagement:
 
     async def check_app_config_files(self, update_actions: UpdateActions) -> dict[str, set[str]] | None:
         """Updates self.mtimes_config and self.app_config"""
-        previous_rev_graph = {
-            name: set(dependents)
-            for name, dependents in self.dependency_manager.app_deps.rev_graph.items()
-        }
+        previous_rev_graph = {name: set(dependents) for name, dependents in self.dependency_manager.app_deps.rev_graph.items()}
         previous_dep_graph = self.dependency_manager.app_deps.dep_graph
         for app_name in self.running_apps - previous_dep_graph.keys():
             if isinstance(cfg := self.app_config.root.get(app_name), AppConfig):
@@ -1322,22 +2047,14 @@ class AppManagement:
                     continue
 
                 previous_cfg = self.app_config.root.get(name)
-                config_modified = (
-                    previous_cfg is not None
-                    and cfg.model_dump() != previous_cfg.model_dump()
-                )
+                config_modified = previous_cfg is not None and cfg.model_dump() != previous_cfg.model_dump()
                 if previous_cfg is None or config_modified:
                     self.cancelled_app_start_seeds.discard(name)
                 if isinstance(cfg, AppConfig) and config_modified:
                     self.stale_namespace_apps.add(name)
 
                 if cfg.disable:
-                    if (
-                        isinstance(cfg, AppConfig)
-                        and isinstance(previous_cfg, AppConfig)
-                        and not previous_cfg.disable
-                        and self.is_app_running(name)
-                    ):
+                    if isinstance(cfg, AppConfig) and isinstance(previous_cfg, AppConfig) and not previous_cfg.disable and self.is_app_running(name):
                         self.logger.info("App config disabled: %s", name)
                         update_actions.apps.term.add(name)
                     continue
@@ -1364,6 +2081,7 @@ class AppManagement:
             update_actions.apps.term |= deleted_apps
             for name in deleted_apps:
                 self.app_config.root.pop(name, None)
+                self.dependency_stopped_by.pop(name, None)
                 self.last_app_namespaces.pop(name, None)
                 self.stale_namespace_apps.discard(name)
                 self.deferred_app_starts.discard(name)
@@ -1379,11 +2097,13 @@ class AppManagement:
         if self.AD.plugins.any_plugin_inactive():
             self.logger.debug("Skipping init repopulation because a plugin is inactive")
         else:
+            coordinated_stops = self._coordinated_dependency_stops()
             update_actions.apps.init |= {
                 name for name, cfg in self.app_config.root.items()
                 if name not in self.objects
                 and isinstance(cfg, AppConfig)
                 and not cfg.disable
+                and name not in coordinated_stops
                 and name not in self.cancelled_app_start_seeds
                 and await self.get_state(name) != COMPILE_ERROR
             }  # fmt: skip
@@ -1596,11 +2316,7 @@ class AppManagement:
                     continue
 
                 async with self.scan_lock:
-                    current = (
-                        self._pending_scanner_requests.popleft()
-                        if self._pending_scanner_requests
-                        else None
-                    )
+                    current = self._pending_scanner_requests.popleft() if self._pending_scanner_requests else None
                     if current is None:
                         self._scanner_active = False
         finally:
@@ -1726,11 +2442,7 @@ class AppManagement:
                 result[path] = (stat.st_mtime_ns, stat.st_size)
             return result
 
-        app_generations = {
-            name: managed.id
-            for name, managed in self.objects.items()
-            if managed.type == "app"
-        }
+        app_generations = {name: managed.id for name, managed in self.objects.items() if managed.type == "app"}
         return ScannerSnapshot(capture(config_files), capture(python_files), app_generations)
 
     def _scanner_generations_are_current(
@@ -1740,21 +2452,14 @@ class AppManagement:
     ) -> bool:
         for app_name in app_names:
             managed = self.objects.get(app_name)
-            current_generation = (
-                managed.id
-                if isinstance(managed, ManagedObject) and managed.type == "app"
-                else None
-            )
+            current_generation = managed.id if isinstance(managed, ManagedObject) and managed.type == "app" else None
             if current_generation != expected_generations.get(app_name):
                 return False
         return True
 
     async def _scanner_snapshot_is_current(self, snapshot: ScannerSnapshot) -> bool:
         current = await self._capture_scanner_snapshot()
-        return (
-            current.config_files == snapshot.config_files
-            and current.python_files == snapshot.python_files
-        )
+        return current.config_files == snapshot.config_files and current.python_files == snapshot.python_files
 
     async def _rearm_scanner_changes(self, snapshot: ScannerSnapshot) -> None:
         current = await self._capture_scanner_snapshot()
@@ -1947,21 +2652,11 @@ class AppManagement:
             if new := self.python_filecheck.new:
                 module_names = set(get_full_module_name(f) for f in new)
                 affected = self.dependency_manager.dependent_apps(module_names)
-                affected -= {
-                    app for app in affected
-                    if isinstance(cfg := self.app_config.root.get(app), AppConfig)
-                    and cfg.disable and not self.is_app_running(app)
-                }
+                affected -= {app for app in affected if isinstance(cfg := self.app_config.root.get(app), AppConfig) and cfg.disable and not self.is_app_running(app)}
                 # Apps being initialized already load their modules, unless a prior import failed.
-                affected -= {
-                    app for app in affected & new_apps
-                    if await self.get_state(app) != COMPILE_ERROR
-                }
+                affected -= {app for app in affected & new_apps if await self.get_state(app) != COMPILE_ERROR}
                 if affected:
-                    relevant_modules = {
-                        module for module in module_names
-                        if self.dependency_manager.dependent_apps(module) & affected
-                    }
+                    relevant_modules = {module for module in module_names if self.dependency_manager.dependent_apps(module) & affected}
                     modules = self.dependency_manager.dependent_modules(relevant_modules)
                     self.logger.info("New Python files affect apps %s", affected)
                     self.stale_namespace_apps |= affected
@@ -1985,11 +2680,7 @@ class AppManagement:
     @staticmethod
     def _discard_cached_modules(module_names: Iterable[str]) -> None:
         names = set(module_names)
-        cached_modules = {
-            cached_name
-            for cached_name in sys.modules
-            if any(cached_name == name or cached_name.startswith(f"{name}.") for name in names)
-        }
+        cached_modules = {cached_name for cached_name in sys.modules if any(cached_name == name or cached_name.startswith(f"{name}.") for name in names)}
         for module_name in cached_modules:
             sys.modules.pop(module_name, None)
         importlib.invalidate_caches()
@@ -2001,9 +2692,7 @@ class AppManagement:
             if app_name not in self.stale_namespace_apps
             and isinstance(cfg := self.app_config.root.get(app_name), AppConfig)
             and not cfg.disable
-            and isinstance(managed := self.objects.get(app_name), ManagedObject)
-            and managed.type == "app"
-            and managed.manually_stopped
+            and (app_name in self.manually_stopped_apps or (isinstance(managed := self.objects.get(app_name), ManagedObject) and managed.type == "app" and managed.manually_stopped))
         }
 
     async def _stop_plugin_apps(self, plugin_ns: str | None, update_actions: UpdateActions) -> set[str]:
@@ -2014,28 +2703,18 @@ class AppManagement:
             running_apps = self.get_namespace_apps(plugin_ns) & self.running_apps
             previously_snapshotted = set().union(*self.stopped_plugin_apps.values()) if self.stopped_plugin_apps else set()
             retained_apps = self._retained_namespace_apps()
-            namespace_retained_apps = {
-                app_name
-                for app_name in retained_apps
-                if self.last_app_namespaces.get(app_name) == plugin_ns
-            }
+            namespace_retained_apps = {app_name for app_name in retained_apps if self.last_app_namespaces.get(app_name) == plugin_ns}
             cached_apps = {
                 app_name
                 for app_name, namespace in self.last_app_namespaces.items()
-                if namespace == plugin_ns
-                and app_name not in previously_snapshotted
-                and isinstance(self.app_config.root.get(app_name), AppConfig)
+                if namespace == plugin_ns and app_name not in previously_snapshotted and isinstance(self.app_config.root.get(app_name), AppConfig)
             }
             app_names = running_apps | (cached_apps - namespace_retained_apps)
             dependency_seeds = app_names | namespace_retained_apps
             snapshot = self.stopped_plugin_apps.setdefault(plugin_ns, set())
             snapshot |= app_names
             deps = self.dependency_manager.app_deps.get_dependents(dependency_seeds)
-            preserved_apps = (
-                retained_apps
-                - update_actions.apps.term_set
-                - update_actions.apps.init_set
-            )
+            preserved_apps = retained_apps - update_actions.apps.term_set - update_actions.apps.init_set
             update_actions.apps.term |= deps - preserved_apps
             return preserved_apps
         return set()
@@ -2052,21 +2731,17 @@ class AppManagement:
             self.logger.info(f"Processing restart for plugin namespace '{plugin_ns}'")
             app_names = self.get_namespace_apps(plugin_ns) & self.running_apps
             app_names |= {
-                name for name, namespace in self.last_app_namespaces.items()
+                name
+                for name, namespace in self.last_app_namespaces.items()
                 if namespace == plugin_ns
                 and isinstance(cfg := self.app_config.root.get(name), AppConfig)
                 and not cfg.disable
                 and name not in self.stale_namespace_apps
-                and (
-                    (managed := self.objects.get(name)) is None
-                    or (managed.type == "app" and not managed.manually_stopped)
-                )
+                and name not in self.manually_stopped_apps
+                and ((managed := self.objects.get(name)) is None or (managed.type == "app" and not managed.manually_stopped))
             }
             retained_apps = self._retained_namespace_apps()
-            namespace_retained_apps = {
-                name for name in retained_apps
-                if self.last_app_namespaces.get(name) == plugin_ns
-            }
+            namespace_retained_apps = {name for name in retained_apps if self.last_app_namespaces.get(name) == plugin_ns}
             if popped := self.stopped_plugin_apps.pop(plugin_ns, set()):
                 # Filter out apps whose config is gone, disabled, or not an app anymore
                 app_names |= {
@@ -2074,24 +2749,14 @@ class AppManagement:
                     if isinstance(cfg := self.app_config.root.get(name), AppConfig)
                     and not cfg.disable
                     and name not in self.stale_namespace_apps
+                    and name not in self.manually_stopped_apps
                 }  # fmt: skip
-            running_namespaces = {
-                name: getattr(managed.object, "namespace", None)
-                for name, managed in self.objects.items()
-                if managed.type == "app" and managed.running
-            }
-            app_names -= {
-                name for name, namespace in running_namespaces.items()
-                if namespace != plugin_ns
-            }
+            running_namespaces = {name: getattr(managed.object, "namespace", None) for name, managed in self.objects.items() if managed.type == "app" and managed.running}
+            app_names -= {name for name, namespace in running_namespaces.items() if namespace != plugin_ns}
             deps = self.dependency_manager.app_deps.get_dependents(app_names | namespace_retained_apps)
             known_apps = set(running_namespaces) | set(self.last_app_namespaces)
             known_apps |= set().union(*self.stopped_plugin_apps.values()) if self.stopped_plugin_apps else set()
-            eligible_apps = (
-                (deps & (known_apps | app_names))
-                - retained_apps
-                - self.cancelled_app_start_seeds
-            )
+            eligible_apps = (deps & (known_apps | app_names)) - retained_apps - self.cancelled_app_start_seeds
             update_actions.apps.init |= eligible_apps
             return eligible_apps
         return set()
@@ -2120,22 +2785,12 @@ class AppManagement:
 
         failed_to_stop = set()  # stores apps that had a problem terminating
         for app_name in stop_order:
-            if (
-                plan_snapshot is not None
-                and not await self._scanner_snapshot_is_current(plan_snapshot)
-            ):
+            if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
                 return False
-            if (
-                expected_generations is not None
-                and not self._scanner_generations_are_current(expected_generations, {app_name})
-            ):
+            if expected_generations is not None and not self._scanner_generations_are_current(expected_generations, {app_name}):
                 return False
             managed = self.objects.get(app_name)
-            if (
-                isinstance(managed, ManagedObject)
-                and managed.manually_stopped
-                and app_name in update_actions.apps.init_set
-            ):
+            if isinstance(managed, ManagedObject) and managed.manually_stopped and app_name in update_actions.apps.init_set:
                 update_actions.apps.init.discard(app_name)
                 update_actions.apps.reload.discard(app_name)
                 self.cancelled_app_start_seeds.add(app_name)
@@ -2176,21 +2831,14 @@ class AppManagement:
         return trackers
 
     def _inactive_plugin_namespaces(self) -> set[str]:
-        return {
-            namespace
-            for namespace, plugin in self.AD.plugins.plugin_objs.items()
-            if not plugin.get("active", True)
-        }
+        return {namespace for namespace, plugin in self.AD.plugins.plugin_objs.items() if not plugin.get("active", True)}
 
     def _blocked_app_starts(self, mode: UpdateMode, plugin_ns: str | None) -> set[str]:
         inactive_namespaces = self._inactive_plugin_namespaces()
         if not inactive_namespaces:
             return set()
 
-        return {
-            name for name, cfg in self.app_config.root.items()
-            if isinstance(cfg, AppConfig)
-        }
+        return {name for name, cfg in self.app_config.root.items() if isinstance(cfg, AppConfig)}
 
     async def _create_and_start_apps(
         self,
@@ -2206,20 +2854,26 @@ class AppManagement:
         if failed := update_actions.apps.failed:
             self.logger.warning("Failed to start apps: %s", failed)
 
-        enabled_apps = {
-            name for name, cfg in self.app_config.root.items()
-            if isinstance(cfg, AppConfig) and not cfg.disable
-        }
+        enabled_apps = {name for name, cfg in self.app_config.root.items() if isinstance(cfg, AppConfig) and not cfg.disable}
         self.deferred_app_starts.intersection_update(enabled_apps)
-        initially_manually_stopped = {
-            name for name, managed in self.objects.items()
-            if managed.type == "app" and managed.manually_stopped
-        }
+        initially_manually_stopped = {name for name, managed in self.objects.items() if managed.type == "app" and managed.manually_stopped} | self.manually_stopped_apps
         self.deferred_app_starts.difference_update(initially_manually_stopped)
         update_actions.apps.init |= self.deferred_app_starts
 
         initial_inactive_namespaces = self._inactive_plugin_namespaces()
         blocked_apps = self._blocked_app_starts(mode, plugin_ns)
+        manually_stopped_apps = {name for name in initially_manually_stopped if isinstance(self.app_config.root.get(name), AppConfig)}
+        manual_stop_blocked = (
+            find_all_dependents(
+                manually_stopped_apps,
+                self.dependency_manager.app_deps.rev_graph,
+            )
+            | manually_stopped_apps
+        )
+        manual_stop_blocked = {name for name in manual_stop_blocked if isinstance(self.app_config.root.get(name), AppConfig)}
+        blocked_apps |= manual_stop_blocked
+        blocked_apps |= self._coordinated_dependency_stops()
+        self.deferred_app_starts.difference_update(manual_stop_blocked)
         eligible_apps = reconnect_candidates if self.AD.plugins.any_plugin_inactive() else None
         start_order = update_actions.apps.start_sort(
             self.dependency_manager,
@@ -2232,13 +2886,7 @@ class AppManagement:
         indirect_starts = set(start_order) - update_actions.apps.init_set
         self._filter_running_apps(indirect_starts, start_order)
         requested_apps = update_actions.apps.init_set - self.running_apps
-        self.deferred_app_starts.update(
-            name
-            for name in requested_apps - set(start_order)
-            if name in enabled_apps
-            and name not in update_actions.apps.failed
-            and name not in initially_manually_stopped
-        )
+        self.deferred_app_starts.update(name for name in requested_apps - set(start_order) if name in enabled_apps and name not in update_actions.apps.failed and name not in manual_stop_blocked)
         self.deferred_app_starts.difference_update(start_order)
 
         if not start_order:
@@ -2249,15 +2897,9 @@ class AppManagement:
             self.logger.debug("Dependents: %s", indirect_starts)
 
         for app_name in start_order.copy():
-            if (
-                plan_snapshot is not None
-                and not await self._scanner_snapshot_is_current(plan_snapshot)
-            ):
+            if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
                 return False
-            if (
-                expected_generations is not None
-                and not self._scanner_generations_are_current(expected_generations, {app_name})
-            ):
+            if expected_generations is not None and not self._scanner_generations_are_current(expected_generations, {app_name}):
                 return False
             match self.app_config.root.get(app_name):
                 case AppConfig(disable=False):
@@ -2288,6 +2930,7 @@ class AppManagement:
                 case GlobalModule(module_name=str(mod_name)):
                     assert mod_name in sys.modules, f"{mod_name} not in sys.modules"
                 case AppConfig():
+
                     @ade.wrap_async(self.error, self.AD.app_dir, f"Failed to start '{app_name}'")
                     async def safe_start(self: "AppManagement"):
                         try:
@@ -2298,25 +2941,16 @@ class AppManagement:
 
                     if await self.get_state(app_name) != COMPILE_ERROR:
                         managed = self.objects.get(app_name)
-                        if (
-                            isinstance(managed, ManagedObject)
-                            and managed.manually_stopped
-                            and (app_name not in initially_manually_stopped or app_name in requested_apps)
-                        ):
+                        if app_name in self.manually_stopped_apps or (isinstance(managed, ManagedObject) and managed.manually_stopped):
                             self.deferred_app_starts.discard(app_name)
                             continue
                         if self._inactive_plugin_namespaces() - initial_inactive_namespaces:
-                            newly_manually_stopped = {
-                                name for name, stopped_app in self.objects.items()
-                                if stopped_app.type == "app" and stopped_app.manually_stopped
-                            } - initially_manually_stopped
+                            newly_manually_stopped = {name for name, stopped_app in self.objects.items() if stopped_app.type == "app" and stopped_app.manually_stopped} - initially_manually_stopped
                             cancelled_app_starts = newly_manually_stopped | find_all_dependents(
                                 newly_manually_stopped,
                                 self.dependency_manager.app_deps.rev_graph,
                             )
-                            self.cancelled_app_start_seeds.update(
-                                (cancelled_app_starts & requested_apps) - newly_manually_stopped
-                            )
+                            self.cancelled_app_start_seeds.update((cancelled_app_starts & requested_apps) - newly_manually_stopped)
                             self.deferred_app_starts.difference_update(cancelled_app_starts)
                             self.deferred_app_starts.update(
                                 name
@@ -2324,17 +2958,11 @@ class AppManagement:
                                 if name in enabled_apps
                                 and name not in cancelled_app_starts
                                 and name not in update_actions.apps.failed
-                                and not (
-                                    isinstance(managed := self.objects.get(name), ManagedObject)
-                                    and managed.manually_stopped
-                                )
+                                and not (isinstance(managed := self.objects.get(name), ManagedObject) and managed.manually_stopped)
                             )
                             break
                         await safe_start(self)
-                        if (
-                            plan_snapshot is not None
-                            and not await self._scanner_snapshot_is_current(plan_snapshot)
-                        ):
+                        if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
                             return False
 
         return True
@@ -2356,10 +2984,7 @@ class AppManagement:
             and name in update_actions.apps.init_set
         )  # fmt: skip
 
-        current_module_files = {
-            get_full_module_name(path): path.resolve()
-            for path in self.dependency_manager.python_deps.files.mtimes
-        }
+        current_module_files = {get_full_module_name(path): path.resolve() for path in self.dependency_manager.python_deps.files.mtimes}
 
         def needs_import(module_name: str) -> bool:
             if module_name in update_actions.modules.reload:
@@ -2369,23 +2994,14 @@ class AppManagement:
                 return True
             current_file = current_module_files.get(module_name)
             loaded_file = getattr(module, "__file__", None)
-            return current_file is not None and (
-                loaded_file is None or Path(loaded_file).resolve() != current_file
-            )
+            return current_file is not None and (loaded_file is None or Path(loaded_file).resolve() != current_file)
 
-        modules = (
-            update_actions.modules.reload
-            | {module for module in update_actions.modules.init if needs_import(module)}
-            | {module for module in gm_modules if needs_import(module)}
-        )
+        modules = update_actions.modules.reload | {module for module in update_actions.modules.init if needs_import(module)} | {module for module in gm_modules if needs_import(module)}
         load_order = self.dependency_manager.python_sort(modules)
         if load_order:
             self.logger.debug("Determined module load order: %s", load_order)
             for module_name in load_order:
-                if (
-                    plan_snapshot is not None
-                    and not await self._scanner_snapshot_is_current(plan_snapshot)
-                ):
+                if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
                     return False
 
                 @ade.wrap_async(self.error, self.AD.app_dir, f"Error importing '{module_name}'")
@@ -2412,10 +3028,7 @@ class AppManagement:
 
                 async with self._module_import_lock(module_name):
                     await safe_import(self)
-                if (
-                    plan_snapshot is not None
-                    and not await self._scanner_snapshot_is_current(plan_snapshot)
-                ):
+                if plan_snapshot is not None and not await self._scanner_snapshot_is_current(plan_snapshot):
                     return False
 
         return True
@@ -2497,14 +3110,7 @@ class AppManagement:
 
             try:
                 # Make sure the writing doesn't get done in the MainThread
-                await self.AD.loop.run_in_executor(
-                    executor=self.AD.executor,
-                    func=functools.partial(
-                        write_config_file,
-                        app_file,
-                        **new_config
-                    )
-                )
+                await self.AD.loop.run_in_executor(executor=self.AD.executor, func=functools.partial(write_config_file, app_file, **new_config))
             except Exception as exc:
                 raise ade.AppConfigWriteFail(app_name=app, path=app_file) from exc
             else:
@@ -2515,7 +3121,7 @@ class AppManagement:
                 self.AD.loop.create_task(self.AD.events.process_event("admin", data))
         else:
             # just update the in memory config
-            app_config['name'] = app
+            app_config["name"] = app
             self.app_config.root[app] = AppConfig.model_validate(app_config)
             await self.set_state(self.total_apps_sensor, state=self.configured_app_count())
             await self.create_app_object(app)
@@ -2693,13 +3299,7 @@ class AppManagement:
         assert namespace == "admin" and domain == "app"
         if service not in {"reload", "create"}:
             if service == "stop":
-                valid_app = (
-                    app in self.get_managed_app_names(include_globals=False)
-                    or (
-                        app in self.pending_app_start_reservations
-                        and isinstance(self.app_config.root.get(app), AppConfig)
-                    )
-                )
+                valid_app = app in self.get_managed_app_names(include_globals=False) or (app in self.pending_app_start_reservations and isinstance(self.app_config.root.get(app), AppConfig))
             else:
                 valid_app = isinstance(self.app_config.root.get(app), AppConfig)
             if not valid_app:
@@ -2710,9 +3310,7 @@ class AppManagement:
             case ("start", str()):
                 self._schedule_app_start(app)
             case ("stop", str()):
-                for reservation in self.pending_app_start_reservations.get(app, ()):
-                    reservation.set()
-                asyncio.create_task(self.stop_app(app, delete=False))
+                self._schedule_app_lifecycle(app, "stop")
             case ("restart", str()):
                 self._schedule_app_start(app, restart=True)
             case ("reload", _):

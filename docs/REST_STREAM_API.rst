@@ -151,6 +151,14 @@ message structure; additive inspection operations use feature negotiation.
 Managed servers advertising ``admin_apps_inspection_v1`` support
 ``admin_app_inventory`` with empty data, requiring ``state.read``. It lists
 known configured applications and available runtime and path metadata.
+Servers advertising ``admin_app_dependency_status_v1`` also return
+``dependency_status`` for each application. Its state is ``blocked``,
+``clear`` or ``not_applicable``; blocked entries include ``blocked_by`` items
+with a dependency ``kind`` and ``name``. The current kind is ``application``
+and uses declared runtime application dependencies, not module dependencies.
+The string kind permits future dependency categories without changing this
+shape. Clients must use this metadata only when negotiated and present; older
+servers or responses without it retain their legacy status presentation.
 ``admin_app_configuration`` takes ``{"app": "<name>"}`` and requires a
 currently authorized managed administrator. It returns unresolved file
 configuration and ``loaded_comparison`` (``matches``, ``different``,
@@ -159,6 +167,28 @@ environment and include references are not expanded. Configuration without
 reliable file provenance is unavailable, rather than falling back to resolved
 arguments. Clients should renegotiate both features on reconnect and must not
 fall back to unprotected feeds on older servers.
+
+Application lifecycle operations
+--------------------------------
+
+Managed administrators can use ``admin_app_lifecycle_impact`` when the server
+advertises ``admin_app_lifecycle_impact_v1``. Its data contains ``app``,
+``action`` (``start``, ``stop`` or ``restart``), ``generation`` and
+``config_revision`` from the current inventory. It returns an
+``impact_revision``, lists of applications to stop, restore or conditionally
+restore, and any dependencies blocking the target.
+
+Servers advertising ``admin_app_lifecycle_v1`` accept
+``admin_app_lifecycle`` with those fields and a caller-generated
+``operation_id``. Include the preview's ``impact_revision`` to bind
+confirmation to that impact; requests affecting other applications require
+it. Generation, configuration and impact are revalidated before execution.
+An accepted response acknowledges the request, not completion.
+``admin_app_lifecycle_status`` takes the ``operation_id`` and returns the
+operation's status and per-application effects when available. Operation
+records are bounded and in-memory, so an unavailable record does not imply
+success. Do not automatically replay a mutation after a lost response: its
+outcome may be unknown. These features are additive to stream protocol 1.
 
 User preferences
 ----------------

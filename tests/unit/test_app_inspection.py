@@ -27,12 +27,20 @@ async def test_inventory_and_unresolved_configuration(tmp_path):
     )
     disabled = AppConfig.model_validate({"name": "disabled", "module": "other", "class": "Other", "disable": True, "config_path": path})
     obj = ManagedObject(type="app", object=SimpleNamespace(config_model=running), pin_app=True, running=True, module_path=apps_dir / "hello.py")
-    manager = SimpleNamespace(app_config=SimpleNamespace(root={"running": running, "disabled": disabled}), objects={"running": obj}, logger=logging.getLogger(__name__))
+    manager = SimpleNamespace(
+        app_config=SimpleNamespace(root={"running": running, "disabled": disabled}),
+        objects={"running": obj},
+        get_app_dependency_status=lambda _name: {"state": "not_applicable", "blocked_by": []},
+        logger=logging.getLogger(__name__),
+    )
     ad = SimpleNamespace(apps_enabled=True, app_management=manager, config_dir=tmp_path, app_dir=apps_dir)
 
     result = await inventory(ad)
     assert [app["name"] for app in result] == ["running", "disabled"]
     assert result[1]["disabled"] is True and result[1]["running"] is None
+    assert result[0]["config_revision"] == running._lifecycle_revision
+    assert result[0]["lifecycle_busy"] is False
+    assert result[0]["dependency_status"] == {"state": "not_applicable", "blocked_by": []}
     assert result[0]["source_path"] == {"full": str(apps_dir / "hello.py"), "display": "apps/hello.py"}
     assert "resolved-secret" not in repr(result)
 
@@ -41,6 +49,7 @@ async def test_inventory_and_unresolved_configuration(tmp_path):
     assert detail["loaded_comparison"] == "unknown"
     assert "resolved-secret" not in repr(detail)
     assert obj.object.config_model.nested["credential"] == "resolved-secret"
+    assert "_lifecycle_revision" not in running.model_dump()
 
     path.write_text(path.read_text().replace("hello\n", "changed\n", 1))
     assert (await inventory(ad))[0]["module"] == "changed"
@@ -49,6 +58,79 @@ async def test_inventory_and_unresolved_configuration(tmp_path):
     assert (await inventory(ad))[0]["module"] is None
     with pytest.raises(MutationError, match="unavailable"):
         await configuration(ad, {"app": "running"})
+
+
+async def test_dependency_status_reports_all_unavailable_runtime_apps_only():
+    from appdaemon.app_management import AppManagement
+
+    configs = {
+        name: AppConfig.model_validate(
+            {
+                "name": name,
+                "module": "fixture",
+                "class": "Fixture",
+                **({"dependencies": ["first", "second"]} if name == "dependent" else {}),
+                **({"disable": True} if name == "disabled" else {}),
+            }
+        )
+        for name in (
+            "dependent",
+            "first",
+            "second",
+            "manual",
+            "failed",
+            "stopped",
+            "disabled",
+        )
+    }
+    manager = object.__new__(AppManagement)
+    manager.dependency_manager = SimpleNamespace(
+        app_deps=SimpleNamespace(
+            app_config=SimpleNamespace(root=configs),
+            dep_graph={
+                "dependent": {"first", "second", "unrelated_module"},
+                "first": set(),
+                "second": set(),
+                "manual": {"first"},
+                "failed": {"first"},
+                "stopped": set(),
+                "disabled": {"first"},
+            },
+        )
+    )
+    manager.objects = {name: ManagedObject(type="app", object=None, pin_app=True) for name in configs}
+    manager.objects["first"].running = True
+    manager.manually_stopped_apps = {"manual"}
+    manager.AD = SimpleNamespace(state=SimpleNamespace(state={"admin": {"app.failed": {"state": "initialize_error"}}}))
+
+    assert manager.get_app_dependency_status("dependent") == {
+        "state": "blocked",
+        "blocked_by": [{"kind": "application", "name": "second"}],
+    }
+    manager.objects["first"].running = False
+    assert manager.get_app_dependency_status("dependent") == {
+        "state": "blocked",
+        "blocked_by": [
+            {"kind": "application", "name": "first"},
+            {"kind": "application", "name": "second"},
+        ],
+    }
+    assert manager.get_app_dependency_status("manual") == {
+        "state": "not_applicable",
+        "blocked_by": [],
+    }
+    assert manager.get_app_dependency_status("stopped") == {
+        "state": "clear",
+        "blocked_by": [],
+    }
+    assert manager.get_app_dependency_status("failed") == {
+        "state": "not_applicable",
+        "blocked_by": [],
+    }
+    assert manager.get_app_dependency_status("disabled") == {
+        "state": "not_applicable",
+        "blocked_by": [],
+    }
 
 
 async def test_configuration_rejects_replaced_definition_during_read(tmp_path):

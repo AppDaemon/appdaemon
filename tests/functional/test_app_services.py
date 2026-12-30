@@ -33,9 +33,9 @@ async def call_app_service(ad, service: str, app: str, **kwargs):
 def track_app_starts(monkeypatch, apps, tracked: dict[str, asyncio.Event]) -> None:
     original_start_app = apps.start_app
 
-    async def start_and_signal(app_name: str) -> None:
+    async def start_and_signal(app_name: str, **kwargs) -> None:
         try:
-            await original_start_app(app_name)
+            await original_start_app(app_name, **kwargs)
         finally:
             if app_name in tracked:
                 tracked[app_name].set()
@@ -102,9 +102,9 @@ async def test_disabling_running_app_stops_dependents_and_reenabling_restores_th
         stop_order = []
         original_stop = apps.stop_app
 
-        async def record_stop(app_name: str, *, delete: bool = False) -> bool:
+        async def record_stop(app_name: str, **kwargs) -> bool:
             stop_order.append(app_name)
-            return await original_stop(app_name, delete=delete)
+            return await original_stop(app_name, **kwargs)
 
         monkeypatch.setattr(apps, "stop_app", record_stop)
         async with apps.check_updates_lock:
@@ -169,9 +169,9 @@ async def test_scanner_unions_overlapping_dependency_closures_once(
         original_stop = apps.stop_app
         original_start = apps.start_app
 
-        async def record_stop(app_name: str, *, delete: bool = False) -> bool:
+        async def record_stop(app_name: str, **kwargs) -> bool:
             stop_order.append(app_name)
-            return await original_stop(app_name, delete=delete)
+            return await original_stop(app_name, **kwargs)
 
         async def record_start(app_name: str) -> None:
             start_order.append(app_name)
@@ -246,8 +246,8 @@ async def test_failed_initialization_cleans_resources_before_retry(
         async with configured_appdaemon(app_cfgs=app_cfgs) as (ad, _):
             await ad.utility.app_update_event.wait()
             apps = ad.app_management
-            assert await apps.stop_app(APP_NAME)
             app = apps.get_app(APP_NAME)
+            assert await apps.stop_app(APP_NAME)
             if http_enabled:
                 http = HTTP(ad, MainConfig(appdaemon=ad.config, http=HTTPConfig(url=HttpUrl("http://127.0.0.1:5050"))))
                 monkeypatch.setattr(http, "stream_update", AsyncMock())
@@ -340,10 +340,7 @@ async def test_config_services_preserve_references(
         monkeypatch.setenv("SERVICE_CONFIG_KEY", "resolved-key")
         secrets.write_text("service_key: synthetic-reference-value\n")
     else:
-        config.write_text(
-            f'[{APP_NAME}]\nmodule = "hello"\nclass = "HelloWorld"\n'
-            'credential = "!secret service_key"\n[sibling]\ncredential = "!secret service_key"\n'
-        )
+        config.write_text(f'[{APP_NAME}]\nmodule = "hello"\nclass = "HelloWorld"\ncredential = "!secret service_key"\n[sibling]\ncredential = "!secret service_key"\n')
         secrets.write_text('service_key = "synthetic-reference-value"\n')
 
     loaded = read_config_file(config)
@@ -506,7 +503,13 @@ async def test_manual_start_does_not_initialize_with_stopped_dependency(
 
         monkeypatch.setattr(apps, "_start_configured_app", track_attempt)
         await call_app_service(ad, "start", APP_NAME)
-        await asyncio.wait_for(attempts[APP_NAME].wait(), timeout=1)
+        operation = apps.lifecycle_operations[-1]
+        for _ in range(100):
+            if operation.status not in {"pending", "running"}:
+                break
+            await asyncio.sleep(0.01)
+        assert operation.status == "conflict"
+        assert not attempts[APP_NAME].is_set()
         assert APP_NAME not in apps.objects
 
         await call_app_service(ad, "start", DEPENDENCY)
@@ -573,11 +576,7 @@ async def test_manual_start_hook_can_wait_for_another_app_initialized(
 
         async def watch_initialized(namespace, event):
             await original_process_event(namespace, event)
-            if (
-                namespace == "admin"
-                and event.get("event_type") == "app_initialized"
-                and event.get("data", {}).get("app") == CREATED_APP
-            ):
+            if namespace == "admin" and event.get("event_type") == "app_initialized" and event.get("data", {}).get("app") == CREATED_APP:
                 initialized.set()
 
         monkeypatch.setattr(ad.events, "process_event", watch_initialized)
@@ -769,8 +768,8 @@ async def test_stop_cancels_start_waiting_for_scanner_lock(
         original_stop = apps.stop_app
         stopped = asyncio.Event()
 
-        async def track_stop(app_name: str, *, delete: bool = False) -> bool:
-            result = await original_stop(app_name, delete=delete)
+        async def track_stop(app_name: str, **kwargs) -> bool:
+            result = await original_stop(app_name, **kwargs)
             stopped.set()
             return result
 
