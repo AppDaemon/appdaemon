@@ -445,7 +445,7 @@ async def test_sync_log_callback_cleanup_error_resets_context_and_completes_queu
             "kwargs": {},
             "event": "test",
             "data": {},
-            LOG_EVENT_CONTEXT_KEY: True,
+            LOG_EVENT_CONTEXT_KEY: (stdlib_logging.DEBUG, stdlib_logging.DEBUG),
         }
     )
     worker.get_q = lambda _: work
@@ -456,7 +456,7 @@ async def test_sync_log_callback_cleanup_error_resets_context_and_completes_queu
         except RuntimeError as exc:
             return str(exc), log_event_processing.get()
 
-    assert await asyncio.to_thread(run_worker) == ("completion failed", False)
+    assert await asyncio.to_thread(run_worker) == ("completion failed", None)
     assert work.unfinished_tasks == 0
 
 
@@ -562,7 +562,7 @@ async def test_user_constraint_logs_are_not_suppressed(asynchronous):
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
             ad.executor = executor
-            token = log_event_processing.set(True)
+            token = log_event_processing.set((stdlib_logging.INFO, stdlib_logging.INFO))
             try:
                 assert await worker.check_constraint("test_constraint", "value", app)
             finally:

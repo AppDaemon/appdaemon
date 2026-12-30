@@ -44,6 +44,7 @@ from .models.internal.app_management import (
 from .models.internal.file_check import FileCheck
 from .utils.file import read_config_file, recursive_get_files, write_config_file
 from .utils.functools import format_exception, warning_decorator
+from .utils.log_context import log_event_processing
 from .utils.misc import deep_compare, rreplace
 from .utils.threading import executor_decorator, run_in_executor
 
@@ -1052,12 +1053,15 @@ class AppManagement:
         if self.objects.get(app_name) is managed:
             await self.set_state(app_name, state=INITIALIZING)
         self.logger.info(f"Calling initialize() for {app_name}")
+        # Tasks started here keep this context, so don't inherit it from a log callback that starts the app
+        token = log_event_processing.set(None)
         try:
             if asyncio.iscoroutinefunction(init_func):
                 await init_func()
             else:
                 await run_in_executor(self, init_func)
         finally:
+            log_event_processing.reset(token)
             self.AD.utility.record_progress()
 
     def validate_app_dependencies(self, app_name: str, app_cfg: AppConfig) -> None:

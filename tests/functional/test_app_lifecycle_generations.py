@@ -14,12 +14,47 @@ from appdaemon.http import HTTP
 from appdaemon.models.config import AppConfig, MainConfig
 from appdaemon.models.config.http import HTTPConfig
 from appdaemon.models.internal.app_management import UpdateActions, UpdateMode
+from appdaemon.utils.log_context import log_event_processing
 from pydantic import HttpUrl
 
 from tests.conftest import ConfiguredAppDaemonFunc
 
 APP_NAME = "generation_lifecycle_app"
 OTHER_APP = "generation_lifecycle_other_app"
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_executor_preserves_log_context_and_generation(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with configured_appdaemon(
+        app_cfgs={APP_NAME: {"module": "hello", "class": "HelloWorld"}},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        managed = ad.app_management.objects[APP_NAME]
+        registered = []
+        add_future = ad.futures.add_future
+
+        def capture_future(app_name, future, objectid=None):
+            if app_name == APP_NAME:
+                registered.append((future, objectid))
+            return add_future(app_name, future, objectid)
+
+        monkeypatch.setattr(ad.futures, "add_future", capture_future)
+        levels = (logging.DEBUG, logging.DEBUG)
+        token = log_event_processing.set(levels)
+        try:
+            assert await managed.object.run_in_executor(log_event_processing.get) == levels
+        finally:
+            log_event_processing.reset(token)
+        assert registered[-1][1] == managed.id
+
+        await ad.app_management.restart_app(APP_NAME)
+        with pytest.raises(RuntimeError, match="no longer active"):
+            await managed.object.run_in_executor(log_event_processing.get)
 
 
 @pytest.mark.ci

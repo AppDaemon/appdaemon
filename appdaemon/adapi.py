@@ -25,6 +25,7 @@ from .models.config.app import AppConfig
 from .state import StateCallbackType
 from .types import TimeDeltaLike
 from .utils import parse
+from .utils.log_context import executor_context
 from .utils.state import ADWritebackType
 from .utils.str import format_seconds, format_timedelta
 from .utils.threading import sync_decorator
@@ -88,7 +89,7 @@ class ADAPI:
             self.dashboard_dir = self.AD.http.dashboard_dir
 
         self.namespace = "default"
-        self.logger = self._logging.get_child(self.name)
+        self.logger = self._logging.get_child(self.name, is_app=True)
         self.err = self._logging.get_error().getChild(self.name)
 
         if lvl := config_model.log_level:
@@ -3687,7 +3688,7 @@ class ADAPI:
 
         """
         objectid = self._ensure_active_generation()
-        preloaded_function = functools.partial(func, *args, **kwargs)
+        preloaded_function = functools.partial(executor_context().run, func, *args, **kwargs)
         future = self.AD.loop.run_in_executor(self.AD.executor, preloaded_function)
         self.AD.futures.add_future(self.name, future, objectid)
         return await future
@@ -3758,11 +3759,12 @@ class ADAPI:
             except Exception as e:
                 self.error(str(e), level="ERROR")
 
-        future = self.AD.executor.submit(func, *args, **kwargs)
+        context = executor_context()
+        future = self.AD.executor.submit(context.run, func, *args, **kwargs)
 
         if callback is not None:
             self.logger.debug("Adding add_done_callback for future %s for %s", future, self.name)
-            future.add_done_callback(callback_inner)
+            future.add_done_callback(functools.partial(context.run, callback_inner))
 
         self.AD.futures.add_future(self.name, future, objectid)
         return future

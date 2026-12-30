@@ -102,7 +102,7 @@ class ADBase:
         if self.AD.http is not None:
             self.dashboard_dir = self.AD.http.dashboard_dir
 
-        self.logger = self._logging.get_child(self.name)
+        self.logger = self._logging.get_child(self.name, is_app=True)
         self.err = self._logging.get_error().getChild(self.name)
         self.user_logs = {}
         if lvl := config_model.log_level:
