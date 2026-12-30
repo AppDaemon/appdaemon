@@ -98,7 +98,7 @@ class LoadingActions:
         candidates -= unavailable
         candidates -= set(self.init_set) - app_config.keys()
 
-        items = candidates | find_all_dependents(candidates, dm.app_deps.rev_graph)
+        items = candidates | find_all_dependents(candidates, dm.app_deps.dep_graph)
         items -= unavailable
 
         priorities = {app_name: app_cfg.priority for app_name in items if isinstance(app_cfg := app_config[app_name], AppConfig)}

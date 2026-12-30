@@ -1,4 +1,6 @@
 import asyncio
+import os
+import uuid
 from pathlib import Path
 from shutil import copyfile
 
@@ -42,6 +44,31 @@ def assert_app_running(ad, app_name: str, msg: str) -> None:
             return
         case _:
             pytest.fail(msg)
+
+
+async def start_coordinated(apps, app_name: str):
+    completed = asyncio.Event()
+
+    async def no_op() -> None:
+        pass
+
+    async def on_complete(_operation) -> None:
+        completed.set()
+
+    managed = apps.objects.get(app_name)
+    operation = await apps.submit_lifecycle_operation(
+        app_name,
+        "start",
+        managed.id if managed else None,
+        apps.app_config.root[app_name]._lifecycle_revision,
+        uuid.uuid4().hex,
+        impact_revision=apps.get_lifecycle_impact(app_name, "start")["impact_revision"],
+        before_execute=no_op,
+        on_accepted=no_op,
+        on_complete=on_complete,
+    )
+    await asyncio.wait_for(completed.wait(), timeout=2)
+    return operation
 
 
 @pytest.mark.ci
@@ -540,9 +567,17 @@ async def test_retained_namespace_recovers_prerequisite_without_seeding_stopped_
 
         ad.plugins.plugin_objs["unrelated"]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
-        assert_app_running(ad, ANOTHER_APP, "retained prerequisite should recover with its dependent")
-        assert_app_running(ad, APP_NAME, "dependent should recover after its prerequisite")
+        # Reconnection must not override an explicit stop, even for a prerequisite.
+        assert not ad.app_management.is_app_running(ANOTHER_APP)
+        assert not ad.app_management.is_app_running(APP_NAME)
+        assert ad.app_management.get_app_dependency_status(APP_NAME)["blocked_by"] == [
+            {"kind": "application", "name": ANOTHER_APP}
+        ]
         assert not ad.app_management.is_app_running(ORPHAN_APP), "standalone manual stop must persist through plugin reconnect"
+        assert (await start_coordinated(ad.app_management, ANOTHER_APP)).status == "succeeded"
+        assert_app_running(ad, ANOTHER_APP, "explicit start should restore the prerequisite")
+        assert_app_running(ad, APP_NAME, "dependent should recover after its prerequisite")
+        assert not ad.app_management.is_app_running(ORPHAN_APP)
 
         await ad.app_management.stop_app(ANOTHER_APP)
         ad.plugins.plugin_objs[OTHER_PLUGIN_NS] = plugin_entry(active=False)
@@ -559,9 +594,13 @@ async def test_retained_namespace_recovers_prerequisite_without_seeding_stopped_
 
         ad.plugins.plugin_objs["unrelated"]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
-        assert_app_running(ad, ANOTHER_APP, "retained prerequisite should start for its eligible dependent")
-        assert_app_running(ad, APP_NAME, "known dependent branch should recover after the final reconnect")
+        assert not ad.app_management.is_app_running(ANOTHER_APP)
+        assert not ad.app_management.is_app_running(APP_NAME)
         assert not ad.app_management.is_app_running(ORPHAN_APP), "standalone manual stop must persist"
+        assert (await start_coordinated(ad.app_management, ANOTHER_APP)).status == "succeeded"
+        assert_app_running(ad, ANOTHER_APP, "explicit start should restore the prerequisite")
+        assert_app_running(ad, APP_NAME, "known dependent branch should recover after its prerequisite")
+        assert not ad.app_management.is_app_running(ORPHAN_APP)
 
 
 @pytest.mark.ci
@@ -617,7 +656,14 @@ async def test_plugin_failure_preserves_retained_downstream_and_stops_its_depend
         ad.plugins.plugin_objs["unrelated"]["active"] = True
         await ad.app_management.check_app_updates(plugin_ns="unrelated", mode=UpdateMode.PLUGIN_RESTART)
         assert_app_running(ad, APP_NAME, "prerequisite should recover after the final plugin reconnects")
-        assert_app_running(ad, ANOTHER_APP, "retained app should recover as a prerequisite of the downstream app")
+        # A stopped intermediate app stays stopped; its dependent remains eligible.
+        assert not ad.app_management.is_app_running(ANOTHER_APP)
+        assert not ad.app_management.is_app_running(ORPHAN_APP)
+        assert ad.app_management.get_app_dependency_status(ORPHAN_APP)["blocked_by"] == [
+            {"kind": "application", "name": ANOTHER_APP}
+        ]
+        assert (await start_coordinated(ad.app_management, ANOTHER_APP)).status == "succeeded"
+        assert_app_running(ad, ANOTHER_APP, "explicit start should restore the intermediate app")
         assert_app_running(ad, ORPHAN_APP, "downstream app should recover after its prerequisites")
 
 
@@ -1289,8 +1335,62 @@ async def test_deferred_dependent_does_not_queue_indirect_prerequisite(
         monkeypatch.setattr(ad.app_management, "initialize_app", initialize_and_fail_other_plugin)
         await ad.app_management.check_app_updates(plugin_ns=PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
 
-        assert APP_NAME not in ad.app_management.deferred_app_starts, "standalone indirect prerequisite must not be queued"
-        assert ANOTHER_APP in ad.app_management.deferred_app_starts, "deferred dependent must remain queued"
+        assert APP_NAME not in ad.app_management.deferred_app_starts, "manual stop must not be queued"
+        # Dependency-blocked apps are tracked for coordinated restoration, not scanner retries.
+        assert ANOTHER_APP not in ad.app_management.deferred_app_starts
+        assert ad.app_management.dependency_stopped_by[ANOTHER_APP] == {APP_NAME}
+        assert not ad.app_management.is_app_running(APP_NAME)
+        assert not ad.app_management.is_app_running(ANOTHER_APP)
+        ad.plugins.plugin_objs[OTHER_PLUGIN_NS]["active"] = True
+        await ad.app_management.check_app_updates(plugin_ns=OTHER_PLUGIN_NS, mode=UpdateMode.PLUGIN_RESTART)
+        assert not ad.app_management.is_app_running(APP_NAME)
+        assert not ad.app_management.is_app_running(ANOTHER_APP)
+        assert (await start_coordinated(ad.app_management, APP_NAME)).status == "succeeded"
+        assert_app_running(ad, APP_NAME, "explicit start should restore the prerequisite")
+        assert_app_running(ad, ANOTHER_APP, "the blocked dependent should then recover")
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_new_app_blocked_by_manual_stop_recovers_after_explicit_start(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "plugin_guard_new_dependency.py"
+    copyfile(Path(__file__).parents[1] / "conf/apps/hello.py", source)
+    config = tmp_path / "apps.yaml"
+    prerequisite = {"module": source.stem, "class": "HelloWorld"}
+    definitions = {APP_NAME: prerequisite}
+    config.write_text(yaml.safe_dump(definitions))
+
+    async with configured_appdaemon(
+        app_cfgs={APP_NAME: {**prerequisite, "config_path": config}},
+        extra_ad_cfg={"app_dir": tmp_path},
+    ) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        assert await apps.stop_app(APP_NAME)
+        mtime = apps.config_filecheck.mtimes[config]
+        definitions[ANOTHER_APP] = {
+            "module": source.stem,
+            "class": "HelloWorld",
+            "dependencies": [APP_NAME],
+        }
+        definitions[ORPHAN_APP] = {**definitions[ANOTHER_APP], "disable": True}
+        config.write_text(yaml.safe_dump(definitions))
+        os.utime(config, (mtime + 1, mtime + 1))
+
+        await apps.check_app_updates()
+        assert not apps.is_app_running(APP_NAME)
+        assert not apps.is_app_running(ANOTHER_APP)
+        assert apps.get_app_dependency_status(ANOTHER_APP)["blocked_by"] == [
+            {"kind": "application", "name": APP_NAME}
+        ]
+        assert apps.get_lifecycle_impact(APP_NAME, "start")["to_restore"] == [ANOTHER_APP]
+        assert (await start_coordinated(apps, APP_NAME)).status == "succeeded"
+        assert_app_running(ad, ANOTHER_APP, "newly configured dependent should recover")
+        assert not apps.is_app_running(ORPHAN_APP)
 
 
 @pytest.mark.ci
@@ -1379,9 +1479,9 @@ async def test_manual_stop_during_interrupted_batch_cancels_deferred_dependents(
         original_start = ad.app_management.start_app
         start_finished = {app_b: asyncio.Event(), app_c: asyncio.Event()}
 
-        async def start_and_signal(app_name: str) -> None:
+        async def start_and_signal(app_name: str, *, expected_config_revision: str | None = None) -> None:
             try:
-                await original_start(app_name)
+                await original_start(app_name, expected_config_revision=expected_config_revision)
             finally:
                 if app_name in start_finished:
                     start_finished[app_name].set()

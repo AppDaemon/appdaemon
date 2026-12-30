@@ -2790,6 +2790,7 @@ class AppManagement:
             if expected_generations is not None and not self._scanner_generations_are_current(expected_generations, {app_name}):
                 return False
             managed = self.objects.get(app_name)
+            was_running = isinstance(managed, ManagedObject) and managed.type == "app" and managed.running
             if isinstance(managed, ManagedObject) and managed.manually_stopped and app_name in update_actions.apps.init_set:
                 update_actions.apps.init.discard(app_name)
                 update_actions.apps.reload.discard(app_name)
@@ -2797,6 +2798,14 @@ class AppManagement:
                 self.deferred_app_starts.discard(app_name)
             successfully_stopped = await self.stop_app(app_name, delete=True)
             if successfully_stopped:
+                if was_running and self.manually_stopped_apps:
+                    reverse = reverse_graph(self._runtime_app_dependency_graph())
+                    blockers = {
+                        name for name in self.manually_stopped_apps
+                        if app_name in find_all_dependents({name}, reverse)
+                    }
+                    if blockers:
+                        self.dependency_stopped_by.setdefault(app_name, set()).update(blockers)
                 if expected_generations is not None:
                     if isinstance(current := self.objects.get(app_name), ManagedObject) and current.type == "app":
                         return False
@@ -2886,6 +2895,13 @@ class AppManagement:
         indirect_starts = set(start_order) - update_actions.apps.init_set
         self._filter_running_apps(indirect_starts, start_order)
         requested_apps = update_actions.apps.init_set - self.running_apps
+        if manually_stopped_apps:
+            reverse = reverse_graph(self._runtime_app_dependency_graph())
+            for prerequisite in manually_stopped_apps:
+                blocked = find_all_dependents({prerequisite}, reverse) & requested_apps & enabled_apps
+                blocked -= manually_stopped_apps | update_actions.apps.failed
+                for app_name in blocked:
+                    self.dependency_stopped_by.setdefault(app_name, set()).add(prerequisite)
         self.deferred_app_starts.update(name for name in requested_apps - set(start_order) if name in enabled_apps and name not in update_actions.apps.failed and name not in manual_stop_blocked)
         self.deferred_app_starts.difference_update(start_order)
 

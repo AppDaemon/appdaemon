@@ -25,6 +25,8 @@ def make_management(config):
     management.add_entity = AsyncMock()
     management.set_state = AsyncMock()
     management.cancelled_app_start_seeds = set()
+    management.manually_stopped_apps = set()
+    management.dependency_stopped_by = {}
     management.stale_namespace_apps = set()
     management.deferred_app_starts = set()
     management.last_app_namespaces = {}
