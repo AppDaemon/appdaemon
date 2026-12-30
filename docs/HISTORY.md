@@ -12,6 +12,7 @@
 - Streamlined annoying thread count messages
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
+- Fix endless logging loop at the `DEBUG` log level #2754
 
 **Breaking Changes**
 

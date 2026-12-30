@@ -649,9 +649,9 @@ class Threading:
         unconstrained = True
         if hasattr(app, "constraints") and key in app.constraints:
             method = getattr(app, key)
-            if log_event_processing.get() and not inspect.iscoroutinefunction(method):
+            if (levels := log_event_processing.get()) and not inspect.iscoroutinefunction(method):
                 def call_constraint():
-                    token = log_event_processing.set(True)
+                    token = log_event_processing.set(levels)
                     app_token = log_event_app.set(app.name)
                     try:
                         return method(value)
@@ -897,8 +897,8 @@ class Threading:
         # Callback level constraints
         #
         myargs = ad_deepcopy(args)
-        if log_event_processing.get():
-            myargs[LOG_EVENT_CONTEXT_KEY] = True
+        if levels := log_event_processing.get():
+            myargs[LOG_EVENT_CONTEXT_KEY] = levels
         if "kwargs" in myargs:
             for arg in myargs["kwargs"].keys():
                 constrained = await self.check_constraint(
@@ -1055,7 +1055,7 @@ class Threading:
                     return
 
             app = self.AD.app_management.get_app_instance(name, objectid)
-            log_token = log_event_processing.set(bool(args.get(LOG_EVENT_CONTEXT_KEY)))
+            log_token = log_event_processing.set(args.get(LOG_EVENT_CONTEXT_KEY))
             if app is not None:
                 try:
                     pos_args = tuple()

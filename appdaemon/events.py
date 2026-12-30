@@ -4,7 +4,7 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from logging import Logger
+from logging import CRITICAL, Logger
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .plugin_management import PluginBase
@@ -222,7 +222,7 @@ class Events:
 
         token = None
         if isinstance(data, dict) and data.get("event_type") == "__AD_LOG_EVENT":
-            token = log_event_processing.set(True)
+            token = log_event_processing.set(log_event_processing.get() or (CRITICAL, CRITICAL))
         try:
             # if data["event_type"] == "__AD_ENTITY_REMOVED":
             #    print("process event")
