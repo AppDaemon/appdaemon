@@ -4,6 +4,8 @@
 
 **Features**
 
+- Log a warning when a YAML file contains duplicate keys, such as two apps with the same name #1899
+
 **Fixes**
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
