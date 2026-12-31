@@ -24,6 +24,8 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
 @asynccontextmanager
 async def stream_client(password):
     ad = MagicMock()
+    ad.stopping = False
+    ad.run_in_executor = AsyncMock(side_effect=asyncio.to_thread)
     ad.http.password = password
     ad.auth = AuthManager(ad)
     ad.auth.configure_legacy(password, 4)
@@ -173,6 +175,7 @@ async def test_stream_debug_logs_never_include_credentials(caplog):
 
 async def test_stream_cookie_fallback_context_and_reconnection():
     ad = MagicMock()
+    ad.run_in_executor = AsyncMock(side_effect=asyncio.to_thread)
     ad.auth = AuthManager(ad)
     ad.auth.configure_legacy("secret", 4)
     ad.events.process_event = AsyncMock()
@@ -243,6 +246,7 @@ async def test_unexpected_hello_error_does_not_expose_credentials(caplog):
 
 async def test_stream_does_not_accept_managed_credentials(tmp_path):
     ad = MagicMock()
+    ad.run_in_executor = AsyncMock(side_effect=asyncio.to_thread)
     ad.storage = Storage(tmp_path)
     await ad.storage.initialize()
     ad.auth = AuthManager(ad)

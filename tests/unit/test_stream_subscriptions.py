@@ -15,6 +15,8 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
 @asynccontextmanager
 async def stream_server():
     ad = MagicMock()
+    ad.stopping = False
+    ad.create_task.side_effect = lambda coroutine, **kwargs: asyncio.create_task(coroutine, name=kwargs.get("name"))
     ad.http.password = None
     ad.auth = AuthManager(ad)
     ad.events.process_event = AsyncMock()

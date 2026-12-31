@@ -542,7 +542,7 @@ class HTTP:
 
     @web.middleware
     async def runtime_admission(self, request: web.Request, handler) -> web.StreamResponse:
-        if self.AD.stopping:
+        if self.AD.stopping and request.path not in {"/livez", "/readyz"}:
             raise web.HTTPServiceUnavailable(text="AppDaemon is shutting down")
         return await handler(request)
 

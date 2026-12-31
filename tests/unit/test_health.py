@@ -77,6 +77,7 @@ def _make_ad(
 
 
 def _make_http(ad: MagicMock, password: str | None = None) -> HTTP:
+    ad.run_in_executor = AsyncMock(side_effect=asyncio.to_thread)
     ad.auth = AuthManager(ad)
     http_cfg = {"url": "http://127.0.0.1:5050"} | ({"password": password} if password else {})
     ad_cfg = {"latitude": 0, "longitude": 0, "elevation": 0, "time_zone": "UTC", "config_dir": ".", "config_file": "appdaemon.yaml"}
@@ -104,6 +105,18 @@ async def _get(http: HTTP, path: str, **kwargs) -> tuple[int, dict, str]:
 async def _health(http: HTTP, path: str, **kwargs) -> tuple[int, dict]:
     status, _, text = await _get(http, path, **kwargs)
     return status, json.loads(text)
+
+
+async def test_retirement_preserves_health_responses_and_rejects_runtime_requests():
+    ad = _make_ad()
+    ad.stopping = True
+    http = _make_http(ad)
+    live_status, live = await _health(http, "/livez")
+    ready_status, ready = await _health(http, "/readyz")
+    status, _, text = await _get(http, "/api/appdaemon/state")
+    assert live_status == 200 and live["status"] == "pass"
+    assert ready_status == 503 and ready["status"] == "fail"
+    assert status == 503 and text == "AppDaemon is shutting down"
 
 
 def _cookie(password: str, rounds: int = 4) -> str:

@@ -110,6 +110,7 @@ async def test_mqtt_reconnect_notifies_app_management(monkeypatch, force_start):
     plugin = object.__new__(MqttPlugin)
     plugin.AD = MagicMock()
     plugin.AD.loop = asyncio.get_running_loop()
+    plugin.AD.create_task.side_effect = lambda coroutine, **kwargs: plugin.AD.loop.create_task(coroutine, name=kwargs.get("name"))
     plugin.AD.stopping = False
     plugin.name = "mqtt"
     plugin.config = SimpleNamespace(

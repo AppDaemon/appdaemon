@@ -133,6 +133,7 @@ def test_default_output_is_unchanged_text(make_logging: MakeLogging, capsys: pyt
 
 def test_log_subscription_receives_json_line() -> None:
     ad = MagicMock()
+    ad.stopping = False
     handler = LogSubscriptionHandler(ad, "main_log")
     handler.setFormatter(JSONFormatter(now=datetime.now))
     record = logging.LogRecord("AppDaemon.my_app", logging.INFO, __file__, 1, "hello %s", ("world",), None)

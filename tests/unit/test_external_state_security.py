@@ -159,6 +159,7 @@ async def test_rest_state_endpoints_redact_arguments(tmp_path):
     http = HTTP.__new__(HTTP)
     http.AD = SimpleNamespace(
         state=state,
+        run_in_executor=AsyncMock(side_effect=asyncio.to_thread),
         apps_enabled=True,
         app_management=SimpleNamespace(
             app_config=SimpleNamespace(root={"fixture": cfg}),

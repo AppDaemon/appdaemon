@@ -26,6 +26,7 @@ def make_state():
     state.app_added_namespaces = set()
     state.AD = MagicMock()
     state.AD.loop = asyncio.get_running_loop()
+    state.AD.create_task.side_effect = lambda coroutine, **kwargs: state.AD.loop.create_task(coroutine, name=kwargs.get("name"))
     state.AD.config.namespaces = {}
     state.AD.events.process_event = AsyncMock()
     state.AD.sched.get_now = AsyncMock(return_value=datetime.now(UTC))

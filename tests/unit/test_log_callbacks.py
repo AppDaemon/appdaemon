@@ -24,6 +24,8 @@ pytestmark = [
 def _make_logging() -> Logging:
     logging = object.__new__(Logging)
     logging.AD = MagicMock()
+    logging.AD.stopping = False
+    logging.AD.create_task.side_effect = lambda coroutine, **kwargs: asyncio.create_task(coroutine, name=kwargs.get("name"))
     logging.AD.callbacks = SimpleNamespace(callbacks={}, callbacks_lock=asyncio.Lock())
     logging.AD.threading.determine_thread.return_value = (True, 0)
     logging.AD.threading.dispatch_worker = AsyncMock(return_value=False)
@@ -101,7 +103,9 @@ def test_log_subscription_handler_accepts_debug_records():
     }
     logging.AD.module_debug.root = {}
 
-    logging.register_ad(logging.AD)
+    ad = logging.AD
+    logging.AD = None
+    logging.register_ad(ad)
 
     subscription_handler = logger.addHandler.call_args.args[0]
     assert subscription_handler.level == stdlib_logging.NOTSET
@@ -120,6 +124,8 @@ async def test_processing_log_event_does_not_enqueue_recursive_events():
     )
     ad = SimpleNamespace(
         stopping=False,
+        require_runtime_work=lambda: None,
+        create_task=asyncio.create_task,
         callbacks=callbacks,
         logging=logs,
         sched=None,
@@ -157,6 +163,7 @@ async def test_processing_log_event_does_not_enqueue_recursive_events():
 
 def test_handler_formatting_failure_does_not_recurse_or_leak_context():
     ad = MagicMock()
+    ad.stopping = False
     logger = stdlib_logging.getLogger(f"test.formatfailure.{uuid4().hex}")
     logger.setLevel(stdlib_logging.DEBUG)
     logger.propagate = False
@@ -192,6 +199,8 @@ async def test_log_stream_delivery_does_not_reenqueue_internal_diagnostics():
     )
     ad = SimpleNamespace(
         stopping=False,
+        require_runtime_work=lambda: None,
+        create_task=asyncio.create_task,
         callbacks=SimpleNamespace(callbacks={}, callbacks_lock=asyncio.Lock()),
         logging=logs,
         sched=None,
@@ -231,6 +240,7 @@ async def test_log_stream_delivery_does_not_reenqueue_internal_diagnostics():
 @pytest.mark.asyncio
 async def test_other_tasks_can_log_while_a_log_event_is_being_processed():
     ad = MagicMock()
+    ad.stopping = False
     ad.sched = None
     ad.http = None
     ad.apps_enabled = False
@@ -463,6 +473,7 @@ async def test_sync_log_callback_cleanup_error_resets_context_and_completes_queu
 @pytest.mark.asyncio
 async def test_user_event_filter_logs_are_not_suppressed():
     ad = MagicMock()
+    ad.stopping = False
     ad.sched = None
     ad.http = None
     ad.apps_enabled = True
@@ -525,6 +536,7 @@ async def test_user_event_filter_logs_are_not_suppressed():
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_user_constraint_logs_are_not_suppressed(asynchronous):
     ad = MagicMock()
+    ad.stopping = False
     ad.loop = asyncio.get_running_loop()
     ad.thread_async = MagicMock()
     logger = stdlib_logging.getLogger(f"test.constraint.{uuid4().hex}.test_app")

@@ -196,6 +196,7 @@ async def test_set_state_does_not_cache_home_assistant_state_metadata():
 def make_hass_state_context(existing):
     ad = MagicMock()
     ad.loop = asyncio.get_running_loop()
+    ad.create_task.side_effect = lambda coroutine, **kwargs: ad.loop.create_task(coroutine, name=kwargs.get("name"))
     ad.main_thread_id = threading.get_ident()
     ad.tz = UTC
     ad.config.internal_function_timeout = 5

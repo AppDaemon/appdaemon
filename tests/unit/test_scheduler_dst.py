@@ -42,6 +42,7 @@ def _make_scheduler_and_api(tz_name: str, now_local: datetime) -> tuple[Schedule
     ad.http = None
     ad.main_thread_id = threading.current_thread().ident
     ad.loop = asyncio.get_running_loop()
+    ad.create_task.side_effect = lambda coroutine, **kwargs: ad.loop.create_task(coroutine, name=kwargs.get("name"))
     ad.executor = None
     ad.logging = MagicMock()
     ad.logging.get_child.return_value = MagicMock()

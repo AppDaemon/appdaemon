@@ -134,6 +134,7 @@ def test_no_prefix_by_default(make_logging: MakeLogging, capsys: pytest.CaptureF
 def test_log_subscriptions_are_not_prefixed(make_logging: MakeLogging) -> None:
     logs = make_logging({"main_log": {"filename": "STDOUT", "level_prefix": "syslog"}})
     ad = MagicMock()
+    ad.stopping = False
     handler = LogSubscriptionHandler(ad, "main_log")
     handler.setFormatter(logs.config["main_log"]["formatter"])
 
