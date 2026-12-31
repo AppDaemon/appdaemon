@@ -432,8 +432,6 @@ class ADMain:
     def stop(self):
         """Stop AppDaemon and stop the event loop afterwards."""
         if hasattr(self, "supervisor"):
-            if self.supervisor.active is not None:
-                self.supervisor.active.stop_time = perf_counter()
             self.supervisor.request_stop()
             return
         if getattr(self, "_stop_requested", False):
@@ -441,7 +439,6 @@ class ADMain:
             return
         self._stop_requested = True
 
-        self.AD.stop_time = perf_counter()
         task = self.loop.create_task(self.AD.stop())
 
         def finished(done):

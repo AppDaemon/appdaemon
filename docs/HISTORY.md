@@ -37,6 +37,10 @@
 
 - Emit the startup banner and Python version before configuration diagnostics,
   including on runtime reload, and explicitly announce safe completed shutdown.
+- Measure shutdown duration from the first runtime retirement request, including
+  supervisor-driven shutdown, without resetting it on duplicate requests.
+- Keep the global-variable lock local to its runtime while preserving
+  synchronization between applications in the same runtime.
 - Keep service registrations, locks and application-service ownership local to
   each runtime. Runtime reload no longer dispatches HASS services through a
   retired, disconnected plugin instance.

@@ -69,6 +69,7 @@ def test_four_controlled_runtime_cycles_preserve_pid_resources_and_data(tmp_path
     assert result["outcome"] == "controlled_feasibility_pass"
     cycles = result["cycles"]
     assert len(cycles) == 4
+    assert result["process_callbacks_after_teardown"] == 0
     assert len({cycle["runtime_id"] for cycle in cycles}) == 4
     assert len({cycle["generation"] for cycle in cycles}) == 4
     assert len({cycle["plugin_generation"] for cycle in cycles}) == 4

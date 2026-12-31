@@ -7,6 +7,7 @@ from contextvars import ContextVar, copy_context
 from functools import partial
 from pathlib import Path
 from threading import RLock
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Literal, TypeVar
 
 from .admin_loop import AdminLoop
@@ -114,7 +115,7 @@ class AppDaemon:
     http: "HTTP | None" = None
     runtime_supervisor: "RuntimeSupervisor | None" = None
     _runtime_generation: str | None = None
-    global_lock: RLock = RLock()
+    global_lock: RLock
 
     @property
     def runtime_generation(self) -> str | None:
@@ -176,6 +177,7 @@ class AppDaemon:
         self.housekeeping = Housekeeping(self.logging.get_child("housekeeping"))
         self.housekeeping.register("sessions", self.auth.cleanup_expired_sessions)
 
+        self.global_lock = RLock()
         self.global_vars: Any = {}
         self.main_thread_id = threading.current_thread().ident
 
@@ -483,6 +485,7 @@ class AppDaemon:
         if asyncio.current_task() in self._runtime_tasks:
             raise RuntimeShutdownError("A runtime-owned task cannot await its own retirement")
         if self._shutdown_task is None:
+            self.stop_time = perf_counter()
             self.stopping = True
             self.shutdown_state = "stopping"
             self._shutdown_task = self.loop.create_task(self._retire_runtime(), name="runtime shutdown")

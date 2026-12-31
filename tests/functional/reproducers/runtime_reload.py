@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -669,6 +670,9 @@ def run(mode, directory, output, *, admin_package=None):
     faulthandler.dump_traceback_later(8)
     process = ADMain(cli_args(directory))
     with process, patch("appdaemon.extensions.importlib.metadata.entry_points", return_value=[entry_point]):
+        process_callbacks_at_start = len(process._cleanup_stack._exit_callbacks)
+        process_logging = process.logging
+        process_log_handlers = tuple(process.logging.get_logger().handlers)
         loop = process.loop
         loop.run_until_complete(provision(directory))
         loop.run_until_complete(asyncio.to_thread(lambda: None))
@@ -688,7 +692,7 @@ def run(mode, directory, output, *, admin_package=None):
             target = "appdaemon.appdaemon.ExtensionManager" if mode == "partial-construction" else "appdaemon.storage.Storage.initialize"
             with patch(target, side_effect=StorageError("controlled partial startup failure")):
                 try:
-                    with runtime.run_context(loop):
+                    with runtime._cleanup_stack, runtime.run_context(loop):
                         raise AssertionError("The partial startup fixture unexpectedly initialized")
                 except (StorageError, RuntimeShutdownError):
                     ad = runtime.AD
@@ -710,7 +714,7 @@ def run(mode, directory, output, *, admin_package=None):
             runtime = process if mode == "baseline" else ADMain(cli_args(directory))
             process_callbacks = len(runtime._cleanup_stack._exit_callbacks)
             runtime.loop = loop
-            with runtime.run_context(loop):
+            with (runtime._cleanup_stack if runtime is not process else nullcontext()), runtime.run_context(loop):
                 ad = runtime.AD
                 assert all(ad is not retired for retired in runtime_instances)
                 runtime_instances.append(ad)
@@ -859,6 +863,9 @@ def run(mode, directory, output, *, admin_package=None):
                 assert row["barrier"]["fds"] == baseline_fds, row
                 assert sys.path == paths
                 assert not runtime._cleanup_stack._exit_callbacks
+                assert len(process._cleanup_stack._exit_callbacks) == process_callbacks_at_start
+                assert runtime.logging is process_logging
+                assert tuple(process.logging.get_logger().handlers) == process_log_handlers
             else:
                 result["outcome"] = "safe_shutdown" if mode != "invalid-config" else "preflight_rejected"
                 break
@@ -875,6 +882,9 @@ def run(mode, directory, output, *, admin_package=None):
             result["outcome"] = "controlled_feasibility_pass"
         publish("completed")
         loop.run_until_complete(loop.shutdown_default_executor())
+    assert not process._cleanup_stack._exit_callbacks
+    result["process_callbacks_after_teardown"] = len(process._cleanup_stack._exit_callbacks)
+    output.write_text(json.dumps(result, indent=2))
     faulthandler.cancel_dump_traceback_later()
 
 
