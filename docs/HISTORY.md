@@ -27,6 +27,11 @@
   identities, impact confirmation and bounded operation outcomes.
 - Added declared and generation-scoped observed plugin/application relationships,
   and generation-owned MQTT subscriptions with shared-topic cleanup.
+- Added administrator-only in-process runtime reload through a process-owned
+  supervisor, with fresh runtime generations, bounded safe retirement,
+  configuration preflight and one safely gated known-good recovery attempt.
+- Added a bounded durable reload-operation journal and negotiated stream status
+  reconciliation after reconnect, without automatically replaying requests.
 
 **Fixes**
 
@@ -63,6 +68,10 @@
   fresh Python object. Instance variables are not carried across an app restart;
   persist values that must survive by using AppDaemon state or another durable
   store.
+- Reload AppDaemon reinitializes apps, plugins and extensions without restarting
+  Python. A replacement starts only after safe retirement; uncooperative code
+  can require operator recovery. Reload is not a package upgrade or configuration
+  editing mechanism, and a restored connection alone does not imply success.
 
 ## 4.6.0 - Fix Issues Backlog (2026-12-20)
 
