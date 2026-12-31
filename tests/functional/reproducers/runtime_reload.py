@@ -26,6 +26,7 @@ from appdaemon.logging import LogSubscriptionHandler
 from appdaemon.models.config.yaml import MainConfig
 from appdaemon.runtime import RuntimeShutdownError
 from appdaemon.storage import Storage, StorageError, StorageShutdownError
+from appdaemon.utils.str import str_to_dt
 from pydantic import ValidationError
 from sqlalchemy import text
 
@@ -537,6 +538,16 @@ async def exercise(ad, state, port, previous):
     return root, plugin
 
 
+def fd_targets():
+    targets = {}
+    for descriptor in Path("/proc/self/fd").iterdir():
+        try:
+            targets[descriptor.name] = os.readlink(descriptor)
+        except FileNotFoundError:
+            continue
+    return targets
+
+
 def run(mode, directory, output, *, admin_package=None):
     if mode.startswith("supervisor-"):
         return run_supervisor(mode, directory, output, admin_package=admin_package)
@@ -555,9 +566,12 @@ def run(mode, directory, output, *, admin_package=None):
         loop = process.loop
         loop.run_until_complete(provision(directory))
         loop.run_until_complete(asyncio.to_thread(lambda: None))
+        # The process-cached parser lazily loads ctypes, which retains an executable FD on Python 3.14.
+        str_to_dt("2026-01-01T00:00:00Z")
         baseline_threads = set(threading.enumerate())
         baseline_tasks = asyncio.all_tasks(loop)
         baseline_fds = len(list(Path("/proc/self/fd").iterdir()))
+        baseline_fd_targets = fd_targets()
         state, previous = {}, None
         runtime_instances = []
         sentinel = loop.create_task(asyncio.Event().wait(), name="process sentinel")
@@ -732,6 +746,8 @@ def run(mode, directory, output, *, admin_package=None):
                     ), live
             row["barrier"] = snapshot(ad, baseline_tasks, baseline_threads)
             row["baseline_fds"] = baseline_fds
+            row["baseline_fd_targets"] = baseline_fd_targets
+            row["barrier_fd_targets"] = fd_targets()
             if mode == "controlled":
                 assert row["barrier"]["handlers"] == 0
                 assert row["barrier"]["fds"] == baseline_fds, row
