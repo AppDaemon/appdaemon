@@ -1,5 +1,9 @@
 import logging
 import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +12,25 @@ import yaml
 from .snapshot import read_bytes
 
 logger = logging.getLogger("AppDaemon._utility.file.yaml")
+
+
+@dataclass
+class YamlSecretContext:
+    main_file: Path
+    _secrets: dict[str, Any] | None = field(default=None, repr=False)
+    _main_loaded: bool = field(default=False, repr=False)
+
+
+_secret_context: ContextVar[YamlSecretContext | None] = ContextVar("yaml_secret_context", default=None)
+
+
+@contextmanager
+def yaml_secret_context(context: YamlSecretContext | None) -> Generator[None]:
+    token = _secret_context.set(context)
+    try:
+        yield
+    finally:
+        _secret_context.reset(token)
 
 
 class _YamlReference(str):
@@ -94,16 +117,16 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     #
     # Read Secrets
     #
-    secrets = None
+    context = _secret_context.get()
+    secrets = context._secrets if context is not None else None
     try:
         if secrets_file.exists():
             secrets = yaml.safe_load(read_bytes(secrets_file).decode("utf-8"))
-    except Exception:
-        print(
-            "ERROR",
-            f"Error loading secrets file: {secrets_file}",
-        )
-        return None
+            if secrets is not None and not isinstance(secrets, dict):
+                raise ValueError("Secrets file must contain a mapping")
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        logger.error("Failed to load secrets file (%s)", type(error).__name__)
+        raise ValueError("Unable to load secrets file") from None
 
     #
     # Read config file again, this time with secrets
@@ -117,7 +140,11 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
         return secrets[node.value]
 
     ConfigLoader.add_constructor("!secret", secret_yaml)
-    return yaml.load(data, Loader=ConfigLoader)
+    config = yaml.load(data, Loader=ConfigLoader)
+    if context is not None and not context._main_loaded and file.resolve() == context.main_file.resolve():
+        context._secrets = secrets
+        context._main_loaded = True
+    return config
 
 
 def _dummy_secret(loader, node):

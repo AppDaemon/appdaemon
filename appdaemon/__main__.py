@@ -33,6 +33,7 @@ from .logging import Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
 from .utils.file.snapshot import capture_sources, sources_changed
+from .utils.file.yaml import YamlSecretContext, yaml_secret_context
 from .utils.misc import deprecation_warnings
 from .utils.str import format_timedelta
 from .version import __version__, __version_comments__
@@ -214,7 +215,9 @@ def parse_config(args: argparse.Namespace, *, fatal: bool = True) -> MainConfig:
         err_logger.error(f"Error accessing configuration: {e}")
         sys.exit(1)
 
-    config = read_config_file(config_file)
+    context = YamlSecretContext(config_file)
+    with yaml_secret_context(context):
+        config = read_config_file(config_file)
     assert isinstance(config, dict), "Configuration file must be a dictionary"
 
     # Only process sections that actually have None values
@@ -257,6 +260,7 @@ def parse_config(args: argparse.Namespace, *, fatal: bool = True) -> MainConfig:
         hadashboard["profile_dashboard"] = args.profiledash
 
     model = MainConfig.model_validate(config)
+    model.appdaemon._yaml_secret_context = context
 
     if ad_kwargs["loglevel"] == "DEBUG":
         # need to dump as python types or serializing the timezone object will fail
@@ -301,10 +305,11 @@ class ADMain:
             deprecation_warnings(self.model.appdaemon, self.logger)
 
             # Create the dependency manager here so that all the initial file reading happens in here
-            self.dep_manager = DependencyManager.from_app_directory(
-                self.model.appdaemon.app_dir,
-                exclude=self.model.appdaemon.exclude_dirs,
-            )
+            with yaml_secret_context(self.model.appdaemon._yaml_secret_context):
+                self.dep_manager = DependencyManager.from_app_directory(
+                    self.model.appdaemon.app_dir,
+                    exclude=self.model.appdaemon.exclude_dirs,
+                )
 
         except Exception as e:
             # err_logger.exception(e)
@@ -543,9 +548,10 @@ class ADMain:
         self.AD.admin_loop.configure_legacy(model.admin, model.old_admin)
         await self.AD.initialize()
         if self.AD.apps_enabled:
-            self.dep_manager = self.dep_manager if first_runtime else DependencyManager.from_app_directory(
-                model.appdaemon.app_dir, exclude=model.appdaemon.exclude_dirs,
-            )
+            with yaml_secret_context(model.appdaemon._yaml_secret_context):
+                self.dep_manager = self.dep_manager if first_runtime else DependencyManager.from_app_directory(
+                    model.appdaemon.app_dir, exclude=model.appdaemon.exclude_dirs,
+                )
             self.AD.app_management.dependency_manager = self.dep_manager
         self.AD.require_runtime_work()
         self.loop.set_exception_handler(functools.partial(ade.exception_handler, self.AD))

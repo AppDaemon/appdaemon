@@ -44,6 +44,7 @@ from .models.internal.app_management import (
 from .models.internal.file_check import FileCheck
 from .runtime_dependencies import RuntimeDependencyObserver
 from .utils.file import read_config_file, recursive_get_files, write_config_file
+from .utils.file.yaml import yaml_secret_context
 from .utils.functools import format_exception, warning_decorator
 from .utils.log_context import log_event_processing
 from .utils.misc import deep_compare, rreplace
@@ -2236,7 +2237,8 @@ class AppManagement:
         This function is primarily used by the create/edit/remove app methods that write yaml files.
         """
         assert threading.current_thread().name.startswith("ThreadPool")
-        raw_cfg = read_config_file(file, app_config=True)
+        with yaml_secret_context(self.AD.config._yaml_secret_context):
+            raw_cfg = read_config_file(file, app_config=True)
         config_model = AllAppConfig.model_validate(raw_cfg)
         return config_model
 

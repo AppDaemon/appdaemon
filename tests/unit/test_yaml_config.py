@@ -1,11 +1,117 @@
 import builtins
 import json
+import traceback
 from pathlib import Path
 
 import pytest
+from appdaemon.exceptions import ConfigReadFailure
+from appdaemon.models.config.yaml import MainConfig
 from appdaemon.utils.file import read_config_file
 from appdaemon.utils.file import yaml as yaml_file
-from appdaemon.utils.file.yaml import read_yaml_config
+from appdaemon.utils.file.yaml import read_yaml_config, yaml_secret_context
+
+pytestmark = [pytest.mark.unit, pytest.mark.ci]
+
+
+@pytest.fixture
+def inherited_yaml(tmp_path):
+    main = tmp_path / "appdaemon.yaml"
+    main.write_text("appdaemon: {latitude: 0, longitude: 0, elevation: 0, time_zone: UTC}\n")
+    (tmp_path / "secrets.yaml").write_text("shared: synthetic-main-secret\nmain_only: synthetic-main-only\n")
+    nested = tmp_path / "apps/nested"
+    nested.mkdir(parents=True)
+    app = nested / "apps.yaml"
+    app.write_text("app: {module: fixture, class: Fixture, credential: !secret shared}\n")
+    return main, app
+
+
+@pytest.mark.parametrize("selection", ["main", "main_explicit", "local", "explicit", "missing_explicit"])
+def test_nested_yaml_inherits_main_secrets_with_existing_file_precedence(inherited_yaml, selection):
+    main, app = inherited_yaml
+    expected = "synthetic-main-secret"
+    if selection == "main_explicit":
+        explicit = main.with_name("main-explicit.yaml")
+        explicit.write_text("shared: synthetic-main-explicit\n")
+        main.write_text(f"secrets: {explicit}\n" + main.read_text())
+        expected = "synthetic-main-explicit"
+    elif selection in {"local", "explicit", "missing_explicit"}:
+        app.with_name("secrets.yaml").write_text("shared: synthetic-local-secret\n")
+        expected = "synthetic-local-secret"
+        if selection in {"explicit", "missing_explicit"}:
+            explicit = app.with_name("explicit.yaml")
+            if selection == "explicit":
+                explicit.write_text("shared: synthetic-explicit-secret\n")
+                expected = "synthetic-explicit-secret"
+            else:
+                expected = "synthetic-main-secret"
+            app.write_text(f"secrets: {explicit}\n" + app.read_text())
+    model = MainConfig.from_config_file(main)
+    with yaml_secret_context(model.appdaemon._yaml_secret_context):
+        assert read_config_file(app)["app"]["credential"] == expected
+    assert expected not in repr(model)
+    assert expected not in repr(model.model_dump())
+    if selection in {"main", "main_explicit", "missing_explicit"}:
+        with pytest.raises(ConfigReadFailure):
+            read_config_file(app)
+
+
+@pytest.mark.parametrize("missing", ["file", "name", "local_name"])
+def test_inherited_secrets_reject_missing_names_without_merging_local_files(inherited_yaml, missing):
+    main, app = inherited_yaml
+    if missing == "file":
+        main.with_name("secrets.yaml").unlink()
+    elif missing == "name":
+        app.write_text(app.read_text().replace("!secret shared", "!secret absent"))
+    else:
+        app.with_name("secrets.yaml").write_text("other: synthetic-local-secret\n")
+    model = MainConfig.from_config_file(main)
+    with yaml_secret_context(model.appdaemon._yaml_secret_context), pytest.raises(ConfigReadFailure) as caught:
+        read_config_file(app)
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert "synthetic-" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_runtime_secret_contexts_and_deep_copies_keep_their_validated_snapshots(inherited_yaml):
+    from appdaemon.utils.file.snapshot import capture_sources, sources_changed
+
+    main, app = inherited_yaml
+    with capture_sources() as old_sources:
+        old = MainConfig.from_config_file(main)
+    copied = old.model_copy(deep=True)
+    main.with_name("secrets.yaml").write_text("shared: synthetic-replacement-secret\n")
+    assert sources_changed(old_sources)
+    with capture_sources() as new_sources:
+        new = MainConfig.from_config_file(main)
+    assert main.with_name("secrets.yaml") in new_sources
+    with yaml_secret_context(old.appdaemon._yaml_secret_context):
+        read_config_file(main)
+    for model, expected in ((old, "synthetic-main-secret"), (copied, "synthetic-main-secret"), (new, "synthetic-replacement-secret")):
+        with yaml_secret_context(model.appdaemon._yaml_secret_context):
+            assert read_config_file(app)["app"]["credential"] == expected
+    assert copied.appdaemon._yaml_secret_context is not old.appdaemon._yaml_secret_context
+    with pytest.raises(ConfigReadFailure):
+        read_config_file(app)
+
+
+def test_application_local_secrets_do_not_replace_runtime_main_secrets(inherited_yaml):
+    main, app = inherited_yaml
+    model = MainConfig.from_config_file(main)
+    local = app.with_name("secrets.yaml")
+    local.write_text("shared: synthetic-local-secret\n")
+    with yaml_secret_context(model.appdaemon._yaml_secret_context):
+        assert read_config_file(app)["app"]["credential"] == "synthetic-local-secret"
+        local.unlink()
+        assert read_config_file(app)["app"]["credential"] == "synthetic-main-secret"
+
+
+@pytest.mark.parametrize("content", ["credential: [synthetic-secret-value", "- synthetic-secret-value\n"])
+def test_invalid_secrets_files_fail_without_logging_or_diagnosing_secret_values(inherited_yaml, caplog, content):
+    main, _app = inherited_yaml
+    main.with_name("secrets.yaml").write_text(content)
+    with pytest.raises(ConfigReadFailure) as caught:
+        MainConfig.from_config_file(main)
+    assert "synthetic-secret-value" not in caplog.text
+    assert "synthetic-secret-value" not in "".join(traceback.format_exception(caught.value))
 
 
 def test_comment_only_yaml_is_empty_config(tmp_path: Path) -> None:

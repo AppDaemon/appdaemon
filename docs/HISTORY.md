@@ -35,6 +35,9 @@
 
 **Fixes**
 
+- Restore inherited main-configuration secrets for nested YAML application files,
+  with application-local precedence and isolated secret contexts across runtime
+  reloads.
 - Allow access tokens to delegate assigned capabilities from their owner's
   built-in administrator group without granting administrator status.
 - Added local `adctl --version`, password prompt retries and clearer offline

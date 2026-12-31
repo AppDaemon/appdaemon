@@ -31,6 +31,9 @@ def experiment(tmp_path, mode, timeout=40):
         assert "replacement is prohibited" in process.stderr
     else:
         assert process.returncode == 0, process.stdout + process.stderr
+    if mode == "supervisor-api-secret-cycles":
+        assert "synthetic-generation-" not in process.stdout + process.stderr
+        assert "synthetic-unvalidated-secret" not in process.stdout + process.stderr
     return json.loads(output.read_text())
 
 

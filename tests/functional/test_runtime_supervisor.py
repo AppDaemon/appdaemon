@@ -91,6 +91,21 @@ def test_normal_entrypoint_supervisor_reloads_four_runtimes(tmp_path):
     assert len({row["active"]["fds"] for row in result["cycles"]}) == 1
 
 
+def test_inherited_secrets_survive_cold_start_and_changed_configuration_reloads(tmp_path):
+    result = experiment(tmp_path, "supervisor-api-secret-cycles", timeout=65)
+    assert result["operations"] == ["succeeded"] * 3
+    assert all(row["secret_generation_verified"] for row in result["cycles"])
+    assert len({row["runtime_generation"] for row in result["cycles"]}) == 4
+    assert {row["pid"] for row in result["cycles"]} == {result["pid"]}
+    assert all(not any(row["retired"].values()) for row in result["cycles"][:3])
+    assert all(row["retired_secret_context_isolated"] for row in result["cycles"][:3])
+    assert result["cycles"][1]["validated_secret_snapshot_preserved"]
+    assert result["trace"].count("app:init:root") == result["trace"].count("app:init:child") == 4
+    assert result["persistent_extension_counter"] == 4
+    assert "synthetic-generation-" not in repr(result)
+    assert "synthetic-unvalidated-secret" not in repr(result)
+
+
 def test_invalid_saved_configuration_keeps_original_runtime_operational(tmp_path):
     result = experiment(tmp_path, "supervisor-invalid")
     assert result["operations"] == ["rejected"]

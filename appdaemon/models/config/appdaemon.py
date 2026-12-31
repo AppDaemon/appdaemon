@@ -5,11 +5,12 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import pytz
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, PlainSerializer, RootModel, SecretStr, Tag, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, PlainSerializer, PrivateAttr, RootModel, SecretStr, Tag, field_validator, model_validator
 from pytz.tzinfo import BaseTzInfo
 from typing_extensions import deprecated
 
 from appdaemon.version import __version__
+from appdaemon.utils.file.yaml import YamlSecretContext
 
 from .common import CoercedPath, CoercedRelPath, ParsedTimedelta
 from .misc import FilterConfig, NamespaceConfig
@@ -89,6 +90,8 @@ class AuthConfig(BaseModel):
 
 
 class AppDaemonConfig(BaseModel, extra="allow"):
+    _yaml_secret_context: YamlSecretContext | None = PrivateAttr(default=None)
+
     latitude: float
     longitude: float
     elevation: int

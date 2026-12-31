@@ -137,7 +137,7 @@ class FixtureExtension:
 """
 
 
-def prepare(directory):
+def prepare(directory, *, secret_inheritance=False):
     directory.mkdir(parents=True, exist_ok=True)
     apps = directory / "apps"
     apps.mkdir()
@@ -184,6 +184,10 @@ def prepare(directory):
         "api": {},
         "extensions": {"rel13b-fixture": {"enabled": True}},
     }
+    if secret_inheritance:
+        secrets = directory / "secrets-first.yaml"
+        secrets.write_text("shared: synthetic-generation-0\n")
+        config["secrets"] = str(secrets)
     (directory / "appdaemon.yaml").write_text(yaml.safe_dump(config))
     app_config = {
         name: {
@@ -194,7 +198,12 @@ def prepare(directory):
         }
         for name in ("root", "child")
     }
-    (apps / "apps.yaml").write_text(yaml.safe_dump(app_config))
+    if secret_inheritance:
+        apps = apps / "nested"
+        apps.mkdir()
+        for cfg in app_config.values():
+            cfg["credential"] = "!secret shared"
+    (apps / "apps.yaml").write_text(yaml.safe_dump(app_config).replace("'!secret shared'", "!secret shared"))
     return entry_point, port
 
 
@@ -777,7 +786,10 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
     api = mode.startswith("supervisor-api-")
     if api:
         mode = mode.replace("supervisor-api-", "supervisor-", 1)
-    entry_point, port = prepare(directory)
+    secret_inheritance = mode == "supervisor-secret-cycles"
+    if secret_inheritance:
+        mode = "supervisor-cycles"
+    entry_point, port = prepare(directory, secret_inheritance=secret_inheritance)
     entry_points = [entry_point]
     browser = mode == "supervisor-browser"
     if browser:
@@ -889,6 +901,14 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
                 assert ad is not None and all(ad is not old for old in instances)
                 instances.append(ad)
                 previous = await exercise(ad, state, port, previous)
+                if secret_inheritance:
+                    from appdaemon.stream.app_inspection import configuration
+
+                    for name in ("root", "child"):
+                        assert ad.app_management.objects[name].object.args["credential"] == f"synthetic-generation-{cycle}"
+                    detail = await configuration(ad, {"app": "root"})
+                    assert detail["configuration"]["credential"] == "!secret shared"
+                    assert "synthetic-generation-" not in repr(detail)
                 row = {
                     "cycle": cycle,
                     "pid": os.getpid(),
@@ -900,6 +920,8 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
                     "active": snapshot(ad, baseline_tasks, baseline_threads),
                 }
                 result["cycles"].append(row)
+                if secret_inheritance:
+                    row["secret_generation_verified"] = True
                 publish()
                 if mode == "supervisor-stop-loop":
                     result["outcome"] = "external_loop_stop"
@@ -1055,6 +1077,20 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
                     config = yaml.safe_load((directory / "appdaemon.yaml").read_text())
                     expected_delay = round(0.06 + cycle * 0.01, 2)
                     config["appdaemon"]["utility_delay"] = expected_delay
+                    if secret_inheritance:
+                        secrets = directory / "secrets-next.yaml"
+                        secrets.write_text(f"shared: synthetic-generation-{cycle + 1}\n")
+                        config["secrets"] = str(secrets)
+                        old_config = await ad.app_management.read_config_file(directory / "apps/nested/apps.yaml")
+                        assert old_config.root["root"].credential == f"synthetic-generation-{cycle}"
+                        if cycle == 1:
+                            original_stop = ad.plugins.stop
+
+                            async def change_after_preflight(original_stop=original_stop, secrets=secrets):
+                                secrets.write_text("shared: synthetic-unvalidated-secret\n")
+                                await original_stop()
+
+                            ad.plugins.stop = change_after_preflight
                     (directory / "appdaemon.yaml").write_text(yaml.safe_dump(config))
                     started = time.monotonic()
 
@@ -1073,6 +1109,17 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
                     assert supervisor.request_reload(expected_runtime=ad) is operation
                     assert await supervisor.wait(operation) is operation
                     assert operation.status == "succeeded", operation.diagnostics
+                    if secret_inheritance:
+                        from appdaemon.utils.file import read_config_file
+                        from appdaemon.utils.file.yaml import yaml_secret_context
+
+                        with yaml_secret_context(ad.config._yaml_secret_context):
+                            retired_config = read_config_file(directory / "apps/nested/apps.yaml")
+                        assert retired_config["root"]["credential"] == f"synthetic-generation-{cycle}"
+                        row["retired_secret_context_isolated"] = True
+                        if cycle == 1:
+                            assert operation.diagnostics == ("saved sources changed after preflight; using the validated snapshot",)
+                            row["validated_secret_snapshot_preserved"] = True
                     if api:
                         await reconcile_runtime_reload(supervisor, operation, state, port, row)
                     result["operations"].append(operation.status)

@@ -7,6 +7,7 @@ from typing_extensions import deprecated
 from appdaemon import utils
 from appdaemon.extensions import ExtensionConfig
 from appdaemon.models.config.misc import StorageConfig
+from appdaemon.utils.file.yaml import YamlSecretContext, yaml_secret_context
 
 from .appdaemon import AppDaemonConfig, AuthConfig
 from .dashboard import DashboardConfig
@@ -31,12 +32,16 @@ class MainConfig(BaseModel):
     @classmethod
     def from_config_file(cls, file: str | Path):
         file = file if isinstance(file, Path) else Path(file)
-        raw_cfg = utils.read_config_file(file)
+        context = YamlSecretContext(file)
+        with yaml_secret_context(context):
+            raw_cfg = utils.read_config_file(file)
         match raw_cfg:
             case {"appdaemon": dict() as cfg}:
                 cfg["config_file"] = file
                 cfg["config_dir"] = file.parent
-                return cls.model_validate(raw_cfg)
+                model = cls.model_validate(raw_cfg)
+                model.appdaemon._yaml_secret_context = context
+                return model
             case _:
                 raise ValueError(f"Invalid configuration file: {file}")
 

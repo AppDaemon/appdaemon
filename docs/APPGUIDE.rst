@@ -384,6 +384,20 @@ to find a file called ``secrets.yaml`` in the configuration directory, or a name
 ``secrets:`` section. The file should be a simple list of all the secrets. The secrets can be referred to using a
 ``!secret`` tag in the ``apps.yaml`` file.
 
+YAML application files, including files in nested app directories, inherit the
+main configuration's secrets when no selected application secrets file exists.
+An application's top-level ``secrets:`` directive selects a file instead of its
+adjacent ``secrets.yaml``; an existing selected file overrides the inherited
+secrets without merging them. If that selected file is absent, the main secrets
+are inherited. Missing secret names still cause the configuration read to fail.
+Application-local secrets do not become defaults for unrelated application
+files.
+
+Inherited secrets belong to the runtime's validated configuration. A runtime
+reload reads a fresh secret context, while a retiring runtime retains its own
+context. Editing the main secrets file alone does not change the inherited
+values in the running runtime.
+
 An example ``secrets.yaml`` might look like this:
 
 .. code:: yaml
