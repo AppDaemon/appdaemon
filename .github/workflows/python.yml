@@ -125,6 +125,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Install uv and set the python version
         id: setup-uv
         uses: astral-sh/setup-uv@v7

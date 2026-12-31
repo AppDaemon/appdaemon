@@ -250,6 +250,9 @@ async def test_plugin_notification_reports_actual_restoration(
         ad.plugins.config[plugin_name] = config
         plugin = object.__new__(plugin_class)
         PluginBase.__init__(plugin, ad, plugin_name, config)
+        if plugin_class is HassPlugin:
+            plugin.ws = None
+            plugin.session = None
         if plugin_class is MqttPlugin:
             plugin.subscription_owners = {}
             plugin.mqtt_connected = False
