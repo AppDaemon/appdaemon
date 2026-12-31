@@ -49,15 +49,18 @@ class Services:
                 dict[str, Any]  # service info
             ]
         ]
-    ] = {}
-    services_lock: threading.RLock = threading.RLock()
-    app_registered_services: defaultdict[str, set[str]] = defaultdict(set)  # TODO: remove this
+    ]
+    services_lock: threading.RLock
+    app_registered_services: defaultdict[str, set[str]]  # TODO: remove this
 
 
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
         self.logger = ad.logging.get_child(self.name)
         self.error = ad.logging.get_error()
+        self.services = {}
+        self.services_lock = threading.RLock()
+        self.app_registered_services = defaultdict(set)
 
     def register_service(
         self,

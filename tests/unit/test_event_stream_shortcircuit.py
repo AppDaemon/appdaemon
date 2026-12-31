@@ -5,11 +5,17 @@ work is pure waste — ADStream.process_event already returns immediately
 when ``handlers`` is empty. The fix returns before the deepcopy runs.
 """
 
+import logging
+from datetime import datetime, timezone
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from appdaemon.appdaemon import AppDaemon
 from appdaemon.events import Events, _InstrumentationStateEvent, _StateWrittenEvent
+from appdaemon.http import HTTP
 from appdaemon.runtime_activity import STATE_EVENTS
+from appdaemon.thread_async import ThreadAsync
 
 pytestmark = [
     pytest.mark.ci,
@@ -82,6 +88,28 @@ async def test_no_op_when_http_disabled():
     await events.process_event("default", _state_changed_event())
 
 
+@pytest.mark.parametrize("stopping", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+async def test_late_stream_updates_preserve_state_without_admitting_shutdown_work(stopping, external):
+    events, ad = _make_events(handlers={"client-1": object()})
+    producer = events.register_external_event("default", "example") if external else None
+    ad.http.AD = ad
+    ad.http.stream_update = partial(HTTP.stream_update, ad.http)
+    ad.require_runtime_work = partial(AppDaemon.require_runtime_work, ad)
+    ad.thread_async = ThreadAsync(ad)
+    ad.stopping = stopping
+
+    await events.process_event("default", _state_changed_event(), _external_producer=producer, _raise_errors=True)
+
+    ad.state.set_state_simple.assert_called_once_with("default", "sensor.x", {"state": "on"})
+    events.logger.error.assert_not_called()
+    assert ad.thread_async.appq.empty() == stopping
+    if not stopping:
+        queued = ad.thread_async.appq.get_nowait()
+        assert queued["function"] == ad.http.stream.process_event
+        assert queued["args"] == (_state_changed_event() | {"namespace": "default"},) + ((producer,) if external else ())
+
+
 @pytest.mark.parametrize("handlers", [{}, {"one": object()}, {"one": object(), "two": object()}])
 async def test_state_event_count_is_independent_of_subscribers(handlers):
     events, ad = _make_events(handlers)
@@ -120,10 +148,17 @@ async def test_disabled_statistics_do_not_count_state_events():
     ad.activity.record.assert_not_called()
 
 
-async def test_classified_event_can_report_processing_failures():
+@pytest.mark.parametrize("value", [1, datetime(2026, 12, 31, 16, 44, tzinfo=timezone.utc)])
+async def test_classified_event_can_report_processing_failures(value, caplog):
     events, ad = _make_events({"client-1": object()})
+    events.logger = logging.getLogger(__name__)
     producer = events.register_external_event("default", "example")
-    ad.http.stream_update.side_effect = RuntimeError("delivery failed")
-    await producer.emit({"value": 1})
-    with pytest.raises(RuntimeError, match="delivery failed"):
-        await producer.emit({"value": 1}, _raise_errors=True)
+    error = RuntimeError("delivery failed")
+    ad.http.stream_update.side_effect = error
+    await producer.emit({"value": value})
+    with pytest.raises(RuntimeError, match="delivery failed") as caught:
+        await producer.emit({"value": value}, _raise_errors=True)
+    assert caught.value is error
+    assert "RuntimeError: delivery failed" in caplog.text
+    if isinstance(value, datetime):
+        assert value.isoformat() in caplog.text

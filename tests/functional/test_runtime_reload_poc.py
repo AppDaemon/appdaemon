@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from appdaemon.version import __version__
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tests/functional/reproducers/runtime_reload.py"
@@ -31,6 +32,20 @@ def experiment(tmp_path, mode, timeout=40):
         assert "replacement is prohibited" in process.stderr
     else:
         assert process.returncode == 0, process.stdout + process.stderr
+    if mode == "supervisor-api-hass-cycles":
+        assert "Attempt to call Home Assistant while disconnected" not in process.stdout + process.stderr
+    if mode == "supervisor-api-cycles":
+        messages = [
+            line.split(" INFO AppDaemon: ", 1)[1]
+            for line in process.stdout.splitlines()
+            if " INFO AppDaemon: " in line
+        ]
+        assert messages[:3] == ["-" * 60, f"AppDaemon v{__version__} Starting", "-" * 60]
+        assert messages.count(f"AppDaemon v{__version__} Starting") == 4
+        assert messages.count("Python version is %s.%s.%s" % sys.version_info[:3]) == 4
+        assert messages.count("AppDaemon is stopped") == 4
+    if mode in {"supervisor-api-unsafe-worker", "supervisor-api-unsafe-storage"}:
+        assert "AppDaemon is stopped" not in process.stdout + process.stderr
     if mode == "supervisor-api-secret-cycles":
         assert "synthetic-generation-" not in process.stdout + process.stderr
         assert "synthetic-unvalidated-secret" not in process.stdout + process.stderr

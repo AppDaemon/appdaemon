@@ -35,6 +35,13 @@
 
 **Fixes**
 
+- Emit the startup banner and Python version before configuration diagnostics,
+  including on runtime reload, and explicitly announce safe completed shutdown.
+- Keep service registrations, locks and application-service ownership local to
+  each runtime. Runtime reload no longer dispatches HASS services through a
+  retired, disconnected plugin instance.
+- Skip late stream publication during runtime shutdown without admitting new
+  work, and preserve datetime-containing event diagnostics when processing fails.
 - Restore inherited main-configuration secrets for nested YAML application files,
   with application-local precedence and isolated secret contexts across runtime
   reloads.

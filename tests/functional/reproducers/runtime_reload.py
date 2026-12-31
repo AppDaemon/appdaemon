@@ -14,12 +14,14 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
 import aiohttp
 import appdaemon
 import yaml
+from aiohttp import web
 from appdaemon.__main__ import ADMain
 from appdaemon.auth import AuthManager
 from appdaemon.logging import LogSubscriptionHandler
@@ -45,15 +47,33 @@ class ReloadApp(ADAPI):
         self.fixture_generation = self.AD.app_management.objects[self.name].id
         self.calls = 0
         self.timers = 0
+        self.service_results = []
         self.record("app:init")
+        await self.service_probe("initialize")
         await self.listen_event(self.callback, "rel13b_probe")
         await self.run_in(self.timer, 0.03)
 
     async def callback(self, event, data, kwargs):
+        await self.service_probe("callback")
         self.calls += 1
 
     async def timer(self, kwargs):
+        await self.service_probe("timer")
         self.timers += 1
+
+    async def service_probe(self, phase):
+        if not self.args.get("hass_dispatch"):
+            return
+        plugin = self.AD.plugins.get_plugin_object("fixture_plugin")
+        data = {
+            "app": self.name,
+            "phase": phase,
+            "runtime_generation": self.AD.runtime_generation,
+            "plugin_generation": plugin.generation,
+        }
+        result = await self.call_service("light/turn_on", namespace="fixture_plugin", **data)
+        assert result is not None and result["success"] and result["result"] == data, result
+        self.service_results.append(data)
 
     async def terminate(self):
         self.record("app:term")
@@ -137,7 +157,67 @@ class FixtureExtension:
 """
 
 
-def prepare(directory, *, secret_inheritance=False):
+class HomeAssistantFixture:
+    """Synthetic HA websocket peer; the real HASS plugin handles all dispatch."""
+
+    def __init__(self, directory: Path, port: int) -> None:
+        self.directory = directory
+        self.port = port
+        self.connections = 0
+        self.calls: list[dict[str, Any]] = []
+        self.runner: web.AppRunner | None = None
+
+    async def start(self) -> None:
+        app = web.Application()
+        app.router.add_get("/api/websocket", self.websocket)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        await web.TCPSite(self.runner, "127.0.0.1", self.port).start()
+
+    async def stop(self) -> None:
+        assert self.runner is not None
+        await self.runner.cleanup()
+
+    async def websocket(self, request: web.Request) -> web.WebSocketResponse:
+        websocket = web.WebSocketResponse()
+        await websocket.prepare(request)
+        self.connections += 1
+        connection = self.connections
+        await websocket.send_json({"type": "auth_required", "ha_version": "synthetic"})
+        with (self.directory / "trace.log").open("a") as stream:
+            stream.write(f"hass:connect:{connection}\n")
+        try:
+            async for message in websocket:
+                if message.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                payload = message.json()
+                match payload["type"]:
+                    case "auth":
+                        assert payload["access_token"] == "synthetic-hass-token"
+                        await websocket.send_json({"type": "auth_ok", "ha_version": "synthetic"})
+                        continue
+                    case "subscribe_events":
+                        result = None
+                    case "get_config":
+                        result = {"state": "RUNNING", "latitude": 0, "longitude": 0, "elevation": 0, "time_zone": "UTC"}
+                    case "get_states":
+                        result = [{"entity_id": "sensor.fixture", "state": str(connection), "attributes": {}}]
+                    case "get_services":
+                        result = {"light": {"turn_on": {"response": {"optional": True}}}}
+                    case "call_service":
+                        assert payload["domain"] == "light" and payload["service"] == "turn_on"
+                        result = payload["service_data"]
+                        self.calls.append({"connection": connection, **result})
+                    case _:
+                        raise AssertionError(f"Unexpected synthetic HA request: {payload['type']}")
+                await websocket.send_json({"type": "result", "id": payload["id"], "success": True, "result": result})
+        finally:
+            with (self.directory / "trace.log").open("a") as stream:
+                stream.write(f"hass:disconnect:{connection}\n")
+        return websocket
+
+
+def prepare(directory, *, secret_inheritance=False, hass_dispatch=False):
     directory.mkdir(parents=True, exist_ok=True)
     apps = directory / "apps"
     apps.mkdir()
@@ -188,6 +268,19 @@ def prepare(directory, *, secret_inheritance=False):
         secrets = directory / "secrets-first.yaml"
         secrets.write_text("shared: synthetic-generation-0\n")
         config["secrets"] = str(secrets)
+    if hass_dispatch:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            hass_port = listener.getsockname()[1]
+        config["appdaemon"]["plugins"]["fixture"] = {
+            "type": "hass",
+            "namespace": "fixture_plugin",
+            "ha_url": f"http://127.0.0.1:{hass_port}",
+            "token": "synthetic-hass-token",
+            "enable_started_event": False,
+            "services_sleep_time": 3600,
+            "config_sleep_time": 3600,
+        }
     (directory / "appdaemon.yaml").write_text(yaml.safe_dump(config))
     app_config = {
         name: {
@@ -203,6 +296,10 @@ def prepare(directory, *, secret_inheritance=False):
         apps.mkdir()
         for cfg in app_config.values():
             cfg["credential"] = "!secret shared"
+    if hass_dispatch:
+        for cfg in app_config.values():
+            cfg["hass_dispatch"] = True
+            cfg["plugin_dependencies"] = ["fixture"]
     (apps / "apps.yaml").write_text(yaml.safe_dump(app_config).replace("'!secret shared'", "!secret shared"))
     return entry_point, port
 
@@ -787,9 +884,17 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
     if api:
         mode = mode.replace("supervisor-api-", "supervisor-", 1)
     secret_inheritance = mode == "supervisor-secret-cycles"
+    hass_dispatch = mode == "supervisor-hass-cycles"
     if secret_inheritance:
         mode = "supervisor-cycles"
-    entry_point, port = prepare(directory, secret_inheritance=secret_inheritance)
+    if hass_dispatch:
+        mode = "supervisor-cycles"
+    entry_point, port = prepare(directory, secret_inheritance=secret_inheritance, hass_dispatch=hass_dispatch)
+    hass_fixture = None
+    if hass_dispatch:
+        config = yaml.safe_load((directory / "appdaemon.yaml").read_text())
+        hass_port = int(config["appdaemon"]["plugins"]["fixture"]["ha_url"].rsplit(":", 1)[1])
+        hass_fixture = HomeAssistantFixture(directory, hass_port)
     entry_points = [entry_point]
     browser = mode == "supervisor-browser"
     if browser:
@@ -901,6 +1006,35 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
                 assert ad is not None and all(ad is not old for old in instances)
                 instances.append(ad)
                 previous = await exercise(ad, state, port, previous)
+                if hass_dispatch:
+                    plugin = ad.plugins.get_plugin_object("fixture_plugin")
+                    callback = ad.services.services["fixture_plugin"]["light"]["turn_on"]["callback"]
+                    assert callback.__self__ is plugin
+                    assert callback.__self__.AD is ad and plugin.is_ready and plugin.connect_event.is_set()
+                    if cycle:
+                        old = instances[-2]
+                        old_plugin = old.plugins.get_plugin_object("fixture_plugin")
+                        assert old.services.services is not ad.services.services
+                        old.services.clear_plugin_services(old_plugin)
+                        await old_plugin.stop()
+                        await ad.app_management.get_app("root").service_probe("after_retired_cleanup")
+                    if cycle == 1:
+                        operation = await ad.plugins.submit_plugin_lifecycle("fixture", "restart", generation=plugin.generation)
+                        async with asyncio.timeout(10):
+                            while operation.status in {"pending", "running"}:
+                                await asyncio.sleep(0.01)
+                        assert operation.status == "succeeded", operation.diagnostic
+                        previous = await exercise(ad, state, port, previous)
+                        replacement = ad.plugins.get_plugin_object("fixture_plugin")
+                        assert replacement is not plugin and replacement.generation != plugin.generation
+                        result["hass_plugin_restart"] = {"status": operation.status, "generation": replacement.generation}
+                    async with asyncio.timeout(5):
+                        while any(ad.app_management.get_app(name).calls != 1 for name in ("root", "child")):
+                            await asyncio.sleep(0.01)
+                    for name in ("root", "child"):
+                        assert {"initialize", "timer", "callback"} <= {
+                            item["phase"] for item in ad.app_management.get_app(name).service_results
+                        }
                 if secret_inheritance:
                     from appdaemon.stream.app_inspection import configuration
 
@@ -919,6 +1053,10 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
                     "process_id": supervisor.process_id,
                     "active": snapshot(ad, baseline_tasks, baseline_threads),
                 }
+                if hass_dispatch:
+                    row["hass_service_results"] = [
+                        item for name in ("root", "child") for item in ad.app_management.get_app(name).service_results
+                    ]
                 result["cycles"].append(row)
                 if secret_inheritance:
                     row["secret_generation_verified"] = True
@@ -1158,6 +1296,8 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
     faulthandler.dump_traceback_later(350 if browser else 55)
     with process, patch("appdaemon.extensions.importlib.metadata.entry_points", return_value=entry_points):
         process.loop.run_until_complete(provision(directory))
+        if hass_fixture is not None:
+            process.loop.run_until_complete(hass_fixture.start())
         process.loop.run_until_complete(asyncio.to_thread(lambda: None))
         sentinel = process.loop.create_task(asyncio.Event().wait(), name="process sentinel")
         task = process.loop.create_task(controller(), name="supervisor acceptance controller")
@@ -1186,6 +1326,10 @@ def run_supervisor(mode, directory, output, *, admin_package=None):
             sentinel.cancel()
             process.loop.run_until_complete(asyncio.gather(sentinel, return_exceptions=True))
             process.loop.run_until_complete(process.loop.shutdown_default_executor())
+            if hass_fixture is not None:
+                process.loop.run_until_complete(hass_fixture.stop())
+                result["hass_service_calls"] = hass_fixture.calls
+                result["hass_connections"] = hass_fixture.connections
             publish()
     faulthandler.cancel_dump_traceback_later()
 

@@ -5,6 +5,27 @@ from .test_runtime_reload_poc import experiment
 pytestmark = [pytest.mark.functional, pytest.mark.ci]
 
 
+def test_hass_services_dispatch_through_replacement_runtimes_and_plugin(tmp_path):
+    result = experiment(tmp_path, "supervisor-api-hass-cycles", timeout=65)
+    assert result["operations"] == ["succeeded"] * 3
+    assert len({row["runtime_generation"] for row in result["cycles"]}) == 4
+    assert {row["pid"] for row in result["cycles"]} == {result["pid"]}
+    assert len({row["active"]["fds"] for row in result["cycles"]}) == 1
+    assert result["persistent_extension_counter"] == 4
+    assert result["hass_plugin_restart"]["status"] == "succeeded"
+    assert result["hass_connections"] == 5
+    for row in result["cycles"]:
+        for name in ("root", "child"):
+            calls = [call for call in result["hass_service_calls"] if call["runtime_generation"] == row["runtime_generation"] and call["app"] == name]
+            assert {"initialize", "timer", "callback"} <= {call["phase"] for call in calls}
+            assert all(call["plugin_generation"] == row["plugin_generation"] for call in row["hass_service_results"] if call["app"] == name)
+    assert sum(call["phase"] == "after_retired_cleanup" for call in result["hass_service_calls"]) == 3
+    assert len({call["plugin_generation"] for call in result["hass_service_calls"]}) == 5
+    assert [item for item in result["trace"] if item.startswith("app:init")] == ["app:init:root", "app:init:child"] * 5
+    assert [item for item in result["trace"] if item.startswith("app:term")] == ["app:term:child", "app:term:root"] * 5
+    assert all(not any(row["retired"].values()) for row in result["cycles"][:3])
+
+
 def test_real_management_api_reloads_and_reconciles_without_replay(tmp_path):
     result = experiment(tmp_path, "supervisor-api-cycles", timeout=65)
     assert result["operations"] == ["succeeded"] * 3

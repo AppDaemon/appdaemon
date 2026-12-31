@@ -923,6 +923,9 @@ class HTTP:
     # Stream Handling
 
     async def stream_update(self, namespace, data, *, producer=None):
+        if self.AD.stopping:
+            self.logger.debug("Discarding stream update during runtime shutdown")
+            return
         # self.logger.debug("stream_update() %s:%s", namespace, data)
         data["namespace"] = namespace
         if producer is None:

@@ -302,6 +302,7 @@ class ADMain:
                 raise ValueError("Configuration sources changed during startup preparation")
             self._configuration_sources = sources
             self.setup_logging()
+            self._cleanup_stack.enter_context(self.startup_text())
             deprecation_warnings(self.model.appdaemon, self.logger)
 
             # Create the dependency manager here so that all the initial file reading happens in here
@@ -458,7 +459,6 @@ class ADMain:
 
         This uses :py:meth:`~asyncio.loop.run_forever` on the event loop to run it indefinitely.
         """
-        self._cleanup_stack.enter_context(self.startup_text())
         previous_exception_handler = self.loop.get_exception_handler()
         self.create_supervisor()
         startup_failure = []
@@ -536,6 +536,7 @@ class ADMain:
 
         first_runtime = not hasattr(self, "AD")
         if not first_runtime:
+            self._log_startup(model)
             del self.AD
         try:
             self.AD = AppDaemon(
@@ -588,7 +589,6 @@ class ADMain:
                     result = self.loop.run_until_complete(self.AD.stop())
                     if not result.safe:
                         raise RuntimeShutdownError("The AppDaemon runtime did not retire safely; replacement is prohibited")
-                    self.logger.info("AppDaemon is stopped.")
             finally:
                 self.logger.debug("Exiting self.run_context")
                 self.loop.set_exception_handler(previous_exception_handler)
@@ -603,26 +603,25 @@ class ADMain:
         if self.model.appdaemon.time_zone is not None:
             self.logging.set_tz(self.model.appdaemon.time_zone)
 
+    def _log_startup(self, model: MainConfig) -> None:
+        self.logger.info("-" * 60)
+        self.logger.info("AppDaemon v%s Starting", __version__)
+        self.logger.info("-" * 60)
+        self.logger.info("Python version is %s.%s.%s", *sys.version_info[:3])
+        if __version_comments__ is not None and __version_comments__ != "":
+            self.logger.info("Additional version info: %s", __version_comments__)
+        self.logger.info("Configuration read from: %s", model.appdaemon.config_file)
+
     @contextmanager
     def startup_text(self):
+        self._log_startup(self.model)
         try:
-            # Startup message
-            self.logger.info("-" * 60)
-            self.logger.info("AppDaemon Version %s starting", __version__)
-
-            if __version_comments__ is not None and __version_comments__ != "":
-                self.logger.info("Additional version info: %s", __version_comments__)
-
-            self.logger.info("-" * 60)
-            self.logger.info("Python version is %s.%s.%s", *sys.version_info[:3])
-            self.logger.info("Configuration read from: %s", self.model.appdaemon.config_file)
-
-            # self.logging.dump_log_config()
             yield
         finally:
             ad = getattr(self, "AD", None)
-            stop_duration = perf_counter() - ad.stop_time if ad is not None else 0
-            self.logger.info("AppDaemon main() stopped gracefully in %s", format_timedelta(stop_duration))
+            if ad is not None and ad.shutdown_result is not None and ad.shutdown_result.safe:
+                stop_duration = perf_counter() - ad.stop_time
+                self.logger.info("AppDaemon main() stopped gracefully in %s", format_timedelta(stop_duration))
 
 
 def main() -> None:

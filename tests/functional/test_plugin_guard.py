@@ -4,6 +4,7 @@ import os
 import uuid
 from pathlib import Path
 from shutil import copyfile
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
@@ -366,6 +367,7 @@ async def test_hass_restart_dispatches_restored_app_services_to_replacement(
             assert result == {"success": True}
 
         async def updates(plugin):
+            plugin.start = perf_counter()
             plugin.connect_event.set()
             await plugin.__post_auth__()
             await asyncio.Event().wait()
@@ -420,6 +422,7 @@ async def test_hass_restart_dispatches_restored_app_services_to_replacement(
             assert old_task.cancelled()
             assert old.administrative_disconnect
             assert operation.status == "succeeded"
+            assert not ad.plugins._plugin_tasks["HASS"].done()
             assert initializations == ["plugin_root", "plugin_child"]
             assert len(calls) == 2 and all(plugin is replacement for plugin, _ in calls)
             assert ad.services.services[PLUGIN_NS]["climate"]["set_temperature"]["callback"].__self__ is replacement

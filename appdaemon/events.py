@@ -1,5 +1,4 @@
 import datetime
-import json
 import traceback
 import uuid
 import weakref
@@ -12,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from .plugin_management import PluginBase
 from .authorization import is_administrative_event
 from .runtime_activity import EVENTS, STATE_EVENTS
-from .utils import parse
+from .utils import convert_json, parse
 from .utils.functools import _sanitize_kwargs
 from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import callback_kwargs_metadata
@@ -383,7 +382,7 @@ class Events:
             self.logger.error("Unexpected error during process_event()")
             self.logger.error("-" * 60)
             self.logger.error(traceback.format_exc())
-            self.logger.error(json.dumps(data, indent=4))
+            self.logger.error(convert_json(data, indent=4))
             self.logger.error("-" * 60)
             if _raise_errors:
                 raise

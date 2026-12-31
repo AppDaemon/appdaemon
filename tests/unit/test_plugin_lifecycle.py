@@ -31,6 +31,37 @@ def runtime_ad():
 
 
 @pytest.mark.asyncio
+async def test_replacement_runtime_hass_dispatch_and_retired_cleanup_are_isolated():
+    previous, current = runtime_ad(), runtime_ad()
+    for ad in (previous, current):
+        ad.services = Services(ad)
+        plugin = object.__new__(HassPlugin)
+        plugin.AD = ad
+        plugin.config = SimpleNamespace(namespace="runtime-isolation")
+        plugin.logger = MagicMock()
+        plugin.services = {}
+        plugin.connect_event = asyncio.Event()
+        plugin.connect_event.set()
+        plugin.ready_event = asyncio.Event()
+        plugin.ready_event.set()
+        plugin.websocket_send_json = AsyncMock(return_value={"success": True})
+        ad.plugins.get_plugin_object.return_value = plugin
+        await plugin.check_register_service("light", "turn_on", silent=True)
+
+    old_plugin = previous.plugins.get_plugin_object()
+    new_plugin = current.plugins.get_plugin_object()
+    old_plugin.connect_event.clear()
+    result = await current.services.call_service("runtime-isolation", "light", "turn_on", {"phase": "replacement"}, raise_errors=True)
+    assert result == {"success": True}
+    new_plugin.websocket_send_json.assert_awaited_once()
+    old_plugin.websocket_send_json.assert_not_awaited()
+
+    previous.services.clear_plugin_services(old_plugin)
+    assert await current.services.call_service("runtime-isolation", "light", "turn_on", {"phase": "after_cleanup"}, raise_errors=True) == {"success": True}
+    assert new_plugin.websocket_send_json.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_app_service_payload_excludes_internal_ownership_for_hass_and_app():
     ad = runtime_ad()
     ad.services = Services(ad)

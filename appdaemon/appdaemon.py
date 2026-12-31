@@ -636,6 +636,7 @@ class AppDaemon:
         self.shutdown_state = "safe"
         self.shutdown_result = ShutdownResult("safe")
         self._shutdown_logger.info("AppDaemon runtime retired safely")
+        self._shutdown_logger.info("AppDaemon is stopped")
         return self.shutdown_result
 
     #
