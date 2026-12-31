@@ -20,6 +20,30 @@ class _YamlReference(str):
         return hash((_YamlReference, str(self)))
 
 
+class _DuplicateKeyLoader(yaml.SafeLoader):
+    """Warns about duplicate keys, which YAML would otherwise silently drop."""
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        # Checked before merge keys (<<) are expanded, because overriding a merged key is valid.
+        node = super().compose_mapping_node(anchor)
+        seen: dict[tuple[str, str], int] = {}
+        for key_node, _ in node.value:
+            if not isinstance(key_node, yaml.ScalarNode) or key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = (key_node.tag, key_node.value)
+            line = key_node.start_mark.line + 1
+            if key in seen:
+                logger.warning(
+                    "Duplicate key '%s' in %s: line %s replaces line %s",
+                    key_node.value,
+                    key_node.start_mark.name,
+                    line,
+                    seen[key],
+                )
+            seen[key] = line
+        return node
+
+
 class _RoundTripLoader(yaml.SafeLoader):
     pass
 
@@ -75,7 +99,8 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     yaml.add_constructor("!secret", _dummy_secret, Loader=yaml.SafeLoader)
     with file.open("r", encoding="utf-8") as yamlfd:
         logger.debug("Reading config file: %s", file)
-        config = yaml.safe_load(yamlfd)
+        # The file is loaded again below, so only warn about duplicate keys here
+        config = yaml.load(yamlfd, Loader=_DuplicateKeyLoader)
 
     # No need to keep processing if the file is empty
     if not bool(config):
@@ -139,4 +164,4 @@ def _include_yaml(loader, node):
         raise ValueError("{} is not a valid yaml file".format(filename))
 
     with open(filename, "r", encoding="utf-8") as f:
-        return yaml.load(f, Loader=yaml.SafeLoader)
+        return yaml.load(f, Loader=type(loader))
