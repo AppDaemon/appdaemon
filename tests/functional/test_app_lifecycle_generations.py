@@ -877,6 +877,7 @@ async def test_failed_termination_blocks_replacement_generation(
         assert retiring.running
         restart = next(operation for operation in reversed(apps.lifecycle_operations) if operation.requested == "restart")
         assert restart.status == "blocked"
+        monkeypatch.undo()
 
 
 @pytest.mark.ci

@@ -145,7 +145,7 @@ async def legacy_app_identities(ad) -> dict[str, dict[str, str]]:
         now = asyncio.get_running_loop().time()
         if cache.signature == signature and now < cache.expires:
             return cache.identities
-        files = await asyncio.to_thread(_read_files, {cfg.config_path for cfg in configs.values() if cfg.config_path}, manager.logger)
+        files = await ad.run_in_executor(_read_files, {cfg.config_path for cfg in configs.values() if cfg.config_path}, manager.logger)
         identities: dict[str, dict[str, str]] = {}
         ambiguous: set[str] = set()
         for name, cfg in configs.items():
@@ -183,7 +183,7 @@ async def inventory(ad) -> list[dict[str, Any]]:
         return []
     manager = ad.app_management
     configs = {name: cfg for name, cfg in manager.app_config.root.items() if isinstance(cfg, AppConfig)}
-    files = await asyncio.to_thread(_read_files, {cfg.config_path for cfg in configs.values() if cfg.config_path}, manager.logger)
+    files = await ad.run_in_executor(_read_files, {cfg.config_path for cfg in configs.values() if cfg.config_path}, manager.logger)
     result = []
     for name, cfg in configs.items():
         if manager.app_config.root.get(name) is not cfg:
@@ -229,7 +229,7 @@ async def configuration(ad, data: object) -> dict[str, Any]:
     cfg = manager.app_config.root.get(name)
     if not isinstance(cfg, AppConfig) or cfg.config_path is None:
         raise MutationError("not_found", "Application configuration is unavailable.")
-    files = await asyncio.to_thread(_read_files, {cfg.config_path}, manager.logger)
+    files = await ad.run_in_executor(_read_files, {cfg.config_path}, manager.logger)
     if manager.app_config.root.get(name) is not cfg:
         raise MutationError("stale", "Application configuration changed; retry.")
     file = files[cfg.config_path]

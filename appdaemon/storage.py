@@ -4,6 +4,7 @@ import os
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncIterator, BinaryIO
@@ -24,6 +25,7 @@ class Base(DeclarativeBase):
 
 
 metadata = Base.metadata
+_storage_session: ContextVar[AsyncSession | None] = ContextVar("storage_session_lease", default=None)
 
 
 class _SuppressSQLiteDebug(logging.Filter):
@@ -34,6 +36,10 @@ class _SuppressSQLiteDebug(logging.Filter):
 
 
 class StorageError(RuntimeError):
+    pass
+
+
+class StorageShutdownError(StorageError):
     pass
 
 
@@ -117,6 +123,14 @@ class Storage:
         self.session_factory: async_sessionmaker[AsyncSession] | None = None
         self.metadata = metadata
         self._initialized = False
+        self._closing = False
+        self._sessions: set[AsyncSession] = set()
+        self._connections: set[object] = set()
+        self._closers: set[asyncio.Task[None]] = set()
+        self._lease_errors: list[str] = []
+        self._migration_task: asyncio.Task[None] | None = None
+        self._dispose_task: asyncio.Task[None] | None = None
+        self._engine_admission = {"retired": False}
         self.migration_directory = Path(migration_directory).resolve() if migration_directory is not None else Path(__file__).resolve().parent / "migrations"
 
     def _resolve_url(self, configured_url: str | SecretStr | None) -> str:
@@ -161,6 +175,8 @@ class Storage:
     async def initialize(self) -> None:
         if self._initialized:
             return
+        self._closing = False
+        self._dispose_task = None
 
         try:
             self.storage_dir.mkdir(parents=True, exist_ok=True)
@@ -175,6 +191,18 @@ class Storage:
                 poolclass=NullPool,
                 hide_parameters=True,
             )
+            admission = {"retired": False}
+            self._engine_admission = admission
+
+            @event.listens_for(self.engine.sync_engine, "checkout")
+            def _checkout(_connection, record, _proxy) -> None:
+                if admission["retired"] or (self._closing and _storage_session.get() not in self._sessions):
+                    raise StorageShutdownError("Storage is retiring; new connections are not accepted")
+                self._connections.add(record)
+
+            @event.listens_for(self.engine.sync_engine, "checkin")  # codespell:ignore checkin
+            def _checkin(_connection, record) -> None:
+                self._connections.discard(record)
 
             @event.listens_for(self.engine.sync_engine, "connect")
             def _set_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
@@ -188,7 +216,8 @@ class Storage:
                 class_=AsyncSession,
             )
 
-            migration = asyncio.create_task(asyncio.to_thread(self._run_migrations))
+            migration = asyncio.create_task(asyncio.to_thread(self._run_migrations), name="storage migrations")
+            self._migration_task = migration
             try:
                 await asyncio.shield(migration)
             except asyncio.CancelledError:
@@ -211,20 +240,65 @@ class Storage:
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
+        if self._closing:
+            raise StorageShutdownError("Storage is retiring; new sessions are not accepted")
         if not self._initialized or self.session_factory is None:
             raise StorageError("Storage is not initialized")
-        async with self.session_factory() as session:
+        session = self.session_factory()
+
+        @event.listens_for(session.sync_session, "after_transaction_create")
+        def prevent_new_transaction(_session, transaction) -> None:
+            if self._closing and transaction.parent is None:
+                raise StorageShutdownError("Storage is retiring; new transactions are not accepted")
+
+        self._sessions.add(session)
+        token = _storage_session.set(session)
+        try:
             yield session
+        finally:
+            closer = asyncio.create_task(session.close(), name="storage session closure")
+            self._closers.add(closer)
+
+            def finished(task: asyncio.Task[None]) -> None:
+                self._closers.discard(task)
+                if task.cancelled() or task.exception() is not None:
+                    self._lease_errors.append("session closure failed")
+                    self.logger.error("Storage session closure failed; retirement is unsafe")
+                else:
+                    self._sessions.discard(session)
+
+            closer.add_done_callback(finished)
+            try:
+                await asyncio.shield(closer)
+            finally:
+                _storage_session.reset(token)
 
     @asynccontextmanager
     async def begin(self) -> AsyncIterator[AsyncSession]:
-        if not self._initialized or self.session_factory is None:
-            raise StorageError("Storage is not initialized")
-        async with self.session_factory() as session:
+        async with self.session() as session:
             async with session.begin():
                 yield session
 
     async def dispose(self) -> None:
+        """Close admission and drain leases for three seconds; never discard active writes."""
+        self.close_admission()
+        if self._dispose_task is None or (self._dispose_task.done() and self._dispose_task.exception() is not None):
+            self._dispose_task = asyncio.create_task(self._drain_and_dispose(), name="storage disposal")
+        await asyncio.shield(self._dispose_task)
+
+    def close_admission(self) -> None:
+        self._closing = True
+
+    async def _drain_and_dispose(self) -> None:
+        deadline = asyncio.get_running_loop().time() + 3
+        while self._sessions or self._connections or self._closers or (self._migration_task is not None and not self._migration_task.done()):
+            if asyncio.get_running_loop().time() >= deadline:
+                self.logger.error("Storage shutdown is incomplete: sessions=%s connections=%s", len(self._sessions), len(self._connections))
+                raise StorageShutdownError("Outstanding storage leases prevent safe retirement")
+            await asyncio.sleep(0.01)
+        if self._lease_errors:
+            raise StorageShutdownError("Storage session cleanup failed")
+        self._engine_admission["retired"] = True
         await self._dispose_engine()
         self._initialized = False
 

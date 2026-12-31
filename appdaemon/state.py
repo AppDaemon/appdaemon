@@ -1,4 +1,3 @@
-import asyncio
 import sys
 import threading
 import traceback
@@ -84,14 +83,14 @@ class State:
                     ns_cfg.writeback,
                     ns_cfg.persist,
                 )
-                self.AD.loop.create_task(coro)
+                self.AD.create_task(coro)
 
     @property
     def namespace_path(self) -> Path:
         return self.AD.config_dir / "namespaces"
 
     def start(self) -> None:
-        self.AD.loop.create_task(self.periodic_save(1.0), name="periodic save of hybrid namespaces")
+        self.AD.create_task(self.periodic_save(1.0), name="periodic save of hybrid namespaces")
 
     def stop(self) -> None:
         self.close_namespaces()
@@ -248,7 +247,7 @@ class State:
             for ns_file in state.filepath.parent.iterdir():
                 if ns_file.is_file() and ns_file.stem == state.filepath.stem:
                     try:
-                        await asyncio.to_thread(ns_file.unlink)
+                        await self.AD.run_in_executor(ns_file.unlink)
                         self.logger.debug("Removed persistent namespace file '%s'", ns_file.name)
                     except Exception as e:
                         self.logger.error('Error removing namespace file %s: %s', ns_file.name, e)
@@ -627,7 +626,7 @@ class State:
             self._record_state_revision(namespace, entity_id)
             self._publish_state_feed("removed", namespace, entity_id=entity_id)
             data = {"event_type": "__AD_ENTITY_REMOVED", "data": {"entity_id": entity_id}}
-            self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
+            self.AD.create_task(self.AD.events.process_event(namespace, data), cleanup=self.AD.in_shutdown_cleanup)
         elif self.state.get(namespace) is not None:
             self._record_state_revision(namespace, entity_id)
             if existed:
@@ -663,7 +662,7 @@ class State:
             "data": {"entity_id": entity, "state": state},
         }
 
-        self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
+        self.AD.create_task(self.AD.events.process_event(namespace, data), cleanup=self.AD.in_shutdown_cleanup)
 
     def get_state_simple(self, namespace, entity_id):
         # Simple sync version of get_state() primarily for use in entity objects, returns whole state for the entity
@@ -925,7 +924,7 @@ class State:
             # Schedule this rather than awaiting to avoid locking ourselves out
             #
             # await self.AD.events.process_event(namespace, data)
-            self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
+            self.AD.create_task(self.AD.events.process_event(namespace, data), cleanup=self.AD.in_shutdown_cleanup)
 
         if namespace != "admin" and isinstance(previous, dict):
             self.AD.activity.record_state(previous, self.state[namespace][entity])
@@ -1044,7 +1043,7 @@ class State:
                 try:
                     # This could take a while if there's been a lot of changes since the last save, so run it in a separate
                     # thread to avoid blocking the async event loop
-                    await asyncio.to_thread(ns.sync)
+                    await self.AD.run_in_executor(ns.sync)
                 except Exception:
                     self.logger.warning("Unexpected error saving namespace: %s", namespace)
                     return False
@@ -1057,6 +1056,7 @@ class State:
     def close_namespaces(self) -> None:
         """Close all the persistent namespaces, which includes saving them."""
         self.logger.debug("Closing all namespaces")
+        errors = []
         for ns, state in self.state.items():
             try:
                 match state:
@@ -1066,6 +1066,9 @@ class State:
             except Exception:
                 self.logger.error("Unexpected error saving namespace: %s", ns)
                 self.logger.error(traceback.format_exc())
+                errors.append(ns)
+        if errors:
+            raise RuntimeError(f"Failed to close {len(errors)} persistent namespaces")
 
     async def periodic_save(self, interval: TimeDeltaLike) -> None:
         """Periodically save all namespaces that are persistent with writeback_type 'hybrid'"""

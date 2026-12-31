@@ -89,17 +89,16 @@ class Threading:
         return len(self.threads)
 
     def stop(self):
-        """Stop all threads."""
+        """Signal workers without blocking the runtime loop."""
         for thread_name, thread in self.threads.items():
             match thread:
-                case {"queue": Queue() as q, "thread": Thread() as t}:
+                case {"queue": Queue() as q, "thread": Thread()}:
                     self.logger.debug("Stopping %s", thread_name)
                     q.put_nowait(None)
-                    try:
-                        t.join(timeout=1)
-                        self.logger.debug("Joined %s", thread_name)
-                    except RuntimeError as exc:
-                        self.logger.error("Error joining thread %s: %s", thread_name, exc)
+
+    @property
+    def live_threads(self) -> tuple[Thread, ...]:
+        return tuple(entry["thread"] for entry in self.threads.values() if isinstance(entry.get("thread"), Thread) and entry["thread"].is_alive())
 
     def _pin_settings(self):
         return {name: {"pinned": obj.pin_app, "pin_thread": obj.pin_thread} for name, obj in self.AD.app_management.objects.items()}
@@ -861,6 +860,9 @@ class Threading:
         """Apply any constraints and if they pass, dispatch the callback to the worker thread by using the ``select_q``
         method."""
 
+        if self.AD.stopping:
+            self.logger.debug("Discarding callback dispatch during runtime shutdown")
+            return False
         if self.AD.app_management.get_app_instance(name, args.get("objectid", "")) is None:
             return False
 
@@ -926,7 +928,7 @@ class Threading:
                 ):
                     return False
                 if asyncio.iscoroutinefunction(myargs["function"]):
-                    future = asyncio.ensure_future(self.async_worker(myargs))
+                    future = self.AD.create_task(self.async_worker(myargs))
                     self.AD.futures.add_future(name, future, myargs["objectid"])
                 else:
                     self.select_q(myargs)
@@ -950,7 +952,7 @@ class Threading:
             if asyncio.iscoroutinefunction(myargs["function"]):
                 if self.AD.app_management.get_app_instance(name, myargs.get("objectid", "")) is None:
                     return False
-                future = asyncio.ensure_future(self.async_worker(myargs))
+                future = self.AD.create_task(self.async_worker(myargs))
                 self.AD.futures.add_future(name, future, myargs["objectid"])
             else:
                 if self.AD.app_management.get_app_instance(name, myargs.get("objectid", "")) is None:

@@ -51,6 +51,8 @@ STREAM_POLICIES = {
     "get_log_sources": LOGS_READ,
     "get_log_file": LOGS_READ,
     "admin_runtime_inspection": STATE_READ,
+    "admin_runtime_reload": ADMINISTRATOR,
+    "admin_runtime_reload_status": ADMINISTRATOR,
     "admin_app_inventory": STATE_READ,
     "admin_app_configuration": ADMINISTRATOR,
     "admin_app_lifecycle": ADMINISTRATOR,
@@ -153,7 +155,7 @@ class ADStream:
                     for handler in self.handlers:
                         if self.handlers[handler].authed is True:  # if authenticated
                             # await self.handlers[handler]._event(data)
-                            asyncio.ensure_future(self.handlers[handler]._event(data, producer))
+                            self.AD.create_task(self.handlers[handler]._event(data, producer))
 
         except Exception as error:
             self.logger.error("-" * 60)
@@ -378,10 +380,24 @@ class RequestHandler:
                     "admin_app_lifecycle", "admin_app_lifecycle_status", "admin_app_lifecycle_impact",
                     "admin_plugin_lifecycle", "admin_plugin_lifecycle_status", "admin_plugin_lifecycle_impact",
                     "admin_extension_inventory", "admin_extension_details", "admin_extension_enablement",
+                    "admin_runtime_reload", "admin_runtime_reload_status",
                 },
             )
             handler = cast(Callable[[Any, Any], Awaitable[Any]], fn)
             data = await handler(request_data, request_id)
+            if msg["request_type"] == "admin_runtime_reload":
+                from appdaemon.stream.runtime_lifecycle import after_response
+                try:
+                    async with asyncio.timeout(2):
+                        return await self._response_success(msg, data)
+                except (OSError, RuntimeError, TimeoutError) as error:
+                    self.logger.warning(
+                        "Durable runtime reload acknowledgement unavailable (%s); reconcile operation %s",
+                        type(error).__name__, data["operation_id"],
+                    )
+                    return None
+                finally:
+                    after_response(self, data["operation_id"])
             if data is not None or request_id is not None:
                 return await self._response_success(msg, data)
         except AuthenticationRequired:
@@ -434,6 +450,14 @@ class RequestHandler:
             raise MutationError("invalid_argument", "Runtime inspection takes no arguments.")
         from appdaemon.stream.runtime_inspection import snapshot
         return await snapshot(self.AD)
+
+    async def admin_runtime_reload(self, data, request_id):
+        from appdaemon.stream.runtime_lifecycle import submit
+        return await submit(self, data)
+
+    async def admin_runtime_reload_status(self, data, request_id):
+        from appdaemon.stream.runtime_lifecycle import status
+        return status(self, data)
 
     async def admin_app_inventory(self, data, request_id):
         if data != {}:

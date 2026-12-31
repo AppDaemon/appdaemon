@@ -7,6 +7,8 @@ from typing import Any
 import tomli
 import tomli_w
 
+from .snapshot import read_bytes
+
 logger = logging.getLogger("AppDaemon._utility.file.toml")
 
 
@@ -16,8 +18,7 @@ def write_toml_config(path, **kwargs):
 
 
 def read_toml_config(path: Path, *, resolve_references: bool = True) -> dict[str, dict[str, Any]]:
-    with path.open("rb") as f:
-        config = tomli.load(f)
+    config = tomli.loads(read_bytes(path).decode("utf-8"))
 
     if not resolve_references:
         return config
@@ -30,8 +31,7 @@ def read_toml_config(path: Path, *, resolve_references: bool = True) -> dict[str
         secrets_file = path.with_name("secrets.toml")
 
     try:
-        with secrets_file.open("rb") as f:
-            secrets = tomli.load(f)
+        secrets = tomli.loads(read_bytes(secrets_file).decode("utf-8"))
     except FileNotFoundError:
         # We have no secrets
         secrets = None
@@ -74,11 +74,11 @@ def toml_sub(data, secrets, env):
             if r is not None:
                 key = r.group(1)
                 if secrets is None:
-                    print(f"ERROR: !secret used and no secrets file: '{data}'")
+                    raise ValueError("!secret used but no secrets file found")
                 elif key in secrets:
                     result = secrets[key]
                 else:
-                    print(f"ERROR: !secret ({key}) not found in secrets file")
+                    raise ValueError(f"!secret ({key}) not found in secrets file")
 
             r = re.search(r"^!env\s+(\w+)$", data)
             if r is not None:
@@ -86,6 +86,6 @@ def toml_sub(data, secrets, env):
                 if key in env:
                     result = env[key]
                 else:
-                    print(f"ERROR: !env ({key}) not found in environment")
+                    raise ValueError(f"!env ({key}) not found in environment")
 
     return result

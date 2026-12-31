@@ -42,6 +42,7 @@ class Futures:
 
         match future:
             case asyncio.Task() as task:
+                self.AD.own_task(task)
                 self.logger.debug(f"Registered a task for {app_name}: {task.get_name()}")
             case _:
                 self.logger.debug(f"Registered a future for {app_name}: {future}")

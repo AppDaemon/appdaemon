@@ -58,6 +58,7 @@ async def run_in_executor(self: Subsystem, fn: Callable[..., R], *args, **kwargs
     Returns:
         Whatever the function returns
     """
+    self.AD.require_runtime_work(cleanup=self.AD.in_shutdown_cleanup)
     function_name = unwrapped(fn).__qualname__
     executor_name = type(self.AD.executor).__name__
     self.AD.threading.logger.debug(f"Running {function_name} in the {executor_name}")
@@ -104,7 +105,7 @@ def sync_decorator(coro_func: Callable[P, Awaitable[R]]) -> Callable[P, R]:
 
         coro = coro_func(self, *args, **kwargs)
         if in_main_thread:
-            task = asyncio.create_task(coro)
+            task = ad.create_task(coro, cleanup=ad.in_shutdown_cleanup)
             ad.futures.add_future(self.name, task, getattr(self, "_managed_id", None))
             return task
         else:
@@ -133,7 +134,13 @@ def run_coroutine_threadsafe(self: "ADBase", coro: Coroutine[Any, Any, R], timeo
     timeout = parse_timedelta(timeout)
 
     if self.AD.loop.is_running():
-        future = asyncio.run_coroutine_threadsafe(coro, self.AD.loop)
+        async def tracked():
+            task = asyncio.current_task()
+            if task is not None:
+                self.AD.own_task(task)
+            return await coro
+
+        future = asyncio.run_coroutine_threadsafe(tracked(), self.AD.loop)
         self.AD.futures.add_future(self.name, future, getattr(self, "_managed_id", None))
         try:
             return future.result(timeout.total_seconds())

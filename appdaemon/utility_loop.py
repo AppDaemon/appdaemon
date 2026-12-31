@@ -91,7 +91,7 @@ class Utility:
 
     def start(self) -> None:
         """Starts the utility loop by creating the async task for the :meth:`~.utility_loop.Utility.loop` method."""
-        self.loop_task = self.AD.loop.create_task(self.loop(), name="utility_loop")
+        self.loop_task = self.AD.create_task(self.loop(), name="utility_loop")
         self.loop_task.add_done_callback(self._loop_final_status)
 
     def _loop_final_status(self, task: asyncio.Task) -> None:

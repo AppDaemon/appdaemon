@@ -105,6 +105,7 @@ class ADAPI:
         self.dialogflow_v = 2
 
     def _ensure_active_generation(self) -> str:
+        self.AD.require_runtime_work()
         managed = self.AD.app_management.objects.get(self.name)
         if managed is None or managed.id != self._managed_id or managed.retiring:
             raise RuntimeError(f"Application generation for '{self.name}' is no longer active")
@@ -1874,6 +1875,7 @@ class ADAPI:
         namespace = namespace if namespace is not None else self.namespace
         if check_existence:
             self._check_entity(namespace, entity_id)
+        self.AD.require_runtime_work(cleanup=self.AD.in_shutdown_cleanup)
         return await self.AD.state.set_state(
             name=self.name,
             namespace=namespace,
@@ -2146,7 +2148,7 @@ class ADAPI:
         if callback is None:
             return await coro
         else:
-            task = self.AD.loop.create_task(coro)
+            task = self.AD.create_task(coro, cleanup=self.AD.in_shutdown_cleanup)
             task.add_done_callback(lambda f: callback(f.result()))
 
     # Sequences
@@ -3908,7 +3910,7 @@ class ADAPI:
             except asyncio.CancelledError:
                 pass
 
-        task = self.AD.loop.create_task(coro, name=name)
+        task = self.AD.create_task(coro, name=name, cleanup=self.AD.in_shutdown_cleanup)
         if callback is not None:
             self.logger.debug("Adding add_done_callback for future %s for %s", task, self.name)
             # Use the native python mechanism to add a callback to the task.

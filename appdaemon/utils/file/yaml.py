@@ -5,6 +5,8 @@ from typing import Any
 
 import yaml
 
+from .snapshot import read_bytes
+
 logger = logging.getLogger("AppDaemon._utility.file.yaml")
 
 
@@ -61,21 +63,24 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     # Read config file using include directory
     #
 
-    yaml.add_constructor("!include", _include_yaml, Loader=yaml.SafeLoader)
+    class ConfigLoader(yaml.SafeLoader):
+        pass
+
+    ConfigLoader.add_constructor("!include", _include_yaml)
 
     #
     # Read config file using environment variables
     #
 
-    yaml.add_constructor("!env_var", _env_var_yaml, Loader=yaml.SafeLoader)
+    ConfigLoader.add_constructor("!env_var", _env_var_yaml)
 
     #
     # Initially load file to see if secret directive is present
     #
-    yaml.add_constructor("!secret", _dummy_secret, Loader=yaml.SafeLoader)
-    with file.open("r", encoding="utf-8") as yamlfd:
-        logger.debug("Reading config file: %s", file)
-        config = yaml.safe_load(yamlfd)
+    ConfigLoader.add_constructor("!secret", _dummy_secret)
+    data = read_bytes(file).decode("utf-8")
+    logger.debug("Reading config file: %s", file)
+    config = yaml.load(data, Loader=ConfigLoader)
 
     # No need to keep processing if the file is empty
     if not bool(config):
@@ -89,11 +94,10 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     #
     # Read Secrets
     #
+    secrets = None
     try:
         if secrets_file.exists():
-            with secrets_file.open("r", encoding="utf-8") as yamlfd:
-                global secrets
-                secrets = yaml.safe_load(yamlfd)
+            secrets = yaml.safe_load(read_bytes(secrets_file).decode("utf-8"))
     except Exception:
         print(
             "ERROR",
@@ -105,24 +109,19 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     # Read config file again, this time with secrets
     #
 
-    yaml.add_constructor("!secret", _secret_yaml, Loader=yaml.SafeLoader)
+    def secret_yaml(loader, node):
+        if secrets is None:
+            raise ValueError("!secret used but no secrets file found")
+        if node.value not in secrets:
+            raise ValueError("{} not found in secrets file".format(node.value))
+        return secrets[node.value]
 
-    with file.open("r", encoding="utf-8") as yamlfd:
-        return yaml.safe_load(yamlfd)
+    ConfigLoader.add_constructor("!secret", secret_yaml)
+    return yaml.load(data, Loader=ConfigLoader)
 
 
 def _dummy_secret(loader, node):
     pass
-
-
-def _secret_yaml(loader, node):
-    if secrets is None:
-        raise ValueError("!secret used but no secrets file found")
-
-    if node.value not in secrets:
-        raise ValueError("{} not found in secrets file".format(node.value))
-
-    return secrets[node.value]
 
 
 def _env_var_yaml(loader, node):
@@ -138,5 +137,4 @@ def _include_yaml(loader, node):
     if not os.path.isfile(filename) or filename.split(".")[-1] != "yaml":
         raise ValueError("{} is not a valid yaml file".format(filename))
 
-    with open(filename, "r", encoding="utf-8") as f:
-        return yaml.load(f, Loader=yaml.SafeLoader)
+    return yaml.load(read_bytes(Path(filename)).decode("utf-8"), Loader=type(loader))

@@ -76,6 +76,7 @@ def production_main(tmp_path: Path, logging_obj, loop, *, transport="ws"):
     main = object.__new__(ADMain)
     main.loop = loop
     main.model = model
+    main._configuration_sources = {}
     main.logging = logging_obj
     main.logger = logging.getLogger("test.production")
     main.dep_manager = DependencyManager(python_files=[], config_files=[])

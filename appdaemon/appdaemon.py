@@ -2,11 +2,12 @@ import asyncio
 import os
 import threading
 from asyncio import AbstractEventLoop
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from contextvars import ContextVar, copy_context
+from functools import partial
 from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, Literal, TypeVar
 
 from .admin_loop import AdminLoop
 from .app_management import AppManagement
@@ -27,11 +28,16 @@ from .utility_loop import Utility
 from .extensions import ExtensionManager
 from .housekeeping import Housekeeping
 from .runtime_activity import RuntimeActivity
+from .runtime import RuntimeConstructionError, RuntimeExecutor, RuntimeImportPaths, RuntimeShutdownError, ShutdownResult
+
+T = TypeVar("T")
+_shutdown_cleanup: ContextVar["AppDaemon | None"] = ContextVar("runtime_shutdown_cleanup", default=None)
 
 if TYPE_CHECKING:
     from .http import HTTP
     from .logging import Logging
     from .models.config.misc import StorageConfig
+    from .supervisor import RuntimeSupervisor
 
 
 class AppDaemon:
@@ -82,7 +88,7 @@ class AppDaemon:
     loop: AbstractEventLoop
     """Main asyncio event loop
     """
-    executor: ThreadPoolExecutor
+    executor: RuntimeExecutor
     """Executes functions from a pool of async threads. Configured with the ``threadpool_workers`` key. Defaults to 10.
     """
     exit_stack: ExitStack
@@ -106,7 +112,13 @@ class AppDaemon:
 
     admin_loop: "AdminLoop"
     http: "HTTP | None" = None
+    runtime_supervisor: "RuntimeSupervisor | None" = None
+    _runtime_generation: str | None = None
     global_lock: RLock = RLock()
+
+    @property
+    def runtime_generation(self) -> str | None:
+        return self._runtime_generation
 
     stop_event: asyncio.Event
     """Flag to indicate that AppDaemon is stopping. Set by :meth:`~.appdaemon.AppDaemon.stop` and checked by subsystems."""
@@ -126,13 +138,33 @@ class AppDaemon:
         self.logging = logging
         self.loop = loop
         self.exit_stack = exit_stack if exit_stack is not None else ExitStack()
+        self.shutdown_state: Literal["running", "stopping", "safe", "unsafe"] = "running"
+        self.shutdown_result: ShutdownResult | None = None
+        self._shutdown_task: asyncio.Task[ShutdownResult] | None = None
+        self._namespace_executor: RuntimeExecutor | None = None
+        self._runtime_tasks: set[asyncio.Task[Any]] = set()
+        self.stop_event = asyncio.Event()
+        self.import_path_ownership = RuntimeImportPaths()
         self.config = ad_config_model
         self.booted = "booting"
         self.logger = logging.get_logger()
         self.logging.register_ad(self)  # needs to go last to reference the config object
-        self.activity = RuntimeActivity(self)
+        self._construction_failure: str | None = None
         self._shutdown_logger = self.logging.get_child("_shutdown")
-        self.stop_event = asyncio.Event()
+        try:
+            self._construct_subsystems(extension_config, storage_config, auth_config)
+        except Exception as error:
+            self._construction_failure = type(error).__name__
+            self.stopping = True
+            raise RuntimeConstructionError(self) from error
+
+    def _construct_subsystems(
+        self,
+        extension_config: dict[str, Any] | None,
+        storage_config: "StorageConfig | None",
+        auth_config: Any | None,
+    ) -> None:
+        self.activity = RuntimeActivity(self)
         storage_url = getattr(storage_config, "url", None) if storage_config is not None else None
         self.storage = Storage(self.config_dir, storage_url, logger=self.logging.get_child("storage"))
         self._database_ownership = self.storage.database_ownership()
@@ -182,7 +214,9 @@ class AppDaemon:
             self.app_management = AppManagement(self)
 
         self.threading = Threading(self)
-        self.executor = ThreadPoolExecutor(max_workers=self.threadpool_workers)
+        self.executor = RuntimeExecutor(
+            self.threadpool_workers, lambda: self.require_runtime_work(cleanup=self.in_shutdown_cleanup)
+        )
         self.utility = Utility(self)
         self.admin_loop = AdminLoop(self)
         self.plugins = PluginManagement(self, self.config.plugins)
@@ -395,6 +429,7 @@ class AppDaemon:
 
         Note: The scheduler is started by the utility loop after plugins are ready.
         """
+        self.require_runtime_work()
         self.logger.debug("Starting AppDaemon")
         self.thread_async.start()
         self.utility.start()
@@ -402,94 +437,206 @@ class AppDaemon:
 
     async def initialize(self) -> None:
         """Initialize persistence before normal subsystems begin execution."""
-        self._database_ownership.acquire()
+        self.require_runtime_work()
         try:
+            self._database_ownership.acquire()
             await self.storage.initialize()
             await self.auth.initialize()
             await self.housekeeping.start()
         except BaseException:
-            try:
-                await self.housekeeping.stop()
-                await self.auth.dispose()
-            finally:
-                await self.storage.dispose()
-                self._database_ownership.release()
+            await self.stop()
             raise
 
-    async def stop(self) -> None:
-        """Stop AppDaemon by calling the stop method of the subsystems.
+    @property
+    def in_shutdown_cleanup(self) -> bool:
+        return _shutdown_cleanup.get() is self and self.shutdown_state == "stopping"
 
-        This does not stop the event loop, but waits for all the existings tasks to finish before returning, which has a 3s timeout.
+    def require_runtime_work(self, *, cleanup: bool = False) -> None:
+        if self.stopping and not (cleanup and self.in_shutdown_cleanup):
+            raise RuntimeShutdownError("The AppDaemon runtime is shutting down; new operational work is not accepted")
 
-        - :meth:`AppManagement <appdaemon.app_management.AppManagement.stop>`
-        - :meth:`ThreadAsync <appdaemon.thread_async.ThreadAsync.stop>`
-        - :meth:`Plugins <appdaemon.plugin_management.Plugins.stop>`
-        - :meth:`Scheduler <appdaemon.scheduler.Scheduler.stop>`
-        - :meth:`State <appdaemon.state.State.stop>`
-        """
-        if self.stopping:
-            self._shutdown_logger.debug("AppDaemon.stop() already running, skipping duplicate call")
-            return
+    def own_task(self, task: asyncio.Task[T]) -> asyncio.Task[T]:
+        if task not in self._runtime_tasks:
+            self._runtime_tasks.add(task)
+            task.add_done_callback(self._runtime_tasks.discard)
+        return task
 
+    def create_task(self, coroutine: Coroutine[Any, Any, T], *, name: str | None = None, cleanup: bool = False) -> asyncio.Task[T]:
+        try:
+            self.require_runtime_work(cleanup=cleanup)
+        except RuntimeShutdownError:
+            coroutine.close()
+            raise
+        return self.own_task(self.loop.create_task(coroutine, name=name))
+
+    async def run_in_executor(self, function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        self.require_runtime_work(cleanup=self.in_shutdown_cleanup)
+        future = self.loop.run_in_executor(self.executor, partial(copy_context().run, function, *args, **kwargs))
+
+        async def wait_for_work() -> T:
+            return await future
+
+        return await self.create_task(wait_for_work(), name="runtime executor work", cleanup=self.in_shutdown_cleanup)
+
+    async def stop(self) -> ShutdownResult:
+        """Share one bounded retirement operation; unsafe results prohibit replacement."""
+        if asyncio.current_task() in self._runtime_tasks:
+            raise RuntimeShutdownError("A runtime-owned task cannot await its own retirement")
+        if self._shutdown_task is None:
+            self.stopping = True
+            self.shutdown_state = "stopping"
+            self._shutdown_task = self.loop.create_task(self._retire_runtime(), name="runtime shutdown")
+        return await asyncio.shield(self._shutdown_task)
+
+    async def _retire_runtime(self) -> ShutdownResult:
+        try:
+            return await self._stop_runtime()
+        except Exception as error:
+            self._shutdown_logger.exception("Unexpected runtime retirement failure; replacement is prohibited")
+            if hasattr(self, "storage"):
+                self.storage.close_admission()
+            self.shutdown_state = "unsafe"
+            self.shutdown_result = ShutdownResult("unsafe", (f"retirement: {type(error).__name__}",))
+            return self.shutdown_result
+
+    async def _shutdown_phase(self, name: str, coroutine: Coroutine[Any, Any, Any], failures: list[str], timeout: float = 3) -> None:
+        async def execute() -> None:
+            token = _shutdown_cleanup.set(self)
+            try:
+                await coroutine
+            finally:
+                _shutdown_cleanup.reset(token)
+
+        task = self.own_task(self.loop.create_task(execute(), name=f"shutdown {name}"))
+        done, pending = await asyncio.wait({task}, timeout=timeout)
+        if pending:
+            task.cancel()
+            failures.append(f"{name}: timeout")
+            self._shutdown_logger.error("Runtime shutdown phase '%s' timed out; retirement is unsafe", name)
+        elif task.cancelled():
+            failures.append(f"{name}: cancelled")
+            self._shutdown_logger.error("Runtime shutdown phase '%s' was cancelled", name)
+        elif done and (error := task.exception()) is not None:
+            failures.append(f"{name}: {type(error).__name__}")
+            self._shutdown_logger.error("Runtime shutdown phase '%s' failed (%s)", name, type(error).__name__)
+
+    async def _stop_runtime(self) -> ShutdownResult:
         self._shutdown_logger.info("Stopping AppDaemon")
-        self.stopping = True
-        await self.admin_loop.stop()
-
+        failures: list[str] = []
+        if self._construction_failure is not None:
+            failures.append(f"construction: {self._construction_failure}")
+        outstanding: list[str] = []
+        if hasattr(self, "admin_loop"):
+            await self._shutdown_phase("statistics", self.admin_loop.stop(), failures)
         if self.http is not None:
-            await self.http.stop_server()
-
+            await self._shutdown_phase("http", self.http.stop_server(), failures, timeout=5)
+        if (utility := getattr(self, "utility", None)) is not None and (task := getattr(utility, "loop_task", None)) is not None:
+            async def stop_monitoring() -> None:
+                if task.done():
+                    return
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            await self._shutdown_phase("monitoring", stop_monitoring(), failures)
+        if self.apps_enabled and hasattr(self, "app_management"):
+            await self._shutdown_phase("applications", self.app_management.stop(), failures)
         if hasattr(self, "extensions"):
-            try:
-                await asyncio.wait_for(self.extensions.stop(), timeout=10)
-            except asyncio.TimeoutError:
-                self._shutdown_logger.warning("Timed out stopping extensions, continuing shutdown")
-
-        # Subsystems are able to create tasks during their stop methods
-        if self.apps_enabled:
-            try:
-                await asyncio.wait_for(self.app_management.stop(), timeout=3)
-            except asyncio.TimeoutError:
-                self._shutdown_logger.warning("AppManagement stop timed out, continuing shutdown")
-        if self.thread_async is not None:
+            await self._shutdown_phase("extensions", self.extensions.stop(), failures, timeout=10)
+        if hasattr(self, "plugins"):
+            await self._shutdown_phase("plugins", self.plugins.stop(), failures)
+        if hasattr(self, "thread_async"):
             self.thread_async.stop()
-        if self.plugins is not None:
-            try:
-                await asyncio.wait_for(self.plugins.stop(), timeout=1)
-            except asyncio.TimeoutError:
-                self._shutdown_logger.warning("Timed out stopping plugins, continuing shutdown")
-        self.sched.stop()
-        self.state.stop()
-        self.threading.stop()
-        await self.housekeeping.stop()
-        await self.auth.dispose()
-        await self.storage.dispose()
+        if hasattr(self, "sched"):
+            self.sched.stop()
+        if hasattr(self, "threading"):
+            self.threading.stop()
+        if hasattr(self, "housekeeping"):
+            await self._shutdown_phase("housekeeping", self.housekeeping.stop(), failures)
+
+        tasks = {task for task in self._runtime_tasks if not task.done()}
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=3)
+            if pending:
+                outstanding.append(f"runtime tasks: {len(pending)}")
+        if hasattr(self, "executor"):
+            self.executor.shutdown(wait=False, cancel_futures=True)
+        if self.http is not None:
+            self.http.executor.shutdown(wait=False, cancel_futures=True)
+        deadline = self.loop.time() + 3
+        while self.loop.time() < deadline:
+            executor_threads = self.executor.live_threads if hasattr(self, "executor") else ()
+            app_threads = self.threading.live_threads if hasattr(self, "threading") else ()
+            http_threads = self.http.executor.live_threads if self.http is not None else ()
+            if not executor_threads and not app_threads and not http_threads:
+                break
+            await asyncio.sleep(0.01)
+        if hasattr(self, "executor") and self.executor.live_threads:
+            outstanding.append(f"executor threads: {len(self.executor.live_threads)}")
+        if hasattr(self, "threading") and self.threading.live_threads:
+            outstanding.append(f"application threads: {len(self.threading.live_threads)}")
+        if self.http is not None and self.http.executor.live_threads:
+            outstanding.append(f"http executor threads: {len(self.http.executor.live_threads)}")
+
+        # Retain persistence ownership while old execution can still write to it.
+        if not outstanding:
+            if hasattr(self, "state"):
+                namespace_executor = RuntimeExecutor(1, lambda: self.require_runtime_work(cleanup=self.in_shutdown_cleanup))
+                self._namespace_executor = namespace_executor
+
+                async def close_namespaces() -> None:
+                    await self.loop.run_in_executor(namespace_executor, self.state.stop)
+
+                await self._shutdown_phase("namespaces", close_namespaces(), failures)
+                namespace_executor.shutdown(wait=False, cancel_futures=True)
+                deadline = self.loop.time() + 3
+                while namespace_executor.live_threads and self.loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                if namespace_executor.live_threads:
+                    outstanding.append("persistent namespace cleanup thread")
+        if not outstanding:
+            if hasattr(self, "auth"):
+                await self._shutdown_phase("authorization", self.auth.dispose(), failures)
+            if hasattr(self, "storage"):
+                await self._shutdown_phase("storage", self.storage.dispose(), failures, timeout=4)
+        if self.http is not None and (self.http.runner is not None or self.http.site is not None):
+            outstanding.append("http listener or runner")
+        if hasattr(self, "extensions") and (
+            self.extensions.active_instances or self.extensions.active_contexts or self.extensions._failed_retirements
+        ):
+            outstanding.append("extension instances or contexts")
+        pending = [task for task in self._runtime_tasks if not task.done()]
+        if pending and not any(item.startswith("runtime tasks:") for item in outstanding):
+            outstanding.append(f"runtime tasks: {len(pending)}")
+        if hasattr(self, "storage") and self.storage.engine is not None:
+            outstanding.append("storage engine or leases")
+        if self.apps_enabled and hasattr(self, "app_management") and self.app_management.get_managed_app_names(include_globals=False, running=True):
+            outstanding.append("running applications")
+        if failures or outstanding:
+            if hasattr(self, "storage"):
+                self.storage.close_admission()
+            self.shutdown_state = "unsafe"
+            self.shutdown_result = ShutdownResult("unsafe", tuple(failures), tuple(outstanding))
+            self._shutdown_logger.error(
+                "AppDaemon retirement is unsafe: phases=%s resources=%s. Operator-directed process recovery is required.",
+                failures, outstanding,
+            )
+            return self.shutdown_result
+
+        self.exit_stack.close()
+        self.import_path_ownership.close()
+        if hasattr(self, "thread_async"):
+            self.thread_async.clear()
+        self.logging.unregister_ad(self, keep_binding=True)
         self._database_ownership.release()
-
-        self.executor.shutdown(wait=True)
-
-        # This creates a task that will wait for all the ones that were running when stop() was called to finish
-        # before stopping the event loop. This allows subsystems to create tasks during their own stop methods
-        current_task = asyncio.current_task()
-        running_tasks = [task for task in asyncio.all_tasks() if task is not current_task]
-        if running_tasks:
-            all_coro = asyncio.wait(running_tasks, return_when=asyncio.ALL_COMPLETED, timeout=3)
-            gather_task = asyncio.create_task(all_coro, name="appdaemon_stop_tasks")
-            gather_task.add_done_callback(lambda _: self.logger.debug("All tasks finished"))
-            self._shutdown_logger.debug("Waiting for tasks %s to finish...", len(running_tasks))
-
-            # These is left here for future debugging purposes
-            # await asyncio.sleep(2.0)
-            # still_running = [
-            #     task
-            #     for task in asyncio.all_tasks()
-            #     if task is not current_task and task is not gather_task and not task.done()
-            # ]
-            # self._shutdown_logger.debug("%s tasks still running after 2 seconds", len(still_running))
-            # if still_running:
-            #     for task in still_running:
-            #         self._shutdown_logger.debug("Still running: %s", task.get_name())
-
-            await gather_task
+        self.logging.unregister_ad(self)
+        self.shutdown_state = "safe"
+        self.shutdown_result = ShutdownResult("safe")
+        self._shutdown_logger.info("AppDaemon runtime retired safely")
+        return self.shutdown_result
 
     #
     # Utilities

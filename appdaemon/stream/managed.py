@@ -190,7 +190,7 @@ class ManagedADStream(ADStream):
             if len(handler._pending_deliveries) >= self.MAX_PENDING_DELIVERIES:
                 handler._invalidate("slow_consumer")
                 continue
-            task = asyncio.create_task(handler._event(data, producer))
+            task = self.AD.create_task(handler._event(data, producer))
             handler._pending_deliveries.add(task)
             task.add_done_callback(handler._delivery_finished)
 
@@ -331,7 +331,8 @@ class ManagedRequestHandler(RequestHandler):
         for task in tuple(self._active_requests):
             if task is not current:
                 task.cancel()
-        self.adstream._track_close(asyncio.create_task(self._close_invalidated(reason, audit)))
+        task = self.AD.own_task(asyncio.create_task(self._close_invalidated(reason, audit)))
+        self.adstream._track_close(task)
 
     async def _close_invalidated(self, reason, audit):
         try:
@@ -402,7 +403,7 @@ class ManagedRequestHandler(RequestHandler):
                 os.close(fd)
 
         try:
-            return await asyncio.to_thread(read_file)
+            return await self.AD.run_in_executor(read_file)
         except OSError:
             raise RequestHandlerException("log file is unavailable") from None
 
@@ -476,7 +477,7 @@ class ManagedRequestHandler(RequestHandler):
                     return
                 if handle in self._log_feeds and not self._invalidated:
                     subscription, _ = self._log_feeds[handle]
-                    task = asyncio.create_task(self._deliver_log_feed(handle, subscription, msg["request_id"], data["epoch"], data["sequence"]))
+                    task = self.AD.create_task(self._deliver_log_feed(handle, subscription, msg["request_id"], data["epoch"], data["sequence"]))
                     self._log_feeds[handle] = (subscription, task)
                     self._pending_deliveries.add(task)
                     task.add_done_callback(self._delivery_finished)
@@ -505,7 +506,7 @@ class ManagedRequestHandler(RequestHandler):
             return
         if handle in self._state_feeds and not self._invalidated:
             subscription, _ = self._state_feeds[handle]
-            task = asyncio.create_task(self._deliver_state_feed(handle, subscription, msg["request_id"]))
+            task = self.AD.create_task(self._deliver_state_feed(handle, subscription, msg["request_id"]))
             self._state_feeds[handle] = (subscription, task)
             self._pending_deliveries.add(task)
             task.add_done_callback(self._delivery_finished)
@@ -676,6 +677,11 @@ class ManagedRequestHandler(RequestHandler):
             self._authorization = (context.effective_capabilities, identity["is_administrator"])
             self.adstream._register(self)
             self.access.info("New Stream client connected")
+            supervisor = self.AD.runtime_supervisor
+            self._runtime_reload_negotiated = (
+                not legacy_attempt and identity["is_administrator"] and supervisor is not None
+                and supervisor.journal is not None and not supervisor.journal_error and self.AD is supervisor.active
+            )
             return {
                 "version": utils.__version__,
                 "stream_version": STREAM_PROTOCOL_VERSION,
@@ -693,7 +699,8 @@ class ManagedRequestHandler(RequestHandler):
                 ] + ([] if legacy_attempt else [
                     "admin_extensions_inspection_v1",
                     "admin_extension_enablement_v1",
-                ]),
+                ]) + (["admin_runtime_reload_v1"] if self._runtime_reload_negotiated else []),
+                **({"runtime": supervisor.metadata()} if self._runtime_reload_negotiated else {}),
                 "auth": identity,
             }
         finally:

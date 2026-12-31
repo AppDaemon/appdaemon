@@ -14,7 +14,8 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from threading import BoundedSemaphore
 from types import MappingProxyType
-from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, TypeVar
+
 from uuid import uuid4
 
 import bcrypt
@@ -30,6 +31,8 @@ from sqlalchemy.sql import ColumnElement
 
 from .storage import Base, Storage
 from .auth_rate_limit import AuthRateLimiter
+
+R = TypeVar("R")
 
 _DUMMY_PASSWORD_HASH = "$argon2id$v=19$m=65536,t=3,p=4$7/4zXeymVq5pRiMDC/loDA$gFFaGWwQJk1BfmJYrobagiLu8t0Y5TfAnP9m5MwUrng"
 
@@ -666,8 +669,13 @@ class AuthManager:
     def _schedule_runtime_recovery(self) -> None:
         if self._disposed or self._published_runtime is None:
             return
+        if self.ad is not None and self.ad.stopping:
+            self.logger.warning("Authorization runtime recovery cannot start during AppDaemon retirement")
+            return
         if self._recovery_task is None or self._recovery_task.done():
             self._recovery_task = asyncio.create_task(self._recover_runtime_state())
+            if self.ad is not None:
+                self.ad.own_task(self._recovery_task)
             self._recovery_task.add_done_callback(self._runtime_recovery_finished)
 
     def _runtime_recovery_finished(self, task: asyncio.Task[None]) -> None:
@@ -1006,7 +1014,7 @@ class AuthManager:
                 except (ValueError, UnicodeError):
                     return False
 
-        return await asyncio.to_thread(verify)
+        return await self._run_blocking(verify)
 
     async def _audit_legacy(self, context: AuthContext | None, method: str, source: str | None) -> None:
         await self._audit(
@@ -1033,7 +1041,7 @@ class AuthManager:
             with self._hash_semaphore:
                 return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(self._legacy_work_factor)).decode("ascii")
 
-        return await asyncio.to_thread(create)
+        return await self._run_blocking(create)
 
     async def authenticate_legacy_http(
         self,
@@ -1174,7 +1182,7 @@ class AuthManager:
             finally:
                 self._hash_semaphore.release()
 
-        return await asyncio.to_thread(_hash)
+        return await self._run_blocking(_hash)
 
     async def verify_password(self, password: str, encoded: str) -> bool:
         def _verify() -> bool:
@@ -1190,10 +1198,15 @@ class AuthManager:
             finally:
                 self._hash_semaphore.release()
 
-        return await asyncio.to_thread(_verify)
+        return await self._run_blocking(_verify)
 
     async def password_hash_needs_rehash(self, encoded: str) -> bool:
-        return await asyncio.to_thread(self._password_hasher.check_needs_rehash, encoded)
+        return await self._run_blocking(self._password_hasher.check_needs_rehash, encoded)
+
+    async def _run_blocking(self, function: Callable[..., R], *args: Any) -> R:
+        if self.ad is not None:
+            return await self.ad.run_in_executor(function, *args)
+        return await asyncio.to_thread(function, *args)
 
     @staticmethod
     def _validate_username(username: str) -> None:

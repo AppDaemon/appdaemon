@@ -1,5 +1,4 @@
 import asyncio
-import concurrent.futures
 import json
 import os
 import re
@@ -36,6 +35,7 @@ from . import health
 from .admin import Admin
 from .dashboard import Dashboard
 from .models.config import MainConfig
+from .runtime import RuntimeExecutor
 from .stream.adstream import ADStream
 from .utils.file import find_path
 from .utils.functools import convert_json, has_expanded_kwargs
@@ -184,7 +184,7 @@ class HTTP:
     """Reference to the AppDaemon container object
     """
     name: str = "_http"
-    executor: concurrent.futures.ThreadPoolExecutor
+    executor: RuntimeExecutor
 
     start_event: asyncio.Event
 
@@ -289,6 +289,7 @@ class HTTP:
                 self.app.router.add_get("/api/appdaemon/auth/me", self.managed_auth.identity)
             else:
                 self.app = web.Application()
+            self.app.middlewares.insert(0, self.runtime_admission)
 
             if "headers" in self.http:
                 self.app.on_response_prepare.append(self.add_response_headers)
@@ -307,7 +308,7 @@ class HTTP:
                 )
             else:
                 self.stream = ADStream(self.AD, self.app, self.transport)
-            self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+            self.executor = RuntimeExecutor(5, lambda: self.AD.require_runtime_work(cleanup=self.AD.in_shutdown_cleanup))
 
             if self.ssl_certificate is not None and self.ssl_key is not None:
                 self.context = ssl.SSLContext(ssl.PROTOCOL_SSLv23)
@@ -382,7 +383,7 @@ class HTTP:
             # loop.create_task(f)
 
             if self.dashboard_obj is not None:
-                self.loop.create_task(self.update_rss())
+                self.AD.create_task(self.update_rss())
 
         except Exception:
             self.logger.error("-" * 60)
@@ -407,7 +408,7 @@ class HTTP:
 
     def __enter__(self, *args, **kwargs) -> asyncio.Event:
         self.start_event = asyncio.Event()
-        self._start_task = self.AD.loop.create_task(self.start_server())
+        self._start_task = self.AD.create_task(self.start_server())
         self._start_task.add_done_callback(lambda t: self.start_event.set())
         return self.start_event
 
@@ -538,6 +539,12 @@ class HTTP:
             await self.runner.cleanup()
             self.runner = None
         self.logger.info("Stopped HTTP server gracefully")
+
+    @web.middleware
+    async def runtime_admission(self, request: web.Request, handler) -> web.StreamResponse:
+        if self.AD.stopping:
+            raise web.HTTPServiceUnavailable(text="AppDaemon is shutting down")
+        return await handler(request)
 
     async def add_response_headers(self, request, response):
         for header, value in self.http["headers"].items():
@@ -1354,7 +1361,7 @@ class HTTP:
             self.access.debug("Web Call to %s for %s", route, name)
 
             try:
-                task = asyncio.create_task(callback(request, rargs))
+                task = self.AD.create_task(callback(request, rargs))
                 self.AD.futures.add_future(name, task, route_record["objectid"])
                 return await task
             except asyncio.CancelledError:

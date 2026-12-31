@@ -167,7 +167,7 @@ class AppManagement:
         self.lifecycle_operations: deque[LifecycleOperation] = deque(maxlen=256)
 
         # Add Path for adbase
-        sys.path.insert(0, os.path.dirname(__file__))
+        self.AD.import_path_ownership.add(os.path.dirname(__file__))
 
         #
         # Register App Services
@@ -256,7 +256,8 @@ class AppManagement:
         """
         if self.AD.apps_enabled:
             self.logger.debug("Stopping the app management subsystem")
-            await self.check_app_updates(mode=UpdateMode.TERMINATE)
+            if self.get_managed_app_names():
+                await self.check_app_updates(mode=UpdateMode.TERMINATE)
             await self.AD.events.process_event("global", {"event_type": "appd_stopped", "data": {}})
             self.logger.debug("All apps stopped")
 
@@ -418,6 +419,7 @@ class AppManagement:
                 return obj
 
     def require_app_generation(self, name: str, objectid: str) -> ManagedObject:
+        self.AD.require_runtime_work()
         managed = self.objects.get(name)
         if not isinstance(managed, ManagedObject) or managed.type != "app" or managed.id != objectid or managed.retiring:
             raise RuntimeError(f"Application generation for '{name}' is no longer active")
@@ -649,6 +651,8 @@ class AppManagement:
         impact_revision: str | None = None,
         validate_impact: bool = True,
     ) -> None:
+        if self.AD.stopping:
+            raise LifecycleRequestRejected("conflict", "The AppDaemon runtime is shutting down.")
         config = self.app_config.root.get(app_name)
         if not isinstance(config, AppConfig):
             raise LifecycleRequestRejected("not_found", "The configured application is unavailable.")
@@ -1043,7 +1047,7 @@ class AppManagement:
                     except Exception:
                         self.logger.exception("Application lifecycle audit failed for '%s'", app_name)
 
-        asyncio.create_task(run())
+        self.AD.create_task(run(), name=f"application lifecycle {app_name}")
         return operation
 
     @staticmethod
@@ -1119,6 +1123,7 @@ class AppManagement:
         if self.objects.get(app_name) is managed:
             await self.set_state(app_name, state=INITIALIZING)
         self.logger.info(f"Calling initialize() for {app_name}")
+        managed.termination_complete = False
         # Tasks started here keep this context, so don't inherit it from a log callback that starts the app
         token = log_event_processing.set(None)
         try:
@@ -1232,7 +1237,7 @@ class AppManagement:
         termination_succeeded = True
         cancelled = False
         try:
-            if terminate := getattr(managed.object, "terminate", None):
+            if not managed.termination_complete and (terminate := getattr(managed.object, "terminate", None)):
                 self.logger.info("Calling terminate() for '%s'", app_name)
                 if asyncio.iscoroutinefunction(terminate):
                     await terminate()
@@ -1260,6 +1265,8 @@ class AppManagement:
                 )
             termination_succeeded = False
 
+        if termination_succeeded:
+            managed.termination_complete = True
         cleanup_succeeded = True
         self.logger.debug("Cleaning up app '%s' generation %s", app_name, managed.id)
         try:
@@ -1347,7 +1354,18 @@ class AppManagement:
         if errors:
             raise RuntimeError(f"Failed to clean up {len(errors)} resource type(s) for app '{app_name}'") from errors[0]
 
+    def _reject_shutdown_operation(self, app_name: str, requested: Literal["start", "stop", "restart"]) -> bool:
+        if not self.AD.stopping or (requested == "stop" and self.AD.in_shutdown_cleanup):
+            return False
+        managed = self.objects.get(app_name)
+        operation = self._new_lifecycle_operation(app_name, requested, managed.id if isinstance(managed, ManagedObject) else None)
+        self._finish_lifecycle_operation(operation, "blocked", RuntimeError("RuntimeShuttingDown"))
+        self.logger.warning("Rejecting app %s for '%s' during runtime shutdown", requested, app_name)
+        return True
+
     async def start_app(self, app_name: str, *, expected_config_revision: str | None = None) -> None:
+        if self._reject_shutdown_operation(app_name, "start"):
+            return
         lifecycle_path = _lifecycle_path.get()
         if self._scanner_conflicts_with_external_operation(app_name):
             operation = self._new_lifecycle_operation(
@@ -1555,6 +1573,9 @@ class AppManagement:
         Returns:
             bool: Whether stopping was successful or not
         """
+        if self.AD.stopping and not self.AD.in_shutdown_cleanup:
+            self._reject_shutdown_operation(app_name, "stop")
+            return False
         managed = self.objects.get(app_name)
         if operation is None:
             operation = self._new_lifecycle_operation(
@@ -1624,6 +1645,8 @@ class AppManagement:
                 return True
 
     async def restart_app(self, app: str) -> None:
+        if self._reject_shutdown_operation(app, "restart"):
+            return
         await self._start_configured_app(app, restart=True)
 
     def _reserve_app_start(self, app_name: str) -> asyncio.Event:
@@ -1696,7 +1719,7 @@ class AppManagement:
                 if reservation is not None:
                     self._release_app_start(app_name, reservation)
 
-        asyncio.create_task(run())
+        self.AD.create_task(run(), cleanup=self.AD.in_shutdown_cleanup)
 
     async def _start_configured_app(
         self,
@@ -2292,7 +2315,7 @@ class AppManagement:
     def add_to_import_path(self, path: str | Path):
         path = str(path)
         self.logger.debug("Adding directory to import path: %s", path)
-        sys.path.insert(0, path)
+        self.AD.import_path_ownership.add(path)
 
     def profiler_decorator(self, func):
         @wraps(func)
@@ -2350,6 +2373,9 @@ class AppManagement:
         """
         if not self.AD.apps_enabled:
             return
+        if self.AD.stopping and (mode != UpdateMode.TERMINATE or not self.AD.in_shutdown_cleanup):
+            self.logger.warning("Rejecting application scan during runtime shutdown")
+            raise RuntimeError("The AppDaemon runtime is shutting down")
 
         match mode:
             case UpdateMode.INIT:
@@ -2379,6 +2405,14 @@ class AppManagement:
         current: ScannerRequest | None = request
         try:
             while current is not None:
+                if self.AD.stopping and current.mode != UpdateMode.TERMINATE:
+                    if current.completion is not None and not current.completion.done():
+                        current.completion.cancel()
+                    async with self.scan_lock:
+                        current = self._pending_scanner_requests.popleft() if self._pending_scanner_requests else None
+                        if current is None:
+                            self._scanner_active = False
+                    continue
                 stale = False
                 try:
                     stale = await self._run_app_update_pass(current)
@@ -2420,9 +2454,17 @@ class AppManagement:
             _scanner_plan_snapshot.reset(token)
             if self._scanner_active:
                 async with self.scan_lock:
+                    if self.AD.stopping:
+                        keep = deque()
+                        for pending in self._pending_scanner_requests:
+                            if pending.mode == UpdateMode.TERMINATE:
+                                keep.append(pending)
+                            elif pending.completion is not None and not pending.completion.done():
+                                pending.completion.cancel()
+                        self._pending_scanner_requests = keep
                     if self._pending_scanner_requests:
                         next_request = self._pending_scanner_requests.popleft()
-                        asyncio.create_task(self._run_scanner_requests(next_request))
+                        self.AD.create_task(self._run_scanner_requests(next_request), cleanup=self.AD.in_shutdown_cleanup)
                     else:
                         self._scanner_active = False
 
@@ -3295,6 +3337,7 @@ class AppManagement:
             await self.AD.sequences.update_sequence_entities(self.sequence_config)
 
     async def create_app(self, app: str, **app_config) -> None:
+        self.AD.require_runtime_work()
         """Create an app
 
         Args:
@@ -3341,7 +3384,7 @@ class AppManagement:
                     "event_type": "app_created",
                     "data": {"app": app, **app_config},
                 }
-                self.AD.loop.create_task(self.AD.events.process_event("admin", data))
+                self.AD.create_task(self.AD.events.process_event("admin", data))
         else:
             # just update the in memory config
             app_config["name"] = app
@@ -3537,7 +3580,7 @@ class AppManagement:
             case ("restart", str()):
                 self._schedule_app_start(app, restart=True)
             case ("reload", _):
-                asyncio.create_task(self.check_app_updates(mode=UpdateMode.RELOAD_APPS))
+                self.AD.create_task(self.check_app_updates(mode=UpdateMode.RELOAD_APPS))
             case (_, str()):
                 # first the check app updates needs to be stopped if on
                 # mode = copy.deepcopy(self.AD.production_mode)

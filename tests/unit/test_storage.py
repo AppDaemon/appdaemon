@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from appdaemon.models.config.misc import StorageConfig
-from appdaemon.storage import Base, Storage, StorageError
+from appdaemon.storage import Base, Storage, StorageError, StorageShutdownError
 from pydantic import SecretStr
 from sqlalchemy import String, text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -90,6 +90,59 @@ async def test_transaction_commit_and_rollback(tmp_path: Path):
     async with storage.session() as session:
         names = (await session.execute(text("SELECT name FROM storage_test_item"))).scalars().all()
     assert names == ["committed"]
+    await storage.dispose()
+
+
+@pytest.mark.asyncio
+async def test_disposal_drains_existing_transaction_and_preserves_its_commit(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    await create_test_schema(storage)
+    async with storage.begin() as session:
+        session.add(StorageTestItem(name="drained"))
+        await session.flush()
+        retirement = asyncio.create_task(storage.dispose())
+        await asyncio.sleep(0)
+        assert not retirement.done()
+        with pytest.raises(StorageShutdownError):
+            async with storage.begin():
+                pass
+    await asyncio.wait_for(retirement, 4)
+    reopened = Storage(tmp_path)
+    await reopened.initialize()
+    async with reopened.session() as session:
+        assert (await session.execute(text("SELECT name FROM storage_test_item"))).scalar_one() == "drained"
+    await reopened.dispose()
+
+
+@pytest.mark.asyncio
+async def test_existing_session_cannot_start_a_new_transaction_during_disposal(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    async with storage.session() as session:
+        await session.execute(text("SELECT 1"))
+        await session.commit()
+        retirement = asyncio.create_task(storage.dispose())
+        await asyncio.sleep(0)
+        with pytest.raises(StorageShutdownError):
+            await session.execute(text("SELECT 2"))
+        await session.rollback()
+    await asyncio.wait_for(retirement, 4)
+
+
+@pytest.mark.asyncio
+async def test_retired_factory_cannot_reopen_after_storage_reinitialization(tmp_path: Path):
+    storage = Storage(tmp_path)
+    await storage.initialize()
+    old_factory = storage.session_factory
+    assert old_factory is not None
+    await storage.dispose()
+    await storage.initialize()
+    async with old_factory() as old_session:
+        with pytest.raises(StorageShutdownError):
+            await old_session.execute(text("SELECT 1"))
+    async with storage.session() as current:
+        assert (await current.execute(text("SELECT 2"))).scalar_one() == 2
     await storage.dispose()
 
 

@@ -103,7 +103,7 @@ class Scheduler:
                 else:
                     self.logger.info("Scheduler finished gracefully")
 
-        self.loop_task = self.AD.loop.create_task(self.loop(), name="scheduler loop")
+        self.loop_task = self.AD.create_task(self.loop(), name="scheduler loop")
         self.loop_task.add_done_callback(_set_inactive)
         self.loop_task.add_done_callback(_shutdown_message)
 
@@ -171,6 +171,7 @@ class Scheduler:
         objectid: str | None = None,
         **kwargs,
     ) -> str:
+        self.AD.require_runtime_work()
         interval = interval if interval is not None else timedelta()
         offset = offset if offset is not None else timedelta()
         if callback_kwargs is not None:
@@ -755,7 +756,7 @@ class Scheduler:
 
     async def sleep(self, delay: float) -> bool:
         try:
-            self.sleep_task = asyncio.create_task(asyncio.sleep(delay))
+            self.sleep_task = self.AD.create_task(asyncio.sleep(delay))
             await self.sleep_task
             return False
         except asyncio.CancelledError:

@@ -133,11 +133,11 @@ class Sequences:
             raise ade.SequenceExecutionFail(sequence) from e
 
         coro = self._exec_seq(calling_app=calling_app, namespace=namespace, entity_id=seq_eid, steps=cfg.steps, loop=cfg.loop)
-        task = asyncio.create_task(coro, name=seq_eid)
+        task = self.AD.create_task(coro, name=seq_eid)
         self.AD.futures.add_future(calling_app, task, objectid)
 
         if ephemeral_entity:
-            task.add_done_callback(lambda _: self.AD.loop.create_task(self.AD.state.remove_entity(self.namespace, seq_eid)))
+            task.add_done_callback(lambda _: None if self.AD.stopping else self.AD.create_task(self.AD.state.remove_entity(self.namespace, seq_eid)))
 
         if cfg.hot_reload:
             deps = self.AD.app_management.dependency_manager.app_deps.dep_graph.get(calling_app, set())

@@ -146,6 +146,7 @@ class ExtensionContext:
         self._cleanups: list[Callable[[], Any]] = []
         self._preferences_registered = False
         self._closed = False
+        self._cleanup_errors: list[str] = []
         self.logger = ad.logging.get_child(f"_extension_{record.id}")
         self.extension_id = record.id
         self.extension_version = record.version
@@ -194,6 +195,7 @@ class ExtensionContext:
         authorization: Policy | None = None,
     ) -> None:
         """Queue an executable endpoint for all-or-nothing route commit."""
+        self._require_open()
         if auth not in ("appdaemon", "none"):
             raise ValueError("Executable extension endpoints require auth='appdaemon' or auth='none'")
         if authorization is not None and not isinstance(authorization, Policy):
@@ -207,30 +209,46 @@ class ExtensionContext:
 
     def register_external_event(self, namespace: str, event: str):
         """Register a trusted producer for an externally visible general event."""
+        self._require_open()
         return self._ad.events.register_external_event(namespace, event)
 
     def set_external_service_policy(self, namespace: str, domain: str, service: str, policy: Policy) -> None:
         """Set an external policy on a registered service."""
+        self._require_open()
         self._ad.services.set_external_service_policy(namespace, domain, service, policy)
 
     def register_user_preferences(self, definitions: Mapping[str, PreferenceDefinition]) -> None:
         """Register preferences under this extension's immutable ID."""
         if self._closed or self._preferences_registered:
             raise ValueError("Extension preferences cannot be registered again")
+        self._require_open()
         self._ad.auth._register_extension_preferences(self._record.id, definitions, self)
         self._preferences_registered = True
         self.add_cleanup(lambda: self._ad.auth._unregister_extension_preferences(self._record.id, self))
 
     def create_task(self, coroutine: Awaitable[Any], *, name: str | None = None) -> asyncio.Task[Any]:
         """Schedule an extension-owned asyncio task."""
+        try:
+            self._require_open()
+        except RuntimeError:
+            if inspect.iscoroutine(coroutine):
+                coroutine.close()
+            raise
         task = self.loop.create_task(coroutine, name=name or f"extension_{self._record.id}")
+        self._ad.own_task(task)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
 
     def add_cleanup(self, cleanup: Callable[[], Any]) -> None:
         """Register synchronous or asynchronous cleanup for lifecycle failure and shutdown."""
+        if self._closed:
+            raise RuntimeError("The extension context is closed")
         self._cleanups.append(cleanup)
+
+    def _require_open(self) -> None:
+        if self._closed or getattr(self._ad, "stopping", False):
+            raise RuntimeError("The extension context is closed or its runtime is shutting down")
 
     def now(self) -> Any:
         """A public, narrow clock facility."""
@@ -248,15 +266,21 @@ class ExtensionContext:
             if not task.done():
                 task.cancel()
         if self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            await asyncio.wait(self._tasks, timeout=3)
 
-        for cleanup in reversed(self._cleanups):
+        while self._cleanups:
+            cleanup = self._cleanups.pop()
             try:
                 result = cleanup()
                 if inspect.isawaitable(result):
                     await result
             except Exception as exc:
                 self.logger.error("Extension cleanup callback failed (%s)", type(exc).__name__)
+                self._cleanup_errors.append(type(exc).__name__)
+        if any(not task.done() for task in self._tasks):
+            raise RuntimeError("Extension-owned tasks did not retire")
+        if self._cleanup_errors:
+            raise RuntimeError("Extension cleanup failed")
 
 
 class ExtensionManager:
@@ -272,6 +296,7 @@ class ExtensionManager:
         self.records: dict[str, ExtensionRecord] = {}
         self.active_instances: dict[str, Any] = {}
         self.active_contexts: dict[str, ExtensionContext] = {}
+        self._failed_retirements: dict[str, tuple[Any, ExtensionContext | None]] = {}
         self.extension_config = self._normalize_config(extension_config or {})
         self.pending_static_handlers: dict[str, PendingHTTPRoute] = {}
         self.committed_routes: dict[tuple[str, str], str] = {}
@@ -735,7 +760,7 @@ class ExtensionManager:
         try:
             self.logger.info("Initializing AppDaemon extension %s", record.id)
             extension = await asyncio.wait_for(
-                asyncio.to_thread(record.entry_point.load),
+                self.ad.run_in_executor(record.entry_point.load),
                 timeout=self.ACTIVATION_TIMEOUT,
             )
             if isinstance(extension, type):
@@ -779,6 +804,11 @@ class ExtensionManager:
         except asyncio.CancelledError:
             await self._cleanup_failed_activation(record, extension, context)
             raise
+        except asyncio.CancelledError:
+            record.status = "failed"
+            record.error = "Activation cancelled"
+            await self._cleanup_failed_activation(record, extension, context)
+            raise
         except Exception as exc:
             record.status = "failed"
             record.diagnostic = f"ActivationFailed:{phase}:{type(exc).__name__[:80]}"
@@ -798,7 +828,14 @@ class ExtensionManager:
                     phase,
                     type(exc).__name__,
                 )
-            await self._cleanup_failed_activation(record, extension, context)
+            try:
+                await self._cleanup_failed_activation(record, extension, context)
+            except RuntimeError as error:
+                self.logger.error(
+                    "Failed activation retirement remains incomplete for extension %s (%s)",
+                    record.id,
+                    type(error).__name__,
+                )
 
     async def _cleanup_failed_activation(
         self,
@@ -806,17 +843,24 @@ class ExtensionManager:
         extension: Any,
         context: ExtensionContext | None,
     ) -> None:
+        self._failed_retirements[record.id] = (extension, context)
         if context is not None:
             context._take_pending_routes()
+        stop_failed = False
         if extension is not None and hasattr(extension, "stop"):
             try:
                 await asyncio.wait_for(extension.stop(), timeout=self.SHUTDOWN_TIMEOUT)
             except asyncio.TimeoutError:
                 self.logger.warning("Timed out stopping failed AppDaemon extension %s", record.id)
+                stop_failed = True
             except Exception as exc:
                 self.logger.error("Failed to clean up AppDaemon extension %s (%s)", record.id, type(exc).__name__)
+                stop_failed = True
         if context is not None:
             await context.close()
+        if stop_failed:
+            raise RuntimeError(f"Failed to retire extension '{record.id}'")
+        self._failed_retirements.pop(record.id, None)
         self.active_instances.pop(record.id, None)
         self.active_contexts.pop(record.id, None)
 
@@ -1084,30 +1128,43 @@ class ExtensionManager:
             raise
 
     async def stop(self) -> None:
-        extension_ids = list(reversed(list(self.active_instances)))
+        extension_ids = list(reversed(dict.fromkeys((*self.active_instances, *self._failed_retirements))))
+        errors: list[str] = []
 
         async def stop_one(extension_id: str) -> None:
             instance = self.active_instances.get(extension_id)
             context = self.active_contexts.get(extension_id)
+            if extension_id in self._failed_retirements:
+                instance, context = self._failed_retirements[extension_id]
             self.logger.info("Stopping AppDaemon extension %s", extension_id)
             if instance is not None and hasattr(instance, "stop"):
                 try:
                     await asyncio.wait_for(instance.stop(), timeout=self.SHUTDOWN_TIMEOUT)
                 except asyncio.TimeoutError:
                     self.logger.warning("Timed out stopping AppDaemon extension %s", extension_id)
+                    errors.append(extension_id)
                 except Exception as exc:
                     self.logger.error("Failed to stop AppDaemon extension %s (%s)", extension_id, type(exc).__name__)
+                    errors.append(extension_id)
             if context is not None:
                 try:
                     await asyncio.wait_for(context.close(), timeout=self.CLEANUP_TIMEOUT)
                 except asyncio.TimeoutError:
                     self.logger.warning("Timed out cleaning up AppDaemon extension %s", extension_id)
-                    raise
+                    errors.append(extension_id)
+                except Exception as exc:
+                    self.logger.error("Failed to clean up AppDaemon extension %s (%s)", extension_id, type(exc).__name__)
+                    errors.append(extension_id)
+            if extension_id in errors:
+                return
             self.active_instances.pop(extension_id, None)
             self.active_contexts.pop(extension_id, None)
+            self._failed_retirements.pop(extension_id, None)
             record = self.records.get(extension_id)
             if record is not None:
                 record.status = "disabled"
 
-        if extension_ids:
-            await asyncio.gather(*(stop_one(extension_id) for extension_id in extension_ids), return_exceptions=True)
+        for extension_id in extension_ids:
+            await stop_one(extension_id)
+        if errors:
+            raise RuntimeError(f"Failed to retire {len(set(errors))} extensions")

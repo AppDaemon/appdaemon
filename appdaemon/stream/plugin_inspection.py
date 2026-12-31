@@ -1,6 +1,5 @@
 """Allowlisted, read-only plugin inventory."""
 
-import asyncio
 import math
 from typing import Any
 
@@ -29,7 +28,7 @@ def _payload_sample(plugin: PluginBase) -> dict[str, Any] | None:
 
 async def inventory(ad) -> list[dict[str, Any]]:
     manager = ad.plugins
-    config = await asyncio.to_thread(read_config_file, ad.config_file, resolve_references=False)
+    config = await ad.run_in_executor(read_config_file, ad.config_file, resolve_references=False)
     root = config.get("appdaemon") if isinstance(config, dict) else None
     raw_plugins = root.get("plugins", {}) if isinstance(root, dict) else None
     if not isinstance(raw_plugins, dict) or any(_plain_string(name) is None for name in raw_plugins):

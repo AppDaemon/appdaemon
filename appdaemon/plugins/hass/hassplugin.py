@@ -128,7 +128,7 @@ class HassPlugin(PluginBase):
         self.ready_event.clear()
 
     def _create_maintenance_task(self, coro: Coroutine, name: str) -> asyncio.Task:
-        task = self.AD.loop.create_task(coro, name=name)
+        task = self.AD.create_task(coro, name=name)
         self.maintenance_tasks.append(task)
         task.add_done_callback(lambda t: self.maintenance_tasks.remove(t))
         return task

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -33,7 +34,7 @@ async def test_inventory_and_unresolved_configuration(tmp_path):
         get_app_dependency_status=lambda _name: {"state": "not_applicable", "blocked_by": []},
         logger=logging.getLogger(__name__),
     )
-    ad = SimpleNamespace(apps_enabled=True, app_management=manager, config_dir=tmp_path, app_dir=apps_dir)
+    ad = SimpleNamespace(apps_enabled=True, app_management=manager, config_dir=tmp_path, app_dir=apps_dir, run_in_executor=asyncio.to_thread)
 
     result = await inventory(ad)
     assert [app["name"] for app in result] == ["running", "disabled"]
@@ -143,13 +144,13 @@ async def test_configuration_rejects_replaced_definition_during_read(tmp_path):
     old = AppConfig.model_validate({"name": "app", "module": "a", "class": "A", "config_path": path})
     new = AppConfig.model_validate({"name": "app", "module": "b", "class": "B", "config_path": path})
     manager = SimpleNamespace(app_config=SimpleNamespace(root={"app": old}), logger=logging.getLogger(__name__))
-    ad = SimpleNamespace(apps_enabled=True, app_management=manager)
+    ad = SimpleNamespace(apps_enabled=True, app_management=manager, run_in_executor=asyncio.to_thread)
 
     async def replaced(*_args):
         manager.app_config.root["app"] = new
         return {path: {"app": {"module": "a", "class": "A"}}}
 
-    with patch("appdaemon.stream.app_inspection.asyncio.to_thread", replaced), pytest.raises(MutationError, match="changed"):
+    with patch.object(ad, "run_in_executor", replaced), pytest.raises(MutationError, match="changed"):
         await configuration(ad, {"app": "app"})
 
 
@@ -178,7 +179,7 @@ async def test_legacy_identity_projection_uses_only_literal_unresolved_identifie
         dependency_manager=SimpleNamespace(app_config_files={path}),
         logger=logging.getLogger(__name__),
     )
-    ad = SimpleNamespace(apps_enabled=True, app_management=manager)
+    ad = SimpleNamespace(apps_enabled=True, app_management=manager, run_in_executor=asyncio.to_thread)
     identities = await legacy_app_identities(ad)
     assert identities == {"app.normal": {"module": "hello", "class": "Hello"}, "app.referenced": {}}
     assert "secret" not in repr(identities)

@@ -83,6 +83,7 @@ class Services:
             name (str | None, optional): Name of the app registering the service. Defaults to None.
             **kwargs: Additional keyword arguments to be passed to the callback function.
         """
+        self.AD.require_runtime_work()
         self.logger.debug(
             "register_service called: %s.%s.%s -> %s",
             namespace,
@@ -139,7 +140,7 @@ class Services:
                     "event_type": "service_registered",
                     "data": {"namespace": namespace, "domain": domain, "service": service},
                 }
-                self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
+                self.AD.create_task(self.AD.events.process_event(namespace, data), cleanup=self.AD.in_shutdown_cleanup)
 
     def get_service_owner(
         self,
@@ -198,8 +199,8 @@ class Services:
                 "event_type": "service_deregistered",
                 "data": {"namespace": namespace, "domain": domain, "service": service, "app": name},
             }
-            self.AD.loop.create_task(
-                self.AD.events.process_event(namespace, data))
+            self.AD.create_task(
+                self.AD.events.process_event(namespace, data), cleanup=self.AD.in_shutdown_cleanup)
 
             # now check if that domain is empty
             # if it is, remove it also
@@ -348,6 +349,7 @@ class Services:
         report_outcome: bool = False,
     ) -> Any:
         """Authorize an external invocation against the exact registered service."""
+        self.AD.require_runtime_work()
         with self.services_lock:
             definition = self.services.get(namespace, {}).get(domain, {}).get(service)
             policy = definition.get("__external_policy", ADMINISTRATOR) if definition is not None else ADMINISTRATOR
@@ -398,6 +400,7 @@ class Services:
         raise_errors: bool = False,
         app_owner: tuple[str, str] | None = None,
     ) -> Any:
+        self.AD.require_runtime_work(cleanup=True)
         self.logger.debug(
             "call_service: namespace=%s domain=%s service=%s data=%s",
             namespace,

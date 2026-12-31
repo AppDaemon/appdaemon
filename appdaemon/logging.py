@@ -236,6 +236,8 @@ class LogSubscriptionHandler(StreamHandler):
         self.type = type
 
     def emit(self, record):
+        if self.AD is None or self.AD.stopping:
+            return
         levels = log_event_processing.get()
         lowest, highest = levels or (record.levelno, -1)
         # If a message below INFO led here, more severe messages than any so far are sent. The levels only rise, so
@@ -498,6 +500,11 @@ class Logging(metaclass=Singleton):
 
     def register_ad(self, ad: "AppDaemon"):
         """Adds a reference to the top-level ``AppDaemon`` object. This is necessary because the Logging object gets created first."""
+        if self.AD is ad:
+            return
+        if self.AD is not None and self.AD.stopping:
+            from .runtime import RuntimeShutdownError
+            raise RuntimeShutdownError("The previous AppDaemon runtime has not retired safely")
         self.AD = ad
 
         # set module debug levels
@@ -512,6 +519,16 @@ class Logging(metaclass=Singleton):
                 lh.setFormatter(self.config[log]["formatter"])
                 lh.setLevel(logging.NOTSET)
                 self.config[log]["logger"].addHandler(lh)
+
+    def unregister_ad(self, ad: "AppDaemon", *, keep_binding: bool = False) -> None:
+        """Detach only subscriptions captured by this retiring runtime."""
+        for logger in {config["logger"] for config in self.config.values()}:
+            for handler in list(logger.handlers):
+                if isinstance(handler, LogSubscriptionHandler) and handler.AD is ad:
+                    logger.removeHandler(handler)
+                    handler.close()
+        if not keep_binding and self.AD is ad:
+            self.AD = None
 
     # Logger Objects
     def get_error(self) -> Logger:

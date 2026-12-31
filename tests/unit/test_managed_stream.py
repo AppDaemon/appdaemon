@@ -29,6 +29,11 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit, pytest.mark.asyncio]
 @asynccontextmanager
 async def managed_server(tmp_path, *, legacy=False, config=None, logger=None, **stream_options):
     ad = MagicMock()
+    ad.loop = asyncio.get_running_loop()
+    ad.stopping = False
+    ad.create_task.side_effect = lambda coroutine, **kwargs: ad.loop.create_task(coroutine, name=kwargs.get("name"))
+    ad.own_task.side_effect = lambda task: task
+    ad.run_in_executor = AsyncMock(side_effect=asyncio.to_thread)
     ad.storage = Storage(tmp_path)
     await ad.storage.initialize()
     ad.auth = AuthManager(ad, config=config)

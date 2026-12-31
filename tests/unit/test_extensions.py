@@ -511,6 +511,12 @@ def fake_ad(tmp_path):
         http = FakeHTTP()
         logging = FakeLogging()
 
+        def own_task(self, task):
+            return task
+
+        async def run_in_executor(self, function, *args, **kwargs):
+            return await asyncio.to_thread(function, *args, **kwargs)
+
     return FakeAD()
 
 
@@ -680,6 +686,7 @@ def make_manager(ad, entry_points):
     manager.records = {}
     manager.active_instances = {}
     manager.active_contexts = {}
+    manager._failed_retirements = {}
     manager.extension_config = {}
     manager.pending_static_handlers = {}
     manager.committed_routes = {}
@@ -1300,6 +1307,63 @@ async def test_reverse_order_lifecycle_shutdown(tmp_path):
     await manager.stop()
 
     assert events == ["second", "first"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_activation_retires_its_partial_context(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = asyncio.get_running_loop()
+    manager = make_manager(ad, [])
+    entered = asyncio.Event()
+    events = []
+
+    class Extension:
+        async def initialize(self, context):
+            context.add_cleanup(lambda: events.append("cleanup"))
+            context.create_task(asyncio.sleep(60), name="partial extension work")
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def stop(self):
+            events.append("stop")
+
+    entry = type("Entry", (), {"load": lambda self: Extension()})()
+    record = ExtensionRecord(id="partial", name="Partial", version="1", status="discovered", entry_point=entry)
+    task = asyncio.create_task(manager._activate(record))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert events == ["stop", "cleanup"]
+    assert not manager.active_contexts
+    assert not manager._failed_retirements
+
+
+@pytest.mark.asyncio
+async def test_failed_activation_cleanup_remains_owned_and_blocks_retirement(tmp_path):
+    ad = fake_ad(tmp_path)
+    ad.loop = asyncio.get_running_loop()
+    manager = make_manager(ad, [])
+
+    def fail_cleanup():
+        raise RuntimeError("controlled cleanup failure")
+
+    class Extension:
+        async def initialize(self, context):
+            context.add_cleanup(fail_cleanup)
+            raise RuntimeError("controlled activation failure")
+
+        async def stop(self):
+            pass
+
+    entry = type("Entry", (), {"load": lambda self: Extension()})()
+    record = ExtensionRecord(id="failed", name="Failed", version="1", status="discovered", entry_point=entry)
+    await manager._activate(record)
+    assert record.status == "failed"
+    assert "failed" in manager._failed_retirements
+    with pytest.raises(RuntimeError, match="Failed to retire"):
+        await manager.stop()
+    assert "failed" in manager._failed_retirements
 
 
 def test_missing_http_configuration_rejects_web_extension(tmp_path):

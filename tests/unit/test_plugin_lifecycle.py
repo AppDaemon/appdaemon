@@ -19,9 +19,20 @@ pytestmark = [
 ]
 
 
+def runtime_ad():
+    ad = MagicMock()
+    ad.stopping = False
+    ad.in_shutdown_cleanup = False
+    ad.create_task.side_effect = lambda coroutine, **kwargs: ad.loop.create_task(
+        coroutine, name=kwargs.get("name")
+    )
+    ad.own_task.side_effect = lambda task: task
+    return ad
+
+
 @pytest.mark.asyncio
 async def test_app_service_payload_excludes_internal_ownership_for_hass_and_app():
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.services = Services(ad)
     ad.services.services = {}
     ad.services.services_lock = threading.RLock()
@@ -61,7 +72,7 @@ async def test_app_service_payload_excludes_internal_ownership_for_hass_and_app(
 
 @pytest.mark.asyncio
 async def test_app_mqtt_subscription_receives_generation_without_polluting_data(monkeypatch):
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.loop = asyncio.get_running_loop()
     ad.events.process_event = AsyncMock()
     ad.services = Services(ad)
@@ -130,7 +141,7 @@ class LifecyclePlugin(PluginBase):
 @pytest.mark.parametrize("restored", [True, False])
 @pytest.mark.parametrize("connection_lost", [False, True])
 async def test_plugin_operation_waits_for_application_restoration(restored, connection_lost):
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.loop = asyncio.get_running_loop()
     ad.stopping = False
     ad.apps_enabled = True
@@ -227,7 +238,7 @@ def test_runtime_dependency_observer_is_bounded():
 @pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_administrative_disconnect_reconnect_lifecycle():
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.loop = asyncio.get_running_loop()
     ad.app_management = SimpleNamespace(
         runtime_dependencies=RuntimeDependencyObserver(),
@@ -349,6 +360,7 @@ def test_auxiliary_api_observes_plugin_and_owned_service_generation():
     })
     managed = SimpleNamespace(id="generation-caller", retiring=False)
     ad = SimpleNamespace(
+        require_runtime_work=lambda: None,
         app_management=SimpleNamespace(
             runtime_dependencies=observer,
             app_config=SimpleNamespace(root={"caller": app_cfg}),
@@ -385,7 +397,7 @@ def test_auxiliary_api_observes_plugin_and_owned_service_generation():
 
 @pytest.mark.asyncio
 async def test_mqtt_restart_replaces_instance_and_rebuilds_subscriptions(monkeypatch):
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.loop = asyncio.get_running_loop()
     ad.services = Services(ad)
     ad.services.services = {}
@@ -559,7 +571,7 @@ async def test_mqtt_restart_replaces_instance_and_rebuilds_subscriptions(monkeyp
 
 @pytest.mark.asyncio
 async def test_hass_restart_creates_fresh_instance(monkeypatch):
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.loop = asyncio.get_running_loop()
     ad.apps_enabled = True
     ad.app_management = SimpleNamespace(
@@ -623,7 +635,7 @@ async def test_hass_restart_creates_fresh_instance(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_hass_and_mqtt_disconnected_transports_do_not_reconnect():
-    ad = MagicMock()
+    ad = runtime_ad()
     ad.loop = asyncio.get_running_loop()
     ad.app_management = SimpleNamespace(
         runtime_dependencies=RuntimeDependencyObserver(),

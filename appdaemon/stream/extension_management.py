@@ -127,7 +127,7 @@ def _open_path(ad: AppDaemon, record: ExtensionRecord, capabilities: frozenset[s
 
 
 async def inventory(ad: AppDaemon, capabilities: frozenset[str]) -> dict[str, Any]:
-    configured, revision, text = await asyncio.to_thread(_configuration, ad)
+    configured, revision, text = await ad.run_in_executor(_configuration, ad)
     records = _records(ad)
     names = records.keys() | ({name for name in configured if _plain_string(name) is not None} if configured is not None else ad.extensions.extension_config.keys())
     result = []
@@ -319,7 +319,7 @@ async def set_enabled(handler: RequestHandler, data: object) -> dict[str, Any]:
             source=handler.source,
         )
         if data["extension"] not in manager.records:
-            configured, _, _ = await asyncio.to_thread(_configuration, handler.AD)
+            configured, _, _ = await handler.AD.run_in_executor(_configuration, handler.AD)
             if configured is None:
                 raise MutationError("unavailable", "Extension configuration is unavailable.")
             if data["extension"] not in configured:

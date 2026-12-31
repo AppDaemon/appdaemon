@@ -32,6 +32,7 @@ from .http import HTTP
 from .logging import Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
+from .utils.file.snapshot import capture_sources, sources_changed
 from .utils.misc import deprecation_warnings
 from .utils.str import format_timedelta
 from .version import __version__, __version_comments__
@@ -191,7 +192,7 @@ def resolve_config_file(args: argparse.Namespace) -> tuple[Path, Path]:
     return config_file, config_dir
 
 
-def parse_config(args: argparse.Namespace) -> MainConfig:
+def parse_config(args: argparse.Namespace, *, fatal: bool = True) -> MainConfig:
     """Parse configuration file and return MainConfig model.
 
     Args:
@@ -208,6 +209,8 @@ def parse_config(args: argparse.Namespace) -> MainConfig:
     try:
         config_file, config_dir = resolve_config_file(args)
     except NoADConfig as e:
+        if not fatal:
+            raise
         err_logger.error(f"Error accessing configuration: {e}")
         sys.exit(1)
 
@@ -289,7 +292,11 @@ class ADMain:
         self._cleanup_stack = ExitStack()
 
         try:
-            self.model = parse_config(self.args)
+            with capture_sources() as sources:
+                self.model = parse_config(self.args)
+            if sources_changed(sources):
+                raise ValueError("Configuration sources changed during startup preparation")
+            self._configuration_sources = sources
             self.setup_logging()
             deprecation_warnings(self.model.appdaemon, self.logger)
 
@@ -345,6 +352,11 @@ class ADMain:
             SIGHUP will force a reload of all apps
             SIGINT and SIGTEM both result in AD shutting down
         """
+        if signum not in {signal.SIGINT, signal.SIGTERM} and (
+            not hasattr(self, "AD") or self.AD is None or self.AD.stopping
+        ):
+            self.logger.warning("Ignoring application signal while no operational runtime is available")
+            return
         match signum:
             case signal.SIGUSR1:
                 self.AD.thread_async.call_async_no_wait(self.AD.sched.dump_schedule)
@@ -413,6 +425,11 @@ class ADMain:
 
     def stop(self):
         """Stop AppDaemon and stop the event loop afterwards."""
+        if hasattr(self, "supervisor"):
+            if self.supervisor.active is not None:
+                self.supervisor.active.stop_time = perf_counter()
+            self.supervisor.request_stop()
+            return
         if getattr(self, "_stop_requested", False):
             self.logger.debug("Stop already requested, ignoring duplicate call")
             return
@@ -420,7 +437,16 @@ class ADMain:
 
         self.AD.stop_time = perf_counter()
         task = self.loop.create_task(self.AD.stop())
-        task.add_done_callback(lambda _: self.loop.stop())
+
+        def finished(done):
+            if done.cancelled() or done.exception() is not None:
+                self.logger.error("Runtime shutdown failed; operator-directed process recovery is required")
+            elif done.result().safe:
+                self.loop.stop()
+            else:
+                self.logger.error("Runtime shutdown is unsafe; the process loop remains available for diagnostics")
+
+        task.add_done_callback(finished)
 
     def run(self) -> None:
         """Start AppDaemon up after initial argument parsing.
@@ -428,78 +454,139 @@ class ADMain:
         This uses :py:meth:`~asyncio.loop.run_forever` on the event loop to run it indefinitely.
         """
         self._cleanup_stack.enter_context(self.startup_text())
-        self._cleanup_stack.enter_context(self.run_context(self.loop))
-        self.AD.start()
-        managed_failure = []
-        if self.model.auth.mode in {"managed", "managed_legacy"}:
+        previous_exception_handler = self.loop.get_exception_handler()
+        self.create_supervisor()
+        startup_failure = []
 
-            def managed_task_finished(task):
-                if not task.cancelled() and (error := task.exception()) is not None:
-                    managed_failure.append(error)
-                    self.stop()
+        def startup_finished(task):
+            if not task.cancelled() and (error := task.exception()) is not None:
+                if not self.supervisor._termination.is_set():
+                    startup_failure.append(error)
+                self.stop()
 
-            self.AD.utility.loop_task.add_done_callback(managed_task_finished)
+        async def start_process():
+            await self.supervisor.start()
+
+        startup = self.loop.create_task(start_process(), name="process startup")
+        startup.add_done_callback(startup_finished)
         self.logger.debug("Running async event loop forever")
-        self.loop.run_forever()
-        self.logger.debug("Stopped running async event loop forever")
-        if managed_failure:
-            raise RuntimeError("Managed AppDaemon startup or utility loop failed") from managed_failure[0]
+        self._running_forever = True
+        try:
+            self.loop.run_forever()
+        finally:
+            self._running_forever = False
+            from .runtime import RuntimeShutdownError
+            try:
+                result = self.loop.run_until_complete(self.supervisor.request_stop())
+            finally:
+                self.loop.set_exception_handler(previous_exception_handler)
+                self.http_object = None
+            if not result.safe:
+                raise RuntimeShutdownError("The AppDaemon runtime did not retire safely; replacement is prohibited")
+        failure = startup_failure[0] if startup_failure else self.supervisor.utility_failure
+        if failure is not None:
+            message = "Managed AppDaemon startup or utility loop failed" if self.model.auth.mode in {"managed", "managed_legacy"} else "AppDaemon startup failed"
+            raise RuntimeError(message) from failure
+
+    def create_supervisor(self, *, readiness_timeout: float = 300):
+        from .supervisor import PreparedConfiguration, RuntimeSupervisor
+        from .runtime_journal import RuntimeOperationJournal
+        import sqlite3
+
+        try:
+            journal = RuntimeOperationJournal(self.model.appdaemon.config_dir)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
+            self.logger.error("Durable runtime reload journal unavailable (%s); external runtime reload will not be advertised", type(error).__name__)
+            journal = None
+
+        def prepare():
+            with capture_sources() as sources:
+                model = parse_config(self.args, fatal=False)
+            if sources_changed(sources):
+                raise ValueError("Configuration sources changed during reload preparation")
+            return PreparedConfiguration(model, sources)
+
+        def stopped(task):
+            if task.cancelled() or task.exception() is not None or not task.result().safe:
+                self.logger.error("Process shutdown is unsafe; operator-directed recovery is required")
+            else:
+                if getattr(self, "_running_forever", False):
+                    self.loop.call_soon(self.loop.stop)
+
+        self.supervisor = RuntimeSupervisor(
+            PreparedConfiguration(self.model.model_copy(deep=True), self._configuration_sources),
+            prepare,
+            self._initialize_runtime,
+            lambda: getattr(self, "AD", None),
+            self.logger,
+            readiness_timeout=readiness_timeout,
+            on_stop=stopped,
+            loop=self.loop,
+            journal=journal,
+        )
+        return self.supervisor
+
+    async def _initialize_runtime(self, model: MainConfig) -> AppDaemon:
+        from .runtime import RuntimeConstructionError
+
+        first_runtime = not hasattr(self, "AD")
+        if not first_runtime:
+            del self.AD
+        try:
+            self.AD = AppDaemon(
+                self.logging, self.loop, model.appdaemon, ExitStack(),
+                extension_config=model.extensions, storage_config=model.storage, auth_config=model.auth,
+            )
+        except RuntimeConstructionError as error:
+            self.AD = error.runtime
+            raise
+        self.AD.admin_loop.configure_legacy(model.admin, model.old_admin)
+        await self.AD.initialize()
+        if self.AD.apps_enabled:
+            self.dep_manager = self.dep_manager if first_runtime else DependencyManager.from_app_directory(
+                model.appdaemon.app_dir, exclude=model.appdaemon.exclude_dirs,
+            )
+            self.AD.app_management.dependency_manager = self.dep_manager
+        self.AD.require_runtime_work()
+        self.loop.set_exception_handler(functools.partial(ade.exception_handler, self.AD))
+        self.http_object = None
+        if model.http is not None and any(component is not None for component in (model.hadashboard, model.old_admin, model.admin, model.api)):
+            self.http_object = HTTP(self.AD, model)
+            self.AD.register_http(self.http_object)
+        elif model.http is not None:
+            self.logger.warning("HTTP component is enabled but no consumers are configured - disabling")
+        else:
+            self.logger.info("HTTP is disabled")
+        return self.AD
 
     @contextmanager
     def run_context(self, loop: asyncio.AbstractEventLoop):
         """Context manager for the main run logic with exception handling."""
-        initialized = False
+        from .runtime import RuntimeConstructionError, RuntimeShutdownError
+        previous_exception_handler = loop.get_exception_handler()
         try:
-            # Initialize AppDaemon
-            self.AD = AppDaemon(
-                self.logging,
-                loop,
-                self.model.appdaemon,
-                self._cleanup_stack,
-                extension_config=self.model.extensions,
-                storage_config=self.model.storage,
-                auth_config=self.model.auth,
-            )
-            self.AD.admin_loop.configure_legacy(self.model.admin, self.model.old_admin)
-            self.loop.run_until_complete(self.AD.initialize())
-            initialized = True
-            if self.AD.apps_enabled:
-                self.AD.app_management.dependency_manager = self.dep_manager
-            exception_handler = functools.partial(ade.exception_handler, self.AD)
-            self.loop.set_exception_handler(exception_handler)
-
-            # Initialize Dashboard/API/admin
-            http_components = (
-                self.model.hadashboard,
-                self.model.old_admin,
-                self.model.admin,
-                self.model.api,
-            )
-            http_auto_enable = any(arg is not None for arg in http_components)
-
-            if self.model.http is not None and http_auto_enable:
-                self.logger.info("Initializing HTTP")
-                self.http_object = HTTP(self.AD, self.model)
-                self.AD.register_http(self.http_object)
-            else:
-                if self.model.http is not None:
-                    self.logger.warning("HTTP component is enabled but no consumers are configured - disabling")
-                else:
-                    self.logger.info("HTTP is disabled")
+            self.loop.run_until_complete(self._initialize_runtime(self.model))
 
             yield
-        except Exception:
+        except Exception as error:
+            if isinstance(error, RuntimeConstructionError):
+                self.AD = error.runtime
             self.logger.error("-" * 60)
             self.logger.error("Unexpected error during run()")
             self.logger.error("-" * 60, exc_info=True)
             self.logger.error("-" * 60)
             raise
         finally:
-            if initialized and not self.AD.stopping:
-                self.loop.run_until_complete(self.AD.stop())
-            self.logger.debug("Exiting self.run_context")
-            self.loop.set_exception_handler(None)
-            self.logger.info("AppDaemon is stopped.")
+            try:
+                if hasattr(self, "AD"):
+                    result = self.loop.run_until_complete(self.AD.stop())
+                    if not result.safe:
+                        raise RuntimeShutdownError("The AppDaemon runtime did not retire safely; replacement is prohibited")
+                    self.logger.info("AppDaemon is stopped.")
+            finally:
+                self.logger.debug("Exiting self.run_context")
+                self.loop.set_exception_handler(previous_exception_handler)
+                self.http_object = None
 
     def setup_logging(self) -> None:
         """Set up logging configuration and timezone."""
@@ -527,7 +614,8 @@ class ADMain:
             # self.logging.dump_log_config()
             yield
         finally:
-            stop_duration = perf_counter() - self.AD.stop_time
+            ad = getattr(self, "AD", None)
+            stop_duration = perf_counter() - ad.stop_time if ad is not None else 0
             self.logger.info("AppDaemon main() stopped gracefully in %s", format_timedelta(stop_duration))
 
 

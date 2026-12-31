@@ -2,7 +2,6 @@ import abc
 import asyncio
 import datetime
 import importlib
-import sys
 import threading
 import traceback
 import uuid
@@ -248,7 +247,7 @@ class PluginBase(abc.ABC):
         event = {"event_type": "plugin_started", "data": {"name": self.name}}
         for ns in self.all_namespaces:
             event_coro = self.AD.events.process_event(ns, event)
-            self.AD.loop.create_task(event_coro)
+            self.AD.create_task(event_coro)
             self.AD.plugins.plugin_meta[ns] = meta
             await self.AD.state.set_namespace_state(
                 namespace=ns,
@@ -358,7 +357,7 @@ class PluginBase(abc.ABC):
                         operation.diagnostic = type(error).__name__[:80]
                     self.logger.exception("Application restoration failed after plugin '%s' reconnected", self.name)
 
-            self.AD.loop.create_task(restore_apps())
+            self.AD.create_task(restore_apps())
         elif operation is not None:
             current = self.AD.plugins.plugin_objs.get(self.namespace, {})
             if (
@@ -428,7 +427,7 @@ class PluginManagement:
 
         # Add built in plugins to path
         for plugin_path in self.plugin_paths:
-            sys.path.insert(0, plugin_path.as_posix())
+            self.AD.import_path_ownership.add(plugin_path.as_posix())
             plugin_file = plugin_path / f"{plugin_path.name}plugin.py"
             if not plugin_file.exists():
                 self.logger.warning(f"Plugin module {plugin_file} does not exist")
@@ -444,7 +443,7 @@ class PluginManagement:
         else:
             custom_plugins = []
         for plugin_path in custom_plugins:
-            sys.path.insert(0, plugin_path.as_posix())
+            self.AD.import_path_ownership.add(plugin_path.as_posix())
             assert (plugin_path / f"{plugin_path.name}plugin.py").exists(), "Plugin module does not exist"
 
         # get the names up here to avoid some unnecessary iteration later
@@ -498,7 +497,7 @@ class PluginManagement:
                         # Create app entry for the plugin so we can listen_state/event
                         self.AD.app_management.add_plugin_object(name, plugin)
 
-                    task = self.AD.loop.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
+                    task = self.AD.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
                     self._plugin_tasks[name] = task
                 except ade.AppDaemonException as e:
                     ade.user_exception_block(self.error, e, self.AD.app_dir, f"Plugin failure for '{name}'")
@@ -589,6 +588,13 @@ class PluginManagement:
         operation_id: str | None = None,
     ) -> PluginLifecycleOperation:
         operation_id = operation_id or uuid.uuid4().hex
+        if self.AD.stopping:
+            operation = PluginLifecycleOperation(name, requested, generation or "", operation_id)
+            operation.status = "blocked"
+            operation.diagnostic = "RuntimeShuttingDown"
+            self._plugin_lifecycle_operations.append(operation)
+            self.logger.warning("Rejecting plugin %s for '%s' during runtime shutdown", requested, name)
+            return operation
         existing = self.get_plugin_lifecycle_operation(operation_id)
         if existing is not None:
             if existing.target == name and existing.requested == requested:
@@ -636,6 +642,10 @@ class PluginManagement:
         async def execute() -> None:
             async with lock:
                 try:
+                    if self.AD.stopping:
+                        operation.status = "blocked"
+                        operation.diagnostic = "RuntimeShuttingDown"
+                        return
                     if requested == "disconnect":
                         await self._disconnect_plugin(name, plugin)
                         operation.status = "succeeded"
@@ -660,7 +670,7 @@ class PluginManagement:
                     operation.diagnostic = type(error).__name__[:80]
                     self.logger.exception("Plugin lifecycle operation failed for '%s'", name)
 
-        asyncio.create_task(execute())
+        self.AD.create_task(execute(), name=f"plugin lifecycle {name}")
         return operation
 
     async def _disconnect_plugin(self, name: str, plugin: PluginBase) -> None:
@@ -696,7 +706,7 @@ class PluginManagement:
             await reconnect()
         task = self._plugin_tasks.get(name)
         if task is None or task.done():
-            task = self.AD.loop.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
+            task = self.AD.create_task(plugin.get_updates(), name=f"plugin.get_updates for {name}")
             self._plugin_tasks[name] = task
         self.logger.info("Administrative plugin reconnect requested for '%s'", name)
 
@@ -786,7 +796,7 @@ class PluginManagement:
 
         if self.AD.apps_enabled:
             self.AD.app_management.add_plugin_object(name, replacement)
-        task = self.AD.loop.create_task(replacement.get_updates(), name=f"plugin.get_updates for {name}")
+        task = self.AD.create_task(replacement.get_updates(), name=f"plugin.get_updates for {name}")
         self._plugin_tasks[name] = task
         self.logger.info("Plugin restart instance created for '%s'", name)
 
@@ -815,9 +825,10 @@ class PluginManagement:
         This needs to be async in order to wait for the apps to all be cleared before stopping the plugins.
         """
         self.logger.debug("Stopping plugins")
+        errors: list[str] = []
         for plugin, cfg in self.plugin_objs.items():
             match cfg:
-                case {"object": PluginBase() as plugin, "active": True, "name": str() as name}:
+                case {"object": PluginBase() as plugin, "name": str() as name}:
                     stop_func = getattr(plugin, "stop", None)
                     if not callable(stop_func):
                         if stop_func is not None:
@@ -829,16 +840,26 @@ class PluginManagement:
                         if asyncio.iscoroutinefunction(stop_func):
                             await stop_func()
                         else:
-                            stop_func()
+                            await self.AD.loop.run_in_executor(self.AD.executor, stop_func)
                     except Exception:
                         self.logger.error("-" * 60)
                         self.logger.error("Error stopping plugin: %s - continuing shutdown", name)
                         self.logger.error("-" * 60)
                         self.logger.error(traceback.format_exc())
                         self.logger.error("-" * 60)
+                        errors.append(name)
 
                     await self.AD.callbacks.clear_callbacks(name)
                     self.AD.futures.cancel_futures(name)
+        tasks = {task for task in self._plugin_tasks.values() if not task.done()}
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=2)
+            if pending:
+                errors.append("plugin tasks")
+        if errors:
+            raise RuntimeError(f"Plugin shutdown is incomplete ({len(errors)} failures)")
         self.logger.info("All plugins stopped gracefully")
 
     def run_plugin_utility(self):
@@ -920,13 +941,16 @@ class PluginManagement:
 
     async def notify_plugin_stopped(self, name: str, namespace: str):
         self.plugin_objs[namespace]["active"] = False
+        if self.AD.stopping:
+            self._connection_status[name] = "stopped"
+            return
         if self._administrative_intent.get(name) == "disconnected":
             self._connection_status[name] = "disconnected"
         else:
             self._connection_status[name] = "reconnecting"
         data = {"event_type": "plugin_stopped", "data": {"name": name}}
         await self.AD.events.process_event(namespace, data)
-        self.AD.loop.create_task(
+        self.AD.create_task(
             self.AD.app_management.check_app_updates(
                 plugin_ns=namespace,
                 mode=UpdateMode.PLUGIN_FAILED,
@@ -951,17 +975,17 @@ class PluginManagement:
         """
         self.logger.info("Waiting for plugins to be ready")
         wait_tasks = [
-            self.AD.loop.create_task(event.wait(), name=f"waiting for {plugin_name} to be ready")
+            self.AD.create_task(event.wait(), name=f"waiting for {plugin_name} to be ready")
             for plugin_name, event in self._ready_events()
         ]
         if wait_tasks:
-            readiness = self.AD.loop.create_task(
+            readiness = self.AD.create_task(
                 asyncio.wait(wait_tasks, timeout=timeout, return_when=asyncio.ALL_COMPLETED),
                 name="waiting for all plugins to be ready",
             )
 
-            early_stop = self.AD.loop.create_task(self.AD.stop_event.wait(), name="waiting for appdaemon to stop")
-            await self.AD.loop.create_task(
+            early_stop = self.AD.create_task(self.AD.stop_event.wait(), name="waiting for appdaemon to stop")
+            await self.AD.create_task(
                 asyncio.wait((readiness, early_stop), timeout=timeout, return_when=asyncio.FIRST_COMPLETED),
                 name="waiting for plugins or stop event",
             )

@@ -37,7 +37,7 @@ class AdminLoop:
 
     def start(self) -> None:
         if self.task is None and self.enabled() and not self.AD.stopping:
-            self.task = self.AD.loop.create_task(self.loop(), name="admin loop")
+            self.task = self.AD.create_task(self.loop(), name="admin loop")
             self.task.add_done_callback(self._finished)
 
     def _finished(self, task: asyncio.Task) -> None:

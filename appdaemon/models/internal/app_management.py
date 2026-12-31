@@ -159,6 +159,7 @@ class ManagedObject:
     running: bool = False
     manually_stopped: bool = False
     retiring: bool = False
+    termination_complete: bool = False
     callback_counter: int = 0
     lock: threading.RLock = field(init=False, default_factory=threading.RLock)
 

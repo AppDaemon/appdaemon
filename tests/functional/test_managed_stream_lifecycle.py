@@ -141,9 +141,12 @@ async def test_offline_owner_blocks_appdaemon_startup(configured_appdaemon, tmp_
             with pytest.raises(DatabaseOwnershipError):
                 await ad.initialize()
             assert not ad.storage.database_path.exists()
-            process.terminate()
-            await asyncio.wait_for(process.wait(), 10)
-            await ad.initialize()
+            assert ad.shutdown_result.safe
+        process.terminate()
+        await asyncio.wait_for(process.wait(), 10)
+        async with configured_appdaemon(extra_ad_cfg=config) as (replacement, _):
+            assert replacement is not ad
+            await replacement.initialize()
     finally:
         if process.returncode is None:
             process.terminate()
