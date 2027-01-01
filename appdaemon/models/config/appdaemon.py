@@ -40,6 +40,14 @@ class ModuleLoggingLevels(RootModel):
     root: dict[str, str] = {"_events": "WARNING"}
 
 
+class TracingConfig(BaseModel, extra="forbid"):
+    """Exports OpenTelemetry traces. The standard ``OTEL_*`` environment variables apply to everything else."""
+
+    enabled: bool = True
+    endpoint: str | None = None
+    """Base URL of an OTLP/HTTP receiver. Defaults to ``OTEL_EXPORTER_OTLP_ENDPOINT``, or ``http://localhost:4318``."""
+
+
 class AppDaemonConfig(BaseModel, extra="allow"):
     latitude: float
     longitude: float
@@ -136,6 +144,8 @@ class AppDaemonConfig(BaseModel, extra="allow"):
     """Number of threads in AppDaemon's internal thread pool, which can be used to execute functions asynchronously in
     worker threads.
     """
+
+    tracing: TracingConfig | None = None
 
     model_config = ConfigDict(
         arbitrary_types_allowed=True,

@@ -1,12 +1,12 @@
 """Optional OpenTelemetry tracing of callbacks and service calls.
 
-AppDaemon doesn't configure tracing itself. It uses the tracer provider of the process, which is usually set up by running
-AppDaemon with ``opentelemetry-instrument``. Without one, nothing here imports or calls OpenTelemetry, and every function
-returns immediately.
+Turned on with the ``tracing`` section of the AppDaemon config. When it's off, nothing here imports or calls OpenTelemetry,
+and every function returns immediately.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any
 from .version import __version__
 
 if TYPE_CHECKING:
+    from logging import Logger
+
     from opentelemetry.trace import Tracer
+
+    from .models.config.appdaemon import TracingConfig
 
 TRACE_CONTEXT_KEY = "_appdaemon_trace_context"
 """Key in the callback args for the trace context and the time the callback was queued"""
@@ -32,25 +36,61 @@ _tracer: Tracer | None = None
 _redacted_provider: Any = None
 
 
-def setup() -> bool:
-    """Turns tracing on if the process has a tracer provider, and returns whether it's on."""
+def setup(config: TracingConfig | None, logger: Logger) -> bool:
+    """Turns tracing on or off, and returns whether it's on. Doesn't import OpenTelemetry if it's off."""
     global _tracer
     _tracer = None
-    try:
-        from opentelemetry import trace
-    except ImportError:
+    if config is None or not config.enabled:
         return False
 
-    provider = trace.get_tracer_provider()
-    if isinstance(provider, (trace.ProxyTracerProvider, trace.NoOpTracerProvider)):
+    try:
+        from opentelemetry import trace
+
+        provider = trace.get_tracer_provider()
+        if isinstance(provider, trace.ProxyTracerProvider):
+            provider = _create_provider(config)
+    except ImportError as e:
+        logger.error('Tracing is off because a package is missing (%s). Install it with: pip install "appdaemon[otel]"', e.name)
         return False
-    tracer = trace.get_tracer("appdaemon", __version__)
+
+    tracer = provider.get_tracer("appdaemon", __version__)
     if isinstance(tracer, trace.NoOpTracer):  # OTEL_SDK_DISABLED
         return False
 
     _redact_urls(provider)
     _tracer = tracer
     return True
+
+
+def _create_provider(config: TracingConfig) -> Any:
+    """Sets up exporting and the instrumentation of HTTP libraries for the whole process.
+
+    The standard ``OTEL_*`` environment variables apply to anything that isn't in the config.
+    """
+    from opentelemetry import trace
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
+    from opentelemetry.instrumentation.aiohttp_server import AioHttpServerInstrumentor
+    from opentelemetry.instrumentation.requests import RequestsInstrumentor
+    from opentelemetry.sdk.resources import SERVICE_NAME, Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    resource = Resource.create()
+    if str(resource.attributes.get(SERVICE_NAME, "unknown_service")).startswith("unknown_service"):
+        resource = resource.merge(Resource({SERVICE_NAME: "appdaemon"}))
+
+    # The exporter only adds the path to an endpoint from the environment
+    endpoint = f"{config.endpoint.rstrip('/')}/v1/traces" if config.endpoint else None
+    provider = TracerProvider(resource=resource)
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
+    trace.set_tracer_provider(provider)
+
+    # Health checks are frequent, and a span for a stream would last as long as its connection
+    os.environ.setdefault("OTEL_PYTHON_AIOHTTP_SERVER_EXCLUDED_URLS", "/livez$,/readyz$,/stream$")
+    for instrumentor in (AioHttpServerInstrumentor, AioHttpClientInstrumentor, RequestsInstrumentor):
+        instrumentor().instrument(tracer_provider=provider)
+    return provider
 
 
 def enabled() -> bool:

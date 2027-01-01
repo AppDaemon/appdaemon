@@ -122,7 +122,7 @@ class AppDaemon:
         self.logging.register_ad(self)  # needs to go last to reference the config object
         self._shutdown_logger = self.logging.get_child("_shutdown")
         self.stop_event = asyncio.Event()
-        if tracing.setup():
+        if tracing.setup(self.config.tracing, self.logger):
             self.logger.info("OpenTelemetry tracing is enabled")
 
         self.global_vars: Any = {}

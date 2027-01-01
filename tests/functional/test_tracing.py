@@ -41,7 +41,7 @@ async def wait_for_span(exporter: InMemorySpanExporter, name: str):
 async def test_callbacks_and_their_service_calls_join_the_trace_of_the_event(
     configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
 ) -> None:
-    async with configured_appdaemon(app_cfgs=APP_CFGS) as (ad, _):
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
         await ad.utility.app_update_event.wait()
         with trace.get_tracer("test").start_as_current_span("request") as request:
             await ad.events.process_event("default", {"event_type": "trace_me", "data": {}})
@@ -60,7 +60,7 @@ async def test_callbacks_and_their_service_calls_join_the_trace_of_the_event(
 async def test_failed_callback_marks_its_span_and_does_not_leak_its_trace(
     configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
 ) -> None:
-    async with configured_appdaemon(app_cfgs=APP_CFGS) as (ad, _):
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
         await ad.utility.app_update_event.wait()
         await ad.events.process_event("default", {"event_type": "fail_me", "data": {}})
         failed = await wait_for_span(spans, f"{APP_NAME}.failing_callback")

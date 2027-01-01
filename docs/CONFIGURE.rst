@@ -490,19 +490,24 @@ tracing
 
 AppDaemon can send `OpenTelemetry <https://opentelemetry.io>`__ traces, which show what ran because of an event and where the time
 went. This is experimental. There is a span for each callback, which includes how long it waited for a thread, and for each
-service call. Tracing is off, with next to no overhead, unless AppDaemon is run with ``opentelemetry-instrument``:
+service call. Tracing is off by default, with next to no overhead. To use it, install the extra packages:
 
 .. code:: bash
 
     pip install "appdaemon[otel]"
 
-    export OTEL_SERVICE_NAME=appdaemon
-    export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-    export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
-    export OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none
-    export OTEL_PYTHON_AIOHTTP_SERVER_EXCLUDED_URLS=livez,readyz,stream
+Then turn it on in the ``appdaemon`` section of ``appdaemon.yaml`` and restart AppDaemon:
 
-    opentelemetry-instrument appdaemon -c /path/to/config
+.. code:: yaml
+
+    appdaemon:
+      tracing:
+        enabled: true
+        endpoint: http://localhost:4318
+
+``endpoint`` is the base URL of an OTLP/HTTP receiver. If it's left out, AppDaemon uses the standard ``OTEL_EXPORTER_OTLP_ENDPOINT``
+environment variable, or ``http://localhost:4318``. Other standard ``OTEL_*`` variables also work, such as ``OTEL_SERVICE_NAME``
+(``appdaemon`` by default) and ``OTEL_EXPORTER_OTLP_HEADERS`` for a receiver that needs credentials.
 
 The endpoint can be anything that accepts OTLP, such as a collector or a trace viewer. To try it with a local
 `Jaeger <https://www.jaegertracing.io>`__, run this and open ``http://localhost:16686``:

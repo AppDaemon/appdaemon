@@ -220,11 +220,11 @@ dependencies = [
 
 [package.optional-dependencies]
 otel = [
-    { name = "opentelemetry-distro" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-instrumentation-aiohttp-client" },
     { name = "opentelemetry-instrumentation-aiohttp-server" },
     { name = "opentelemetry-instrumentation-requests" },
+    { name = "opentelemetry-sdk" },
 ]
 
 [package.dev-dependencies]
@@ -249,7 +249,7 @@ jupyter = [
     { name = "notebook" },
 ]
 test = [
-    { name = "opentelemetry-sdk" },
+    { name = "appdaemon", extra = ["otel"] },
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
@@ -261,11 +261,11 @@ requires-dist = [
     { name = "astral", specifier = ">=3.2" },
     { name = "bcrypt", specifier = ">=4.0.1" },
     { name = "feedparser", specifier = ">=6.0.10" },
-    { name = "opentelemetry-distro", marker = "extra == 'otel'", specifier = ">=0.60b0" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.39.0" },
     { name = "opentelemetry-instrumentation-aiohttp-client", marker = "extra == 'otel'", specifier = ">=0.60b0" },
     { name = "opentelemetry-instrumentation-aiohttp-server", marker = "extra == 'otel'", specifier = ">=0.60b0" },
     { name = "opentelemetry-instrumentation-requests", marker = "extra == 'otel'", specifier = ">=0.60b0" },
+    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.39.0" },
     { name = "paho-mqtt", specifier = ">=1.6.1,<3" },
     { name = "pid", specifier = ">=3.0.4" },
     { name = "pydantic", specifier = ">=2.10.6,<3" },
@@ -303,7 +303,7 @@ jupyter = [
     { name = "notebook", specifier = ">=7.3.2" },
 ]
 test = [
-    { name = "opentelemetry-sdk", specifier = ">=1.39.0" },
+    { name = "appdaemon", extras = ["otel"] },
     { name = "pytest", specifier = ">=8.3.2" },
     { name = "pytest-asyncio", specifier = ">=1.0.0" },
 ]
@@ -1852,20 +1852,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/ce/34/4c10355ecd42186c1b6585ec1bb8515e7ea2b62aa271664feb60f723e9e1/opentelemetry_api-1.46.2.tar.gz", hash = "sha256:8d740299afccbd592fce4e3b37cb48f5f4719ed1ace5415b6e5db9654725ad16", size = 86882, upload-time = "2026-12-17T10:11:16.518Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/df/7a/5fb1f2575720f2eede57a24fa0b30a44b12e38d3ca1ca1268a4df2b6475b/opentelemetry_api-1.46.2-py3-none-any.whl", hash = "sha256:fabde235081afc2c5a5203d5df75e15297720295c423a6258ac729b60d6ac15e", size = 66146, upload-time = "2026-12-17T10:10:55.957Z" },
-]
-
-[[package]]
-name = "opentelemetry-distro"
-version = "0.67b2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "opentelemetry-api" },
-    { name = "opentelemetry-instrumentation" },
-    { name = "opentelemetry-sdk" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b8/c4/b21d6b3d434fc8b28d5d2a01dc9cf9cdfe8d381c0658b08b1b94631906c4/opentelemetry_distro-0.67b2.tar.gz", hash = "sha256:c04c64e6d8d55785d58526ef331563364ffc5da895050378eb20a84cc868deb2", size = 2346, upload-time = "2026-12-17T10:13:42.226Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/73/699e22883e955d42992e8c2c45227f72aa2fae58d45692fe4c7cd440c3db/opentelemetry_distro-0.67b2-py3-none-any.whl", hash = "sha256:1fea869e000a4468f7271040604d5833566415b77a3eeff67d3fa4f27a8d51cd", size = 2780, upload-time = "2026-12-17T10:12:55.19Z" },
 ]
 
 [[package]]

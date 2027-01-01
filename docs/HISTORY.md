@@ -4,7 +4,7 @@
 
 **Features**
 
-- Added experimental OpenTelemetry tracing of callbacks and service calls, which is off unless AppDaemon is run with `opentelemetry-instrument`
+- Added experimental OpenTelemetry tracing of callbacks and service calls, turned on with the `tracing` section of the `appdaemon` config
 
 **Fixes**
 

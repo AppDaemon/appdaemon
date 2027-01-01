@@ -7,7 +7,8 @@ AppDaemon uses `pytest <https://docs.pytest.org/en/stable/>`_ and `pytest-asynci
 
   .. literalinclude:: ../pyproject.toml
     :language: toml
-    :lines: 88-96
+    :start-at: [tool.pytest.ini_options]
+    :end-before: markers = [
     :caption: Pytest configuration options
 
 - Pytest-asyncio manages creating the event loop, which is normally handled by :py:class:`~appdaemon.__main__.ADMain`.

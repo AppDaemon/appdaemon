@@ -1,21 +1,26 @@
 """Tests for the optional OpenTelemetry tracing."""
 
+import logging
+import os
 import subprocess
 import sys
 
 import pytest
 from appdaemon import tracing
+from appdaemon.models.config.appdaemon import TracingConfig
 from appdaemon.plugins.hass.trace import context_id_to_trace_id, hass_event_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from pydantic import ValidationError
 
 pytestmark = [
     pytest.mark.ci,
     pytest.mark.unit,
 ]
 
+LOGGER = logging.getLogger(__name__)
 CONTEXT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 CONTEXT_TRACE_ID = 0x01563E3AB5D3D6764C61EFB99302BD5B
 TRACE_ID = 0x4BF92F3577B34DA6A3CE929D0E0E4736
@@ -29,7 +34,7 @@ def spans(monkeypatch: pytest.MonkeyPatch):
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
-    assert tracing.setup()
+    assert tracing.setup(TracingConfig(), LOGGER)
     yield exporter
     tracing._tracer = None
 
@@ -42,13 +47,21 @@ def run_callback(event: dict) -> None:
         pass
 
 
-# Turned off
+# Turning it on and off
 
 
-@pytest.mark.parametrize("provider", [trace.ProxyTracerProvider(), trace.NoOpTracerProvider()])
-def test_off_without_a_configured_provider(monkeypatch: pytest.MonkeyPatch, provider: trace.TracerProvider) -> None:
-    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
-    assert not tracing.setup()
+def run_python(code: str, **env: str) -> str:
+    """Runs code in its own process, because a process can only set up OpenTelemetry once."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OTEL_")} | env
+    header = "import logging, sys\nfrom appdaemon.models.config.appdaemon import TracingConfig\nfrom appdaemon import tracing\nlogger = logging.getLogger()\n"
+    result = subprocess.run([sys.executable, "-c", header + code], check=False, capture_output=True, text=True, timeout=60, env=env)
+    assert result.returncode == 0, result.stderr
+    return result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("config", [None, TracingConfig(enabled=False)])
+def test_off_by_config(config: TracingConfig | None) -> None:
+    assert not tracing.setup(config, LOGGER)
     args = {"name": "my_app", "type": "event"}
     tracing.carry_context(args)
     assert args == {"name": "my_app", "type": "event"}
@@ -57,22 +70,52 @@ def test_off_without_a_configured_provider(monkeypatch: pytest.MonkeyPatch, prov
     assert shared is hass_event_context({"context": {"id": CONTEXT_ID}})
 
 
-def test_off_when_the_sdk_is_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
-    provider = TracerProvider()
-    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
-    assert not tracing.setup()
-
-
-def test_works_without_opentelemetry_installed() -> None:
-    code = (
-        "import sys; sys.modules['opentelemetry'] = None\n"
-        "import appdaemon.threads, appdaemon.services, appdaemon.plugins.hass.hassplugin\n"
-        "from appdaemon import tracing\n"
-        "assert not tracing.setup()\n"
-        "with tracing.service_span('a', 'b', 'c'): pass\n"
+def test_opentelemetry_is_not_imported_when_off() -> None:
+    run_python(
+        "import appdaemon.appdaemon, appdaemon.plugins.hass.hassplugin\n"
+        "assert not tracing.setup(None, logger)\n"
+        "assert 'opentelemetry' not in sys.modules\n"
     )
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_missing_packages_are_reported_and_leave_tracing_off() -> None:
+    output = run_python("sys.modules['opentelemetry'] = None\nassert not tracing.setup(TracingConfig(), logger)\n")
+    assert 'pip install "appdaemon[otel]"' in output
+
+
+def test_off_when_the_sdk_is_disabled() -> None:
+    run_python("assert not tracing.setup(TracingConfig(), logger)\n", OTEL_SDK_DISABLED="true")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "env", "expected_url", "expected_name"),
+    [
+        (None, {}, "http://localhost:4318/v1/traces", "appdaemon"),
+        ("http://tempo:4318/", {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://env:1"}, "http://tempo:4318/v1/traces", "appdaemon"),
+        (None, {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://env:1", "OTEL_SERVICE_NAME": "ad"}, "http://env:1/v1/traces", "ad"),
+    ],
+)
+def test_exporter_uses_the_config_and_then_the_environment(
+    endpoint: str | None, env: dict[str, str], expected_url: str, expected_name: str
+) -> None:
+    output = run_python(
+        "from opentelemetry.exporter.otlp.proto.http import trace_exporter\n"
+        "from opentelemetry import trace\n"
+        "made = []\n"
+        "class Exporter(trace_exporter.OTLPSpanExporter):\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        super().__init__(*args, **kwargs); made.append(self)\n"
+        "trace_exporter.OTLPSpanExporter = Exporter\n"
+        f"assert tracing.setup(TracingConfig(endpoint={endpoint!r}), logger)\n"
+        "print(made[0]._endpoint, trace.get_tracer_provider().resource.attributes['service.name'])\n",
+        **env,
+    )
+    assert output.split() == [expected_url, expected_name]
+
+
+def test_unknown_options_are_rejected() -> None:
+    with pytest.raises(ValidationError):
+        TracingConfig(endpont="http://localhost:4318")
 
 
 # Home Assistant events
