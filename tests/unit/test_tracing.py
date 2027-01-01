@@ -115,7 +115,7 @@ def test_exporter_uses_the_config_and_then_the_environment(
 
 def test_unknown_options_are_rejected() -> None:
     with pytest.raises(ValidationError):
-        TracingConfig(endpont="http://localhost:4318")
+        TracingConfig(unknown_option=True)
 
 
 # Home Assistant events
