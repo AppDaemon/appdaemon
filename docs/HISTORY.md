@@ -4,7 +4,7 @@
 
 **Features**
 
-- Added experimental OpenTelemetry tracing of callbacks and service calls, turned on with the `tracing` section of the `appdaemon` config
+- Added experimental OpenTelemetry tracing of callbacks and service calls, turned on with the `tracing` section of the `appdaemon` config. JSON logs include the trace and span IDs
 
 **Fixes**
 

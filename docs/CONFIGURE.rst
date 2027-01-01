@@ -520,6 +520,9 @@ Which trace a callback joins depends on what triggered it:
 - **HTTP API requests** use the ``traceparent`` header.
 - **Anything else**, such as a timer, starts a new trace.
 
+With ``output_format: json`` in :ref:`logs`, messages logged during a trace have its ``trace_id`` and ``span_id``, including errors in
+callbacks. Errors in ``initialize()`` aren't traced yet.
+
 Spans don't include states, event data or service data, but do include the message and traceback of errors in callbacks.
 
 secrets

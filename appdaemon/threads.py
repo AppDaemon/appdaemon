@@ -1012,9 +1012,9 @@ class Threading:
                     on the callback type"""
                     self.AD.app_management.objects[name].increment_callback_counter()
                     try:
-                        with tracing.callback_span(args, funcref.func):
-                            await funcref()
+                        await funcref()
                     except Exception as exc:
+                        tracing.record_error(exc)
                         # positional arguments common to all the AppCallbackFail exceptions
                         pos_args = (name, funcref)
                         match args["type"]:
@@ -1029,7 +1029,8 @@ class Threading:
 
                 token = log_event_app.set(name) if log_event_processing.get() else None
                 try:
-                    await safe_callback()
+                    with tracing.callback_span(args, funcref.func):
+                        await safe_callback()
                 finally:
                     if token is not None:
                         log_event_app.reset(token)
@@ -1112,9 +1113,9 @@ class Threading:
                         on the callback type"""
                         self.AD.app_management.objects[name].increment_callback_counter()
                         try:
-                            with tracing.callback_span(args, funcref.func):
-                                funcref()
+                            funcref()
                         except Exception as exc:
+                            tracing.record_error(exc)
                             # positional arguments common to all the AppCallbackFail exceptions
                             exc_args = (name, funcref)
                             match args["type"]:
@@ -1129,7 +1130,8 @@ class Threading:
 
                     token = log_event_app.set(name) if log_event_processing.get() else None
                     try:
-                        safe_callback()
+                        with tracing.callback_span(args, funcref.func):
+                            safe_callback()
                     finally:
                         if token is not None:
                             log_event_app.reset(token)

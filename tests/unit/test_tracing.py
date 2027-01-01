@@ -47,6 +47,13 @@ def run_callback(event: dict) -> None:
         pass
 
 
+def test_log_fields_are_only_added_in_a_trace(spans: InMemorySpanExporter) -> None:
+    assert tracing.log_fields() == {}
+    with tracing.service_span("default", "light", "turn_on") as span:
+        context = span.get_span_context()
+        assert tracing.log_fields() == {"trace_id": f"{context.trace_id:032x}", "span_id": f"{context.span_id:016x}"}
+
+
 # Turning it on and off
 
 

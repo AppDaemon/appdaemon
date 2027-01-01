@@ -15,6 +15,7 @@ class TracingTestApp(ADAPI):
         self.listen_event(self.sync_callback, "trace_me")
         self.listen_event(self.async_callback, "trace_me")
         self.listen_event(self.failing_callback, "fail_me")
+        self.listen_event(self.async_failing_callback, "fail_me")
 
     def work(self, namespace: str, domain: str, service: str, kwargs: dict[str, Any]) -> None:
         pass
@@ -28,4 +29,7 @@ class TracingTestApp(ADAPI):
         self.async_done.set()
 
     def failing_callback(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None:
+        raise ValueError("broken app")
+
+    async def async_failing_callback(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None:
         raise ValueError("broken app")

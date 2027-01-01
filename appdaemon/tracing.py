@@ -143,6 +143,29 @@ def callback_span(args: dict[str, Any], func: Callable) -> AbstractContextManage
     return _tracer.start_as_current_span(f"{args['name']}.{function}", context=parent, attributes=attributes)
 
 
+def record_error(error: Exception) -> None:
+    """Marks the current span as failed, for an error that's handled inside it."""
+    if _tracer is None:
+        return
+    from opentelemetry import trace
+
+    span = trace.get_current_span()
+    span.record_exception(error)
+    span.set_status(trace.StatusCode.ERROR, f"{type(error).__name__}: {error}")
+
+
+def log_fields() -> dict[str, str]:
+    """IDs of the current trace and span, for the JSON logs."""
+    if _tracer is None:
+        return {}
+    from opentelemetry import trace
+
+    span = trace.get_current_span().get_span_context()
+    if not span.is_valid:
+        return {}
+    return {"trace_id": trace.format_trace_id(span.trace_id), "span_id": trace.format_span_id(span.span_id)}
+
+
 def service_span(namespace: str, domain: str, service: str) -> AbstractContextManager[Any]:
     """Span for a service call, without its data."""
     if _tracer is None:

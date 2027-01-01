@@ -10,6 +10,7 @@ from logging import Logger, LogRecord, StreamHandler
 from logging.handlers import RotatingFileHandler
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
+from . import tracing
 from .appdaemon import AppDaemon
 from .utils.functools import _sanitize_kwargs
 from .utils.log_context import log_event_app, log_event_processing
@@ -208,6 +209,7 @@ class JSONFormatter(AppNameFormatter):
             "app": record.appname,
             "logger": record.name,
             "message": record.message,
+            **tracing.log_fields(),
         }
         if record.exc_text:
             entry["exception"] = record.exc_text
