@@ -488,15 +488,14 @@ Logs that alias ``main_log`` by default (``access_log`` and ``diag_log``) use it
 tracing
 =======
 
-AppDaemon can send `OpenTelemetry <https://opentelemetry.io>`__ traces, which show what ran because of an event and where the time
-went. This is experimental. There is a span for each callback, which includes how long it waited for a thread, and for each
-service call. Tracing is off by default, with next to no overhead. To use it, install the extra packages:
+AppDaemon can send `OpenTelemetry <https://opentelemetry.io>`__ traces, which show what an event triggered and where the time went.
+This is experimental and off by default. To use it, install the extra packages:
 
 .. code:: bash
 
     pip install "appdaemon[otel]"
 
-Then turn it on in the ``appdaemon`` section of ``appdaemon.yaml`` and restart AppDaemon:
+Then turn it on in ``appdaemon.yaml`` and restart AppDaemon:
 
 .. code:: yaml
 
@@ -505,31 +504,23 @@ Then turn it on in the ``appdaemon`` section of ``appdaemon.yaml`` and restart A
         enabled: true
         endpoint: http://localhost:4318
 
-``endpoint`` is the base URL of an OTLP/HTTP receiver. If it's left out, AppDaemon uses the standard ``OTEL_EXPORTER_OTLP_ENDPOINT``
-environment variable, or ``http://localhost:4318``. Other standard ``OTEL_*`` variables also work, such as ``OTEL_SERVICE_NAME``
-(``appdaemon`` by default) and ``OTEL_EXPORTER_OTLP_HEADERS`` for a receiver that needs credentials.
-
-The endpoint can be anything that accepts OTLP, such as a collector or a trace viewer. To try it with a local
-`Jaeger <https://www.jaegertracing.io>`__, run this and open ``http://localhost:16686``:
+``endpoint`` is any OTLP/HTTP receiver. For example, this runs `Jaeger <https://www.jaegertracing.io>`__, with its UI at
+``http://localhost:16686``:
 
 .. code:: bash
 
     docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
 
-Traces can start in a few ways:
+Standard ``OTEL_*`` environment variables, such as ``OTEL_SERVICE_NAME``, also work.
 
-- An event from Home Assistant uses the ID of its context as the trace ID, so all callbacks for it are in one trace. Home Assistant
-  doesn't export a span for the event, so a trace viewer may report a missing parent. Trace viewers show the ID in hexadecimal, and
-  the original is in the ``homeassistant.context.id`` attribute. If the context or the data of an event has a valid ``traceparent``,
-  that is used instead. Automations can add one to the data of the events they fire.
-- A request to the :doc:`HTTP API <REST_STREAM_API>` joins the trace in its ``traceparent`` header.
-- Anything else, such as a scheduled callback, starts a new trace.
+Which trace a callback joins depends on what triggered it:
 
-Requests that apps make with ``requests`` or ``aiohttp`` pass the trace on. Home Assistant has no way to receive it, so the state
-changes that a service call causes are in a separate trace.
+- **Home Assistant events** use a ``traceparent`` in the event's context or data, or else the context ID. Trace viewers may report a
+  missing parent, because Home Assistant doesn't send traces itself.
+- **HTTP API requests** use the ``traceparent`` header.
+- **Anything else**, such as a timer, starts a new trace.
 
-Spans have the names of apps, callbacks, entities, events and services, but not states, event data or service data. The message and
-traceback of an exception raised by a callback are included. The ``api_password`` and ``token`` query parameters are removed from URLs.
+Spans don't include states, event data or service data, but do include the message and traceback of errors in callbacks.
 
 secrets
 =======

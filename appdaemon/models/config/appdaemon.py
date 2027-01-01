@@ -41,11 +41,11 @@ class ModuleLoggingLevels(RootModel):
 
 
 class TracingConfig(BaseModel, extra="forbid"):
-    """Exports OpenTelemetry traces. The standard ``OTEL_*`` environment variables apply to everything else."""
+    """OpenTelemetry tracing. Standard ``OTEL_*`` environment variables also apply."""
 
     enabled: bool = True
     endpoint: str | None = None
-    """Base URL of an OTLP/HTTP receiver. Defaults to ``OTEL_EXPORTER_OTLP_ENDPOINT``, or ``http://localhost:4318``."""
+    """Base URL of an OTLP/HTTP receiver"""
 
 
 class AppDaemonConfig(BaseModel, extra="allow"):

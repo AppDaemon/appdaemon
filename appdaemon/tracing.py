@@ -1,7 +1,6 @@
 """Optional OpenTelemetry tracing of callbacks and service calls.
 
-Turned on with the ``tracing`` section of the AppDaemon config. When it's off, nothing here imports or calls OpenTelemetry,
-and every function returns immediately.
+When it's off, OpenTelemetry isn't imported and every function returns immediately.
 """
 
 from __future__ import annotations
@@ -24,9 +23,9 @@ if TYPE_CHECKING:
     from .models.config.appdaemon import TracingConfig
 
 TRACE_CONTEXT_KEY = "_appdaemon_trace_context"
-"""Key in the callback args for the trace context and the time the callback was queued"""
+"""Callback arg with the trace context and the time the callback was queued"""
 ORIGIN_ATTRIBUTES_KEY = "appdaemon-origin-attributes"
-"""Key in the trace context for attributes that describe where an event came from"""
+"""Trace context value with attributes that describe where an event came from"""
 
 _OFF: AbstractContextManager[None] = nullcontext()
 _SECRET_PARAMS = re.compile(r"(?<![^?&])(api_password|token)=[^&#]*")
@@ -37,7 +36,7 @@ _redacted_provider: Any = None
 
 
 def setup(config: TracingConfig | None, logger: Logger) -> bool:
-    """Turns tracing on or off, and returns whether it's on. Doesn't import OpenTelemetry if it's off."""
+    """Turns tracing on or off, and returns whether it's on."""
     global _tracer
     _tracer = None
     if config is None or not config.enabled:
@@ -63,10 +62,7 @@ def setup(config: TracingConfig | None, logger: Logger) -> bool:
 
 
 def _create_provider(config: TracingConfig) -> Any:
-    """Sets up exporting and the instrumentation of HTTP libraries for the whole process.
-
-    The standard ``OTEL_*`` environment variables apply to anything that isn't in the config.
-    """
+    """Sets up exporting and HTTP instrumentation for the whole process."""
     from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
     from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
@@ -80,13 +76,13 @@ def _create_provider(config: TracingConfig) -> Any:
     if str(resource.attributes.get(SERVICE_NAME, "unknown_service")).startswith("unknown_service"):
         resource = resource.merge(Resource({SERVICE_NAME: "appdaemon"}))
 
-    # The exporter only adds the path to an endpoint from the environment
+    # The exporter doesn't add the path itself when given an endpoint
     endpoint = f"{config.endpoint.rstrip('/')}/v1/traces" if config.endpoint else None
     provider = TracerProvider(resource=resource)
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
     trace.set_tracer_provider(provider)
 
-    # Health checks are frequent, and a span for a stream would last as long as its connection
+    # Skip frequent health checks and long-lived streams
     os.environ.setdefault("OTEL_PYTHON_AIOHTTP_SERVER_EXCLUDED_URLS", "/livez$,/readyz$,/stream$")
     for instrumentor in (AioHttpServerInstrumentor, AioHttpClientInstrumentor, RequestsInstrumentor):
         instrumentor().instrument(tracer_provider=provider)
@@ -98,7 +94,7 @@ def enabled() -> bool:
 
 
 def _redact_urls(provider: Any) -> None:
-    """Keeps the credentials AppDaemon accepts in query strings out of the spans of the HTTP instrumentation."""
+    """Removes AppDaemon's credentials from the URLs in spans."""
     global _redacted_provider
     if provider is _redacted_provider or not hasattr(provider, "add_span_processor"):
         return
@@ -117,7 +113,7 @@ def _redact_urls(provider: Any) -> None:
 
 
 def carry_context(args: dict[str, Any]) -> None:
-    """Stores the current trace context in the args of a callback, because it doesn't follow them through a queue."""
+    """Stores the trace context in the callback args, because it's lost in the queue otherwise."""
     if _tracer is None:
         return
     from opentelemetry import context
@@ -126,7 +122,7 @@ def carry_context(args: dict[str, Any]) -> None:
 
 
 def callback_span(args: dict[str, Any], func: Callable) -> AbstractContextManager[Any]:
-    """Span for running a callback, in the trace stored by :py:func:`carry_context`."""
+    """Span for a callback, in the trace stored by :py:func:`carry_context`."""
     if _tracer is None:
         return _OFF
 
@@ -148,7 +144,7 @@ def callback_span(args: dict[str, Any], func: Callable) -> AbstractContextManage
 
 
 def service_span(namespace: str, domain: str, service: str) -> AbstractContextManager[Any]:
-    """Span for a service call. Leaves out the service data, which can hold anything."""
+    """Span for a service call, without its data."""
     if _tracer is None:
         return _OFF
     return _tracer.start_as_current_span(
@@ -177,12 +173,12 @@ def event_context(
     trace_id: int | None = None,
     attributes: Mapping[str, Any] | None = None,
 ) -> AbstractContextManager[None]:
-    """Context for processing an event that came from another system.
+    """Trace context for an event from another system.
 
     Args:
-        *carriers: Where to look for a W3C ``traceparent``, in order. Anything that isn't a mapping is skipped.
-        trace_id: Trace to use if there's no valid ``traceparent``. Callbacks start their own traces without either.
-        attributes: Added to the spans of the callbacks for the event.
+        *carriers: Mappings to look for a ``traceparent`` in, in order.
+        trace_id: Used if there's no valid ``traceparent``.
+        attributes: Added to the spans of the event's callbacks.
     """
     if _tracer is None:
         return _OFF
@@ -201,7 +197,7 @@ def event_context(
             break
     else:
         if trace_id:
-            # There's no span to be the parent, but it takes one for callbacks to share the trace
+            # Joining a trace takes a parent span, so make up an ID for one
             span_id = int.from_bytes(sha256(trace_id.to_bytes(16, "big")).digest()[:8], "big")
             parent = trace.SpanContext(trace_id, span_id, is_remote=True, trace_flags=trace.TraceFlags(trace.TraceFlags.SAMPLED))
             ctx = trace.set_span_in_context(trace.NonRecordingSpan(parent), ctx)

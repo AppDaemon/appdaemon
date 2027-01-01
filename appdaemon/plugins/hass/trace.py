@@ -9,11 +9,7 @@ ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
 def context_id_to_trace_id(context_id: Any) -> int | None:
-    """Converts the ID of a Home Assistant context to a trace ID. They are ULIDs, which are also 128 bits.
-
-    Returns:
-        ``None`` if it isn't a ULID
-    """
+    """Converts a context ID to a trace ID. Both are 128 bits. Returns ``None`` if it isn't a ULID."""
     if not isinstance(context_id, str) or len(context_id) != 26:
         return None
     value = 0
@@ -25,10 +21,10 @@ def context_id_to_trace_id(context_id: Any) -> int | None:
 
 
 def hass_event_context(event: dict[str, Any]) -> AbstractContextManager[None]:
-    """Context for processing an event from Home Assistant.
+    """Trace context for a Home Assistant event.
 
-    Home Assistant doesn't send a ``traceparent`` in its contexts, but it's used if that changes. An automation can already
-    put one in the data of its own events. Otherwise the ID of the context becomes the trace ID.
+    Uses a ``traceparent`` from the event's context or data, or else the context ID. Home Assistant doesn't put one in the
+    context yet, but automations can add one to the data.
     """
     if not tracing.enabled():
         return tracing.event_context()
