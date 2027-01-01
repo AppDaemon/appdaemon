@@ -95,9 +95,10 @@ jobs:
           docker run --rm --entrypoint /bin/ash appdaemon:arm64-smoke -c \
             'test "$(command -v uv)" = /usr/local/bin/uv && uv --version'
           mkdir -p "$RUNNER_TEMP/appdaemon-config"
-          printf 'pytz>=2022.7.1\n' > "$RUNNER_TEMP/appdaemon-config/requirements.txt"
-          docker run --rm -v "$RUNNER_TEMP/appdaemon-config:/conf" appdaemon:arm64-smoke --version 2>&1 | tee "$RUNNER_TEMP/appdaemon-smoke.log"
-          grep -Eq '(Audited|Installed) 1 package' "$RUNNER_TEMP/appdaemon-smoke.log"
+          # A package that isn't in the image, because start.sh carries on if the install fails
+          echo 'iniconfig' > "$RUNNER_TEMP/appdaemon-config/requirements.txt"
+          docker run --rm -v "$RUNNER_TEMP/appdaemon-config:/conf" --entrypoint /bin/ash appdaemon:arm64-smoke -c \
+            '/start.sh --version && python3 -c "import iniconfig"'
 
 concurrency:
   group: docker-pr-${{ github.ref }}
