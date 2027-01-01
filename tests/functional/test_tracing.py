@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 from appdaemon import tracing
+from appdaemon.logging import Logging
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -72,3 +73,18 @@ async def test_failed_callback_marks_its_span_and_does_not_leak_its_trace(
         following = await wait_for_span(spans, f"{APP_NAME}.sync_callback")
         assert following.parent is None
         assert following.context.trace_id != failed.context.trace_id
+
+
+async def test_setup_runs_when_messages_can_be_logged(
+    configured_appdaemon: ConfiguredAppDaemonFunc, logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    times = []
+
+    def setup(config, logger) -> bool:
+        times.append(logging_obj.current_time())  # Used to format every message
+        return False
+
+    monkeypatch.setattr(tracing, "setup", setup)
+    async with configured_appdaemon() as (ad, _):
+        await ad.utility.app_update_event.wait()
+        assert len(times) == 1

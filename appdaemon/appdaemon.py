@@ -122,8 +122,6 @@ class AppDaemon:
         self.logging.register_ad(self)  # needs to go last to reference the config object
         self._shutdown_logger = self.logging.get_child("_shutdown")
         self.stop_event = asyncio.Event()
-        if tracing.setup(self.config.tracing, self.logger):
-            self.logger.info("OpenTelemetry tracing is enabled")
 
         self.global_vars: Any = {}
         self.main_thread_id = threading.current_thread().ident
@@ -137,6 +135,10 @@ class AppDaemon:
         self.state = State(self)
         self.thread_async = ThreadAsync(self)
         self.futures = Futures(self)
+
+        # Logging needs the scheduler for its timestamps
+        if tracing.setup(self.config.tracing, self.logger):
+            self.logger.info("OpenTelemetry tracing is enabled")
 
         if not self.apps_enabled:
             self.logger.info("Apps are disabled, skipping app management initialization")
