@@ -28,6 +28,7 @@ from appdaemon.utils.parse import parse_timedelta
 from appdaemon.utils.str import format_timedelta, time_str
 
 from .exceptions import HAEventsSubError, HassConnectionError
+from .trace import hass_event_context
 from .utils import ServiceCallStatus, hass_check
 
 
@@ -312,10 +313,12 @@ class HassPlugin(PluginBase):
     async def receive_event(self, event: dict[str, Any]) -> None:
         self.logger.debug(f"Received event type: {event['event_type']}")
 
+        trace_context = hass_event_context(event)
         meta_attrs = {"origin", "time_fired", "context"}
         event["data"]["metadata"] = {a: val for a in meta_attrs if (val := event.pop(a, None)) is not None}
 
-        await self.AD.events.process_event(self.namespace, event)
+        with trace_context:
+            await self.AD.events.process_event(self.namespace, event)
 
         # check startup conditions
         if not self.is_ready:

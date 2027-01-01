@@ -4,6 +4,8 @@
 
 **Features**
 
+- Added experimental OpenTelemetry tracing of callbacks and service calls, which is off unless AppDaemon is run with `opentelemetry-instrument`
+
 **Fixes**
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery

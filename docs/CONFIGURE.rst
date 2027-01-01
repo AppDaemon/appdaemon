@@ -485,6 +485,47 @@ Logs that alias ``main_log`` by default (``access_log`` and ``diag_log``) use it
 
 .. _secrets:
 
+tracing
+=======
+
+AppDaemon can send `OpenTelemetry <https://opentelemetry.io>`__ traces, which show what ran because of an event and where the time
+went. This is experimental. There is a span for each callback, which includes how long it waited for a thread, and for each
+service call. Tracing is off, with next to no overhead, unless AppDaemon is run with ``opentelemetry-instrument``:
+
+.. code:: bash
+
+    pip install "appdaemon[otel]"
+
+    export OTEL_SERVICE_NAME=appdaemon
+    export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+    export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+    export OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none
+    export OTEL_PYTHON_AIOHTTP_SERVER_EXCLUDED_URLS=livez,readyz,stream
+
+    opentelemetry-instrument appdaemon -c /path/to/config
+
+The endpoint can be anything that accepts OTLP, such as a collector or a trace viewer. To try it with a local
+`Jaeger <https://www.jaegertracing.io>`__, run this and open ``http://localhost:16686``:
+
+.. code:: bash
+
+    docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
+
+Traces can start in a few ways:
+
+- An event from Home Assistant uses the ID of its context as the trace ID, so all callbacks for it are in one trace. Home Assistant
+  doesn't export a span for the event, so a trace viewer may report a missing parent. Trace viewers show the ID in hexadecimal, and
+  the original is in the ``homeassistant.context.id`` attribute. If the context or the data of an event has a valid ``traceparent``,
+  that is used instead. Automations can add one to the data of the events they fire.
+- A request to the :doc:`HTTP API <REST_STREAM_API>` joins the trace in its ``traceparent`` header.
+- Anything else, such as a scheduled callback, starts a new trace.
+
+Requests that apps make with ``requests`` or ``aiohttp`` pass the trace on. Home Assistant has no way to receive it, so the state
+changes that a service call causes are in a separate trace.
+
+Spans have the names of apps, callbacks, entities, events and services, but not states, event data or service data. The message and
+traceback of an exception raised by a callback are included. The ``api_password`` and ``token`` query parameters are removed from URLs.
+
 secrets
 =======
 

@@ -5,6 +5,7 @@ from collections import defaultdict
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 
+from . import tracing
 from .exceptions import DomainException, NamespaceException, ServiceException
 from .utils.functools import has_expanded_kwargs, unwrapped, warning_decorator
 from .utils.threading import run_in_executor
@@ -276,6 +277,7 @@ class Services:
 
             @warning_decorator(error_text=f"Unexpected error calling service {ns}/{domain}/{service}")
             async def safe_service(self: 'Services'):
-                return await coro
+                with tracing.service_span(ns, domain, service):
+                    return await coro
 
             return await safe_service(self)

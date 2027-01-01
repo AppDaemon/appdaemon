@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
+from . import tracing
 from .admin_loop import AdminLoop
 from .app_management import AppManagement
 from .callbacks import Callbacks
@@ -121,6 +122,8 @@ class AppDaemon:
         self.logging.register_ad(self)  # needs to go last to reference the config object
         self._shutdown_logger = self.logging.get_child("_shutdown")
         self.stop_event = asyncio.Event()
+        if tracing.setup():
+            self.logger.info("OpenTelemetry tracing is enabled")
 
         self.global_vars: Any = {}
         self.main_thread_id = threading.current_thread().ident

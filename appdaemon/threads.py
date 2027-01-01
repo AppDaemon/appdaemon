@@ -16,6 +16,7 @@ from threading import Thread
 from typing import TYPE_CHECKING, Any
 
 from . import exceptions as ade
+from . import tracing
 from .models.config.app import AppConfig
 from .models.internal.app_management import ManagedObject
 from .utils import parse
@@ -932,6 +933,7 @@ class Threading:
             #
             # And Q
             #
+            tracing.carry_context(myargs)
             if asyncio.iscoroutinefunction(myargs["function"]):
                 future = asyncio.ensure_future(self.async_worker(myargs))
                 self.AD.futures.add_future(name, future)
@@ -1010,7 +1012,8 @@ class Threading:
                     on the callback type"""
                     self.AD.app_management.objects[name].increment_callback_counter()
                     try:
-                        await funcref()
+                        with tracing.callback_span(args, funcref.func):
+                            await funcref()
                     except Exception as exc:
                         # positional arguments common to all the AppCallbackFail exceptions
                         pos_args = (name, funcref)
@@ -1109,7 +1112,8 @@ class Threading:
                         on the callback type"""
                         self.AD.app_management.objects[name].increment_callback_counter()
                         try:
-                            funcref()
+                            with tracing.callback_span(args, funcref.func):
+                                funcref()
                         except Exception as exc:
                             # positional arguments common to all the AppCallbackFail exceptions
                             exc_args = (name, funcref)
