@@ -35,6 +35,9 @@
 
 **Fixes**
 
+- Preserve inherited main-configuration YAML secrets during application dependency
+  discovery and live configuration scans, avoiding repeated read failures for apps
+  without their own secrets file.
 - Emit the startup banner and Python version before configuration diagnostics,
   including on runtime reload, and explicitly announce safe completed shutdown.
 - Measure shutdown duration from the first runtime retirement request, including

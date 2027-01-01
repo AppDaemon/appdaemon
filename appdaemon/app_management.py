@@ -2143,7 +2143,8 @@ class AppManagement:
         # get_files_in_other_thread = executor_decorator(self.get_app_config_files)
         files = await self.get_app_config_files_async()
         try:
-            self.dependency_manager.app_deps.update(files)
+            with yaml_secret_context(self.AD.config._yaml_secret_context):
+                self.dependency_manager.app_deps.update(files)
         except ade.AppDaemonException as exc:
             self.logger.error("Unable to update app configuration: %s", exc)
             return previous_rev_graph
@@ -2733,10 +2734,13 @@ class AppManagement:
         @warning_decorator(error_text="Error while creating dependency manager")
         async def safe_dep_create(self: "AppManagement"):
             try:
-                self.dependency_manager = DependencyManager(
-                    python_files=await self.get_python_files_async(),
-                    config_files=await self.get_app_config_files_async()
-                )  # fmt: skip
+                python_files = await self.get_python_files_async()
+                config_files = await self.get_app_config_files_async()
+                with yaml_secret_context(self.AD.config._yaml_secret_context):
+                    self.dependency_manager = DependencyManager(
+                        python_files=python_files,
+                        config_files=config_files,
+                    )
                 self._log_app_config_shadows()
                 self.config_filecheck.mtimes = {}
                 self.python_filecheck.mtimes = {}

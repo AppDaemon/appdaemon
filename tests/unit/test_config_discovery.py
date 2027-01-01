@@ -10,9 +10,11 @@ from appdaemon.dependency_manager import AppDeps, DependencyManager
 from appdaemon.exceptions import ConfigReadFailure, ConfigurationConflict
 from appdaemon.models.config.app import AllAppConfig, AppConfig, GlobalModules
 from appdaemon.models.config.sequence import SequenceConfig
+from appdaemon.models.config.yaml import MainConfig
 from appdaemon.models.internal.app_management import UpdateActions
 from appdaemon.utils.file import read_config_file, write_config_file
 from appdaemon.utils.file.discovery import resolve_app_config_files
+from appdaemon.utils.file.yaml import yaml_secret_context
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit]
 
@@ -38,6 +40,7 @@ def make_live_management(app_dir: Path) -> AppManagement:
     management = object.__new__(AppManagement)
     management.AD = MagicMock()
     management.AD.app_dir = app_dir
+    management.AD.config._yaml_secret_context = None
     management.AD.plugins.any_plugin_inactive.return_value = True
     management.AD.sequences.normalized.side_effect = lambda name: f"sequence.{name}"
     management.logger = MagicMock()
@@ -59,11 +62,42 @@ def make_live_management(app_dir: Path) -> AppManagement:
         return config_paths(app_dir)
 
     async def read_one_config_file(path: Path) -> AllAppConfig:
-        return AllAppConfig.model_validate(read_config_file(path, app_config=True))
+        with yaml_secret_context(management.AD.config._yaml_secret_context):
+            return AllAppConfig.model_validate(read_config_file(path, app_config=True))
 
     management.get_app_config_files_async = get_app_config_files
     management.read_config_file = AsyncMock(side_effect=read_one_config_file)
     return management
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["startup", "live"])
+async def test_dependency_scans_inherit_runtime_main_secrets(tmp_path: Path, phase: str):
+    main = tmp_path / "appdaemon.yaml"
+    main.write_text("appdaemon: {latitude: 0, longitude: 0, elevation: 0, time_zone: UTC}\n")
+    (tmp_path / "secrets.yaml").write_text("credential: synthetic-main-secret\n")
+    app_dir = tmp_path / "apps"
+    app_dir.mkdir()
+    app_file = app_dir / "lamp.yaml"
+    app_file.write_text(APP_YAML)
+    management = make_live_management(app_dir)
+    management.runtime_dependencies = MagicMock()
+    management.AD.config = MainConfig.from_config_file(main).appdaemon
+    management.get_python_files_async = AsyncMock(return_value=[])
+    app_file.write_text(APP_YAML + "  credential: !secret credential\n")
+
+    if phase == "startup":
+        await management._init_dep_manager()
+        assert management.app_config.root["lamp"].args["credential"] == "synthetic-main-secret"
+
+    # Include an unchanged repeat scan, which previously retried the same failure.
+    for _ in range(2):
+        await management.check_app_config_files(UpdateActions())
+        assert management.app_config.root["lamp"].args["credential"] == "synthetic-main-secret"
+        assert management.dependency_manager.app_deps.candidate_app_config.root["lamp"].args["credential"] == "synthetic-main-secret"
+    management.logger.error.assert_not_called()
+    with pytest.raises(ConfigReadFailure):
+        read_config_file(app_file, app_config=True)
 
 
 def test_app_source_selection_prefers_yaml_and_tracks_shadowed_toml(tmp_path: Path):
