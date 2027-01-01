@@ -78,6 +78,12 @@
 
 **Changes in Behavior**
 
+- YAML now takes precedence over same-stem TOML app configuration files. App
+  discovery also accepts ``.yml``. Shadowed files are not merged; conflicting
+  YAML suffixes or duplicate app definitions in selected files are rejected.
+  Correct duplicate definitions before upgrading, and remove obsolete
+  same-stem TOML files if YAML is authoritative. A failed live configuration
+  update leaves the last valid app configuration active.
 - Restarting an application now retires its previous execution and constructs a
   fresh Python object. Instance variables are not carried across an app restart;
   persist values that must survive by using AppDaemon state or another durable

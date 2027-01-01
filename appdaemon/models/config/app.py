@@ -7,12 +7,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, PrivateAttr, RootModel, Tag, field_validator
+from pydantic import BaseModel, Discriminator, Field, PrivateAttr, RootModel, Tag, ValidationError, field_validator
 from pydantic_core import PydanticUndefinedType
 
 from appdaemon import exceptions as ade
 from appdaemon.dependency import reverse_graph
 from appdaemon.utils.file import read_config_file
+from appdaemon.utils.file.discovery import resolve_app_config_files
 
 from .sequence import SequenceConfig
 
@@ -130,20 +131,28 @@ class AllAppConfig(RootModel):
         return cls.model_validate(read_config_file(path, app_config=True))
 
     @classmethod
-    def from_config_files(cls, paths: Iterable[Path], app_dir: Path | None = None):
-        if not isinstance(paths, list):
-            paths = list(paths)
-
-        if len(paths) == 0:
+    def from_config_files(
+        cls,
+        paths: Iterable[Path],
+        app_dir: Path | None = None,
+        *,
+        strict: bool = False,
+    ):
+        selection = resolve_app_config_files(paths)
+        if not selection.selected:
             return cls()
 
         cfg = {}
-        for p in paths:
+        app_sources: dict[str, Path] = {}
+        for p in selection.selected:
             try:
-                for new, new_cfg in read_config_file(p, app_config=True).items():
+                file_config = read_config_file(p, app_config=True)
+                for new, new_cfg in (file_config or {}).items():
                     try:
                         cls.model_validate({new: new_cfg})
-                    except Exception:
+                    except (ade.AppDaemonException, ValidationError):
+                        if strict:
+                            raise ade.ConfigReadFailure(p) from None
                         continue
 
                     if new in cfg:
@@ -153,12 +162,14 @@ class AllAppConfig(RootModel):
                             case "sequence":
                                 cfg[new].update(new_cfg)
                             case _:
-                                # This is the case for an app being defined more than once
-                                # TODO: Log some kind of warning here
-                                cfg[new].update(new_cfg)
+                                raise ade.ConfigurationConflict(f"App '{new}' is defined in both {app_sources[new]} and {p}")
                     else:
                         cfg[new] = new_cfg
+                        if new not in {"global_modules", "sequence"}:
+                            app_sources[new] = p
             except ade.ConfigReadFailure as e:
+                if strict:
+                    raise
                 logging.getLogger("AppDaemon").warning(f"Failed to read file: {e}")
                 continue
         else:

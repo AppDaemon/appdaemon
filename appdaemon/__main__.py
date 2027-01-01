@@ -10,7 +10,6 @@ also creates the loop and kicks everything off
 import argparse
 import asyncio
 import functools
-import itertools
 import json
 import logging
 import logging.config
@@ -32,6 +31,7 @@ from .http import HTTP
 from .logging import Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
+from .utils.file.discovery import MAIN_CONFIG_FILES
 from .utils.file.snapshot import capture_sources, sources_changed
 from .utils.file.yaml import YamlSecretContext, yaml_secret_context
 from .utils.misc import deprecation_warnings
@@ -40,6 +40,8 @@ from .version import __version__, __version_comments__
 
 logger = logging.getLogger(__name__)
 err_logger = logging.getLogger("bare")
+
+DEFAULT_CONFIG_PATHS = (Path("~/.homeassistant").expanduser(), Path("/etc/appdaemon"), Path("/conf"))
 
 try:
     import pid
@@ -155,12 +157,6 @@ def resolve_config_file(args: argparse.Namespace) -> tuple[Path, Path]:
     Raises:
         NoADConfig: If no valid configuration file is found
     """
-    default_config_files = [
-        "appdaemon.toml",
-        "appdaemon.yaml",
-    ]
-    default_config_paths = [Path("~/.homeassistant").expanduser(), Path("/etc/appdaemon"), Path("/conf")]
-
     if args.configfile is not None:
         config_file = Path(args.configfile).resolve()
         if args.config is not None:
@@ -170,25 +166,35 @@ def resolve_config_file(args: argparse.Namespace) -> tuple[Path, Path]:
     else:
         if args.config is not None:
             config_dir = Path(args.config).resolve()
-            for file in default_config_files:
+            for file in MAIN_CONFIG_FILES:
                 if (config_file := (config_dir / file)).exists():
                     break
             else:
                 raise NoADConfig(f"{config_file} not found")
         else:
-            all_default_config_paths = itertools.product(default_config_files, default_config_paths)
-            for file in all_default_config_paths:
-                dir = file[1]
-                final_path = dir / file[0]
-                if (config_file := final_path).exists():
-                    break
+            for config_dir in DEFAULT_CONFIG_PATHS:
+                for file in MAIN_CONFIG_FILES:
+                    if (config_file := (config_dir / file)).exists():
+                        break
+                else:
+                    continue
+                break
             else:
-                raise NoADConfig(f"No valid configuration file found in default locations: {[str(d) for d in default_config_paths]}")
+                raise NoADConfig(f"No valid configuration file found in default locations: {[str(d) for d in DEFAULT_CONFIG_PATHS]}")
 
     if not config_file.exists():
         raise NoADConfig(f"{config_file} does not exist")
     if not os.access(config_file, os.R_OK):
         raise NoADConfig(f"{config_file} is not readable")
+
+    if args.configfile is None and config_file.name == "appdaemon.yaml":
+        shadowed = config_file.with_suffix(".toml")
+        if shadowed.is_file():
+            err_logger.warning(
+                "Using %s; shadowing competing configuration file %s",
+                config_file,
+                shadowed,
+            )
 
     return config_file, config_dir
 

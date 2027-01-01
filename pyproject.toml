@@ -35,6 +35,7 @@ dependencies = [
     "typer>=0.15,<1",
     "rich>=13.8",
     "platformdirs>=4,<5",
+    "ruamel-yaml>=0.18.16,<0.19",
 ]
 
 classifiers= [

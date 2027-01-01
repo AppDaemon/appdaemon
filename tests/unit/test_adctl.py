@@ -982,12 +982,12 @@ def test_offline_bootstrap_and_recovery_use_same_database(tmp_path: Path):
     asyncio.run(verify_login())
 
 
-def test_offline_auth_uses_production_configuration_precedence(tmp_path: Path):
+def test_offline_auth_uses_yaml_first_configuration_precedence(tmp_path: Path):
     (tmp_path / "appdaemon.yaml").write_text("appdaemon: {}\nstorage:\n  url: sqlite+aiosqlite:///yaml.db\n", encoding="utf-8")
     (tmp_path / "appdaemon.toml").write_text('[appdaemon]\n[storage]\nurl = "sqlite+aiosqlite:///toml.db"\n', encoding="utf-8")
     status = CliRunner().invoke(app, ["auth", "status", "--offline", "--config-dir", str(tmp_path), "--json"])
     assert status.exit_code == 0, status.exception
-    assert json.loads(status.stdout)["database"] == str(tmp_path / ".storage" / "toml.db")
+    assert json.loads(status.stdout)["database"] == str(tmp_path / ".storage" / "yaml.db")
 
 
 def test_offline_bootstrap_requires_configuration(tmp_path: Path):

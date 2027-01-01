@@ -20,7 +20,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial, reduce, wraps
+from functools import partial, wraps
 from graphlib import CycleError
 from logging import Logger
 from pathlib import Path
@@ -204,6 +204,16 @@ class AppManagement:
         """Keeps track of which module and class each app comes from, along with any associated global modules."""
         return self.dependency_manager.app_deps.app_config
 
+    def _log_app_config_shadows(self, previous: dict[Path, Path] | None = None) -> None:
+        previous = previous or {}
+        current = self.dependency_manager.app_deps.shadowed_config_files
+        for shadowed, selected in sorted(current.items()):
+            if previous.get(shadowed) != selected:
+                self.logger.warning("Ignoring app configuration %s because %s takes precedence", shadowed, selected)
+        for shadowed, selected in sorted(previous.items()):
+            if shadowed not in current:
+                self.logger.info("App configuration %s is no longer shadowed by %s", shadowed, selected)
+
     @property
     def running_apps(self) -> set[str]:
         return set(app_name for app_name, mo in self.objects.items() if mo.running)
@@ -219,11 +229,11 @@ class AppManagement:
         return set(g for g, cfg in self.app_config.root.items() if isinstance(cfg, GlobalModule) and cfg.module_name in sys.modules)
 
     @property
-    def sequence_config(self) -> SequenceConfig | None:
+    def sequence_config(self) -> SequenceConfig:
         match self.app_config.root.get("sequence"):
             case SequenceConfig() as seq_cfg:
                 return seq_cfg
-        raise KeyError("No sequence configuration found")
+        return SequenceConfig.model_validate({})
 
     @property
     def valid_apps(self) -> set[str]:
@@ -2072,58 +2082,59 @@ class AppManagement:
     async def read_all(self, config_files: Iterable[Path] | None) -> AllAppConfig:
         config_files = config_files if config_files is not None else self.dependency_manager.app_config_files
 
-        async def config_model_factory() -> AsyncGenerator[AllAppConfig, None]:
+        async def config_model_factory() -> AsyncGenerator[tuple[Path, AllAppConfig], None]:
             """Creates a generator that sets the config_path of app configs"""
-            for path in config_files:
+            for path in sorted(config_files):
 
                 @ade.wrap_async(self.error, self.AD.app_dir, "Reading user apps")
                 async def safe_read(self: "AppManagement", path: Path) -> AllAppConfig:
                     try:
                         return await self.read_config_file(path)
-                    except Exception as exc:
-                        raise ade.BadAppConfigFile(path) from exc
+                    except Exception:
+                        raise ade.BadAppConfigFile(path) from None
 
                 new_cfg = await safe_read(self, path)
                 if new_cfg is None:
                     continue
 
-                for name, cfg in new_cfg.root.items():
-                    if isinstance(cfg, AppConfig) and not cfg.disable:
-                        await self.add_entity(
-                            name,
-                            state="loaded",
-                            attributes={
-                                "totalcallbacks": 0,
-                                "instancecallbacks": 0,
-                                "args": cfg.args,
-                                "config_path": cfg.config_path,
-                            },
-                        )
-                yield new_cfg
+                yield path, new_cfg
 
-        def update(d1: dict, d2: dict) -> dict:
-            """Internal function to log warnings if an app's name gets repeated."""
-            if overlap := set(k.lower() for k in d2 if k in d1):
-                # There's a special case for the sequences in order to merge them if they're defined in multiple files
-                if "sequence" in overlap:
-                    d1["sequence"].update(d2.pop("sequence"))
+        combined_configs: dict[str, Any] = {}
+        app_sources: dict[str, Path] = {}
+        async for path, model in config_model_factory():
+            for name, cfg in model.root.items():
+                value = cfg.model_dump(by_alias=True, exclude_unset=True)
+                if name == "global_modules":
+                    combined_configs[name] = sorted(set(combined_configs.get(name, ())) | set(value))
+                elif name == "sequence":
+                    combined_configs.setdefault(name, {}).update(value)
                 else:
-                    self.logger.warning(f"Apps re-defined: {overlap}")
+                    if name in app_sources:
+                        raise ade.ConfigurationConflict(f"App '{name}' is defined in both {app_sources[name]} and {path}")
+                    app_sources[name] = path
+                    combined_configs[name] = value
 
-            return d1.update(d2) or d1
-
-        models = [
-            m.model_dump(by_alias=True, exclude_unset=True)
-            async for m in config_model_factory()
-            if m is not None
-        ]  # fmt: skip
-        combined_configs = reduce(update, models, {})
-        return AllAppConfig.model_validate(combined_configs)
+        combined = AllAppConfig.model_validate(combined_configs)
+        for name, cfg in combined.root.items():
+            if isinstance(cfg, AppConfig) and not cfg.disable:
+                await self.add_entity(
+                    name,
+                    state="loaded",
+                    attributes={
+                        "totalcallbacks": 0,
+                        "instancecallbacks": 0,
+                        "args": cfg.args,
+                        "config_path": cfg.config_path,
+                    },
+                )
+        return combined
 
     async def check_app_config_files(self, update_actions: UpdateActions) -> dict[str, set[str]] | None:
         """Updates self.mtimes_config and self.app_config"""
         previous_rev_graph = {name: set(dependents) for name, dependents in self.dependency_manager.app_deps.rev_graph.items()}
         previous_dep_graph = self.dependency_manager.app_deps.dep_graph
+        previous_config_files = self.dependency_manager.app_config_files
+        previous_shadowed_files = dict(self.dependency_manager.app_deps.shadowed_config_files)
         for app_name in self.running_apps - previous_dep_graph.keys():
             if isinstance(cfg := self.app_config.root.get(app_name), AppConfig):
                 previous_rev_graph.setdefault(app_name, set())
@@ -2131,8 +2142,17 @@ class AppManagement:
                     previous_rev_graph.setdefault(dependency, set()).add(app_name)
         # get_files_in_other_thread = executor_decorator(self.get_app_config_files)
         files = await self.get_app_config_files_async()
-        self.dependency_manager.app_deps.update(files)
+        try:
+            self.dependency_manager.app_deps.update(files)
+        except ade.AppDaemonException as exc:
+            self.logger.error("Unable to update app configuration: %s", exc)
+            return previous_rev_graph
+        except ValidationError:
+            self.logger.error("Unable to update app configuration: validation failed")
+            return previous_rev_graph
+        self._log_app_config_shadows(previous_shadowed_files)
         config_changed = self.config_filecheck.there_were_changes
+        selected_config_files = self.dependency_manager.app_deps.candidate_config_files
 
         # If there were config file changes
         if config_changed:
@@ -2140,9 +2160,19 @@ class AppManagement:
             self.config_filecheck.log_changes(self.logger, self.AD.app_dir)
 
             # Read any new/modified files into a fresh config model
-            files_to_read = self.config_filecheck.new | self.config_filecheck.modified
-            files_to_check = files_to_read | self.config_filecheck.deleted
+            changed_files = self.config_filecheck.new | self.config_filecheck.modified
+            files_to_read = (changed_files & selected_config_files) | (selected_config_files - previous_config_files)
+            files_to_check = files_to_read | (self.config_filecheck.deleted & previous_config_files)
+            files_to_check |= previous_config_files - selected_config_files
+            config_changed = bool(files_to_read or files_to_check)
+        if config_changed:
             freshly_read_cfg = await self.read_all(files_to_read)
+            candidate_config = self.dependency_manager.app_deps.candidate_app_config
+            candidate_sequence_config = candidate_config.root.get("sequence")
+            if not isinstance(candidate_sequence_config, SequenceConfig):
+                candidate_sequence_config = SequenceConfig.model_validate({})
+            if "global_modules" in candidate_config.root:
+                freshly_read_cfg.root["global_modules"] = candidate_config.root["global_modules"]
 
             # TODO: Move this behavior to the model validation step eventually
             # It has to be here for now because the files get read in multiple places
@@ -2159,7 +2189,6 @@ class AppManagement:
             current_apps = self.valid_apps
             for name, cfg in freshly_read_cfg.app_definitions():
                 if isinstance(cfg, SequenceConfig):
-                    self._compare_sequences(update_actions, cfg, files_to_read)
                     continue
 
                 if name in self.non_apps:
@@ -2194,6 +2223,8 @@ class AppManagement:
                         self.logger.info("App config modified: %s", name)
                         update_actions.apps.reload.add(name)
 
+            self._compare_sequences(update_actions, candidate_sequence_config, files_to_check)
+
             prev_apps_from_read_files = self.app_config.apps_from_file(files_to_check)
             deleted_apps = set(
                 n for n in prev_apps_from_read_files
@@ -2212,8 +2243,15 @@ class AppManagement:
                 self.logger.info("App config deleted: %s", name)
 
             self.app_config.root.update(freshly_read_cfg.root)
+            for special_config in ("global_modules", "sequence"):
+                if special_config in candidate_config.root:
+                    self.app_config.root[special_config] = candidate_config.root[special_config]
+                else:
+                    self.app_config.root.pop(special_config, None)
             await self.set_state(self.total_apps_sensor, state=self.configured_app_count())
-            self.dependency_manager.app_deps.refresh_dep_graph()
+            self.dependency_manager.app_deps.commit_candidate(self.app_config)
+        else:
+            self.dependency_manager.app_deps.restore_active_graph()
 
         if self.AD.plugins.any_plugin_inactive():
             self.logger.debug("Skipping init repopulation because a plugin is inactive")
@@ -2699,6 +2737,7 @@ class AppManagement:
                     python_files=await self.get_python_files_async(),
                     config_files=await self.get_app_config_files_async()
                 )  # fmt: skip
+                self._log_app_config_shadows()
                 self.config_filecheck.mtimes = {}
                 self.python_filecheck.mtimes = {}
             except ValidationError as e:
@@ -2738,7 +2777,7 @@ class AppManagement:
         return set(
             recursive_get_files(
                 base=self.AD.app_dir.resolve(),
-                suffix={".yaml", ".toml"},
+                suffix={".yaml", ".yml", ".toml"},
                 exclude=set(self.AD.exclude_dirs) | {"ruff.toml", "pyproject.toml", "secrets.yaml"},
             )
         )

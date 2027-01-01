@@ -1,6 +1,6 @@
 """Capture exactly the configuration source bytes consumed by a read."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -30,8 +30,8 @@ def sources_changed(sources: dict[Path, bytes]) -> bool:
 
 
 @contextmanager
-def capture_sources() -> Iterator[dict[Path, bytes]]:
-    sources: dict[Path, bytes] = {}
+def capture_sources(initial_sources: Mapping[Path, bytes] | None = None) -> Iterator[dict[Path, bytes]]:
+    sources = {Path(path).resolve(): data for path, data in (initial_sources or {}).items()}
     token = _sources.set(sources)
     try:
         yield sources

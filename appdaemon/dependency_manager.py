@@ -8,6 +8,7 @@ from .dependency import find_all_dependents, get_dependency_graph, get_full_modu
 from .models.config.app import AllAppConfig, BaseApp
 from .models.internal.file_check import FileCheck
 from .utils.file import recursive_get_files
+from .utils.file.discovery import AppConfigFileSelection, resolve_app_config_files
 
 
 @dataclass
@@ -48,7 +49,7 @@ class Dependencies(ABC):
         return cls.from_paths(
             recursive_get_files(
                 base=path,
-                suffix={".yaml", ".toml"},
+                suffix={".yaml", ".yml", ".toml"},
                 exclude={"ruff.toml", "pyproject.toml", "secrets.yaml"},
             )
         )
@@ -106,13 +107,51 @@ class PythonDeps(Dependencies):
 @dataclass
 class AppDeps(Dependencies):
     app_config: AllAppConfig = field(init=False, repr=False)
+    selected_config_files: set[Path] = field(default_factory=set, init=False)
+    candidate_config_files: set[Path] = field(default_factory=set, init=False)
+    candidate_app_config: AllAppConfig = field(default_factory=AllAppConfig, init=False, repr=False)
+    shadowed_config_files: dict[Path, Path] = field(default_factory=dict, init=False)
+    candidate_selection: AppConfigFileSelection | None = field(default=None, init=False, repr=False)
+    _strict_config_errors: bool = field(default=False, init=False, repr=False)
+    _has_active_config: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
-        self.app_config = AllAppConfig.from_config_files(self.files)
+        self.app_config = AllAppConfig()
         super().__post_init__()
+
+    def update(self, new_files: Iterable[Path]):
+        self._strict_config_errors = True
+        try:
+            super().update(new_files)
+        finally:
+            self._strict_config_errors = False
 
     def refresh_dep_graph(self):
         """Refreshes the dependency graphs by iterating through the app config"""
+        selection = resolve_app_config_files(self.files.paths)
+        app_config = AllAppConfig.from_config_files(selection.selected, strict=self._strict_config_errors)
+        dep_graph = app_config.depedency_graph()
+        self.candidate_app_config = app_config
+        self.dep_graph = dep_graph
+        self.rev_graph = reverse_graph(dep_graph)
+        self.candidate_config_files = set(selection.selected)
+        self.shadowed_config_files = dict(selection.shadowed)
+        self.candidate_selection = selection
+        if not self._has_active_config:
+            self.app_config = app_config
+            self.selected_config_files = set(selection.selected)
+            self._has_active_config = True
+
+    def commit_candidate(self, app_config: AllAppConfig):
+        """Commit a validated candidate after AppManagement has applied its changes."""
+        self.app_config = app_config
+        self.candidate_app_config = app_config
+        self.selected_config_files = set(self.candidate_config_files)
+        self.dep_graph = app_config.depedency_graph()
+        self.rev_graph = reverse_graph(self.dep_graph)
+
+    def restore_active_graph(self):
+        """Restore the dependency graph after a scan with no active configuration change."""
         self.dep_graph = self.app_config.depedency_graph()
         self.rev_graph = reverse_graph(self.dep_graph)
 
@@ -178,22 +217,23 @@ class DependencyManager:
             case str():
                 exclude_set = {exclude}
             case None:
-                exclude_set = None
+                exclude_set = set()
             case _:
                 exclude_set = set(exclude)
+        exclude_set |= {"ruff.toml", "pyproject.toml", "secrets.yaml"}
 
         return cls(
             python_files=list(),
             config_files=recursive_get_files(
                 base=app_dir,
-                suffix={".yaml", ".toml"},
+                suffix={".yaml", ".yml", ".toml"},
                 exclude=exclude_set,
             )
         )
 
     @property
     def app_config_files(self) -> set[Path]:
-        return set(self.app_deps.files.paths)
+        return set(self.app_deps.selected_config_files)
 
     def get_dependent_apps(self, modules: Iterable[str]) -> set[str]:
         """Finds all of the apps that depend on the given modules, even indirectly"""

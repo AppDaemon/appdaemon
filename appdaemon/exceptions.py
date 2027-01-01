@@ -11,7 +11,7 @@ import traceback
 from abc import ABC
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from logging import Logger
 from pathlib import Path
@@ -84,6 +84,9 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
             case AssertionError():
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 continue
+            case ConfigReadFailure() | BadAppConfigFile():
+                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
+                break
             case UnknownTimeZoneError() if exc == chain[0]:
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 logger.error(f"{indent}  The specified time zone is not recognized. Check your 'time_zone' setting.")
@@ -146,7 +149,7 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
     """Generate a user-friendly block of text for a ValidationError."""
     for error in exc.errors():
         match error:
-            case {"msg": str(msg), "type": str(type_), "loc": loc}:
+            case {"type": str(type_), "loc": loc}:
                 match root:
                     case BadAppConfigFile():
                         app_name, *_, field = loc
@@ -156,23 +159,20 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
                         # most of them are just confusing to the user, so we skip them.
                     case _:
                         # This is an error with appdaemon config, not app config
-                        field_name = '.'.join(map(str, loc))
-                        input_ = error.get("input")
+                        field_name = ".".join(map(str, loc))
                         match type_:
                             case "missing":
                                 logger.error(f"{indent}Missing required field: {field_name}")
                             case "extra_forbidden":
                                 logger.error(f"{indent}Unknown field: {field_name}")
-                            case "float_parsing" | "int_parsing":
-                                logger.error(f"{indent}Invalid value for {field_name}: {input_}")
-                            case "value_error":
-                                logger.error(f"{indent}{msg}")
+                            case "float_parsing" | "int_parsing" | "value_error":
+                                logger.error(f"{indent}Invalid value for {field_name}")
                             case "url_parsing" | "url_scheme":
-                                logger.error(f"{indent}Invalid URL for {field_name}: {input_}")
+                                logger.error(f"{indent}Invalid URL for {field_name}")
                             case _:
-                                logger.error(f"{indent}'{type_}' error from {loc}")
+                                logger.error(f"{indent}Configuration validation error for {field_name} ({type_})")
             case _:
-                logger.error(f"{indent}{error}")
+                logger.error(f"{indent}Configuration validation error")
 
 
 def unexpected_block(logger: Logger, exception: Exception):
@@ -371,15 +371,26 @@ class CallbackException(AppDaemonException):
 @dataclass
 class BadAppConfig(AppDaemonException):
     app_name: Path
-    cfg: Any
+    cfg: Any = field(repr=False)
 
     def __str__(self):
-        return f"The key/value pair of {self.app_name}={self.cfg} is not valid"
+        return f"The configuration for app '{self.app_name}' is not valid"
+
+
+@dataclass
+class ConfigurationConflict(AppDaemonException):
+    msg: str
+
+    def __str__(self) -> str:
+        return self.msg
 
 
 @dataclass
 class BadAppConfigFile(AppDaemonException):
     path: Path
+
+    def __str__(self):
+        return f"Unable to read app configuration file: {self.path}"
 
 
 @dataclass
@@ -592,6 +603,9 @@ class BadUserServiceCall(AppDaemonException):
 @dataclass
 class ConfigReadFailure(AppDaemonException):
     file: Path
+
+    def __str__(self):
+        return f"Unable to read configuration file: {self.file}"
 
 
 @dataclass

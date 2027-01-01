@@ -79,8 +79,8 @@ def read_config_file(
 def write_config_file(file: Path, **kwargs):
     """Writes a single YAML or TOML file."""
     file = Path(file) if not isinstance(file, Path) else file
-    match file.suffix:
-        case ".yaml":
+    match file.suffix.lower():
+        case ".yaml" | ".yml":
             return write_yaml_config(file, **kwargs)
         case ".toml":
             return write_toml_config(file, **kwargs)

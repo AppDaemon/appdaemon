@@ -769,7 +769,9 @@ def _offline_config_dir(options: dict) -> Path:
 
 
 def _load_offline_config(config_dir: Path, *, require_file: bool = False) -> tuple[AuthConfig, StorageConfig | None]:
-    for name in ("appdaemon.toml", "appdaemon.yaml"):
+    from appdaemon.utils.file.discovery import MAIN_CONFIG_FILES
+
+    for name in MAIN_CONFIG_FILES:
         path = config_dir / name
         if path.is_file():
             try:
@@ -827,7 +829,9 @@ def auth_validate(
     options = apply_auth_local_options(ctx, json_output=json_output, offline=offline, config_dir=config_dir)
     directory = _offline_config_dir(options)
     _load_offline_config(directory, require_file=True)
-    config_file = next(directory / name for name in ("appdaemon.toml", "appdaemon.yaml") if (directory / name).is_file())
+    from appdaemon.utils.file.discovery import MAIN_CONFIG_FILES
+
+    config_file = next(directory / name for name in MAIN_CONFIG_FILES if (directory / name).is_file())
     from appdaemon.utils import read_config_file
 
     try:

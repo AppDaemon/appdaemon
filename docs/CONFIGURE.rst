@@ -8,11 +8,31 @@ start working on the ``appdaemon`` configuration file, its main configuration fi
 Appdaemon Configuration File Format
 ===================================
 
-The AppDaemon configuration file is usually a ``YAML`` file, however from appdaemon 4.3.0 and onwards, appdaemon's configuration file
-as well as the app configuration files can be specified in ``TOML`` rather than YAML. AppDaemon will now work transparently with either yaml or toml files,
-allowing the user to mix and match and convert from one format to another over time. In the event of a conflict, the yaml file will take precedence.
-YAML and TOML configuration files are identical in function and capabilities, it is a matter of personal preference which format is used. At this time,
-TOML configuration is not available for HADashboard. Note that AppDaemon expects any secrets files to have the same file extension as the configuration file that references those secrets.
+The AppDaemon configuration file is usually a ``YAML`` file. Since AppDaemon 4.3.0,
+the main and app configuration files can also use ``TOML``. Existing TOML
+installations remain supported, and YAML and TOML can be mixed. TOML
+configuration is not available for HADashboard. Secrets files must use the
+extension expected by the configuration file that references them.
+
+YAML is preferred when both formats define the same file. For app configuration,
+``.yaml`` and ``.yml`` are supported; a YAML file shadows the same-stem TOML
+file as a whole, rather than merging with it. Having both ``.yaml`` and ``.yml``
+for one app stem is an error. App definitions with the same name in different
+selected files are also an error. During a live file update, AppDaemon keeps the
+last valid active configuration until the conflict is corrected. The reserved
+``global_modules`` section combines entries as a set. ``sequence`` definitions
+combine by name in sorted file-path order; if a name is defined more than once,
+the definition in the last file in that order is used.
+
+For automatic main-configuration discovery, AppDaemon checks locations in their
+existing order (``~/.homeassistant``, ``/etc/appdaemon``, then ``/conf``) and
+checks ``appdaemon.yaml`` before ``appdaemon.toml`` within each location.
+Therefore an earlier location's TOML file takes precedence over YAML in a later
+location. ``--configfile`` continues to select exactly the requested file.
+Selecting YAML does not fall back to TOML if the YAML file cannot be parsed.
+If both ``appdaemon.yaml`` and ``appdaemon.toml`` exist in the selected
+directory, the YAML file is used and the TOML file is shadowed.
+Offline ``adctl`` configuration reads use the same YAML-before-TOML order.
 
 A useful online resource for converting from YAML to TOML and back can be found at `transform tools <https://transform.tools/yaml-to-toml>`_.
 

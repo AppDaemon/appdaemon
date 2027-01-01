@@ -22,6 +22,20 @@ def make_management(config):
     management.dependency_manager.app_deps.app_config = config
     management.dependency_manager.app_deps.rev_graph = {}
     management.dependency_manager.app_deps.dep_graph = {}
+    management.dependency_manager.app_deps.candidate_config_files = set()
+    management.dependency_manager.app_deps.selected_config_files = set()
+    management.dependency_manager.app_config_files = set()
+    files = management.dependency_manager.app_deps.files
+
+    def update_candidate(_paths):
+        candidate = set(management.dependency_manager.app_config_files) - files.deleted
+        candidate |= files.new | files.modified
+        management.dependency_manager.app_deps.candidate_config_files = candidate
+
+    management.dependency_manager.app_deps.update.side_effect = update_candidate
+    management.dependency_manager.app_deps.commit_candidate.side_effect = lambda _config: setattr(
+        management.dependency_manager, "app_config_files", set(management.dependency_manager.app_deps.candidate_config_files)
+    )
     management.add_entity = AsyncMock()
     management.set_state = AsyncMock()
     management.cancelled_app_start_seeds = set()

@@ -94,3 +94,6 @@ venv
 
 # Nix devenv
 .devenv
+
+# AI Work
+feature-request-review
