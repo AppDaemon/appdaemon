@@ -163,3 +163,80 @@ async def test_running_sequence_is_unaffected(start, tmp_path: Path) -> None:
         assert not task.done()
         assert await files.ad.sequences.get_state("hall") == "active"
         assert await files.ad.sequences.get_state("porch") == "idle"
+
+
+INVALID_APP = {"module": "no_class"}
+
+
+@pytest.mark.parametrize("error", ["syntax", "invalid app"])
+async def test_break_and_repair_file(start, tmp_path: Path, caplog: pytest.LogCaptureFixture, error: str) -> None:
+    hall = tmp_path / "hall.yaml"
+    write_sequences(hall, "hall", sleep=60)
+    write_sequences(tmp_path / "porch.yaml", "porch")
+    async with start() as files:
+        task = await files.ad.sequences.run_sequence("test", "default", "hall")
+        while await files.ad.sequences.get_state("hall") != "active":
+            await asyncio.sleep(0.01)
+
+        async with files.change():
+            if error == "syntax":
+                hall.write_text("sequence: [")
+            else:
+                write_sequences(hall, "hall", sleep=60, app=INVALID_APP)
+        assert "BadAppConfigFile" in caplog.text
+        assert files.loaded == {"hall": "hall", "porch": "porch"}
+        assert not task.done()
+        assert await files.ad.sequences.get_state("hall") == "active"
+
+        async with files.change():
+            write_sequences(hall, "hall", sleep=60)
+        assert files.loaded == {"hall": "hall", "porch": "porch"}
+        assert not task.done()
+        assert await files.ad.sequences.get_state("hall") == "active"
+        assert "sequence config" not in caplog.text.lower()
+
+
+async def test_repair_file_without_sequence(start, tmp_path: Path) -> None:
+    hall = tmp_path / "hall.yaml"
+    write_sequences(hall, "hall", "stairs")
+    async with start() as files:
+        async with files.change():
+            hall.write_text("sequence: [")
+        assert set(files.loaded) == {"hall", "stairs"}
+
+        async with files.change():
+            write_sequences(hall, "hall")
+        assert files.loaded == {"hall": "hall"}
+        assert files.entities == {"sequence.hall"}
+
+
+async def test_delete_broken_file(start, tmp_path: Path) -> None:
+    hall = tmp_path / "hall.yaml"
+    write_sequences(hall, "hall")
+    async with start() as files:
+        async with files.change():
+            hall.write_text("sequence: [")
+        assert files.loaded == {"hall": "hall"}
+
+        async with files.change():
+            hall.unlink()
+        assert files.loaded == {}
+        assert files.entities == set()
+
+
+async def test_remove_sequence_ignores_errors_in_other_files(start, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    app = {"module": "missing", "class": "Missing", "disable": True}
+    write_sequences(tmp_path / "first.yaml", "hall", app=app, invalid=INVALID_APP)
+    write_sequences(tmp_path / "other.yaml", "porch", app=app)
+    (tmp_path / "broken.yaml").write_text("sequence: [")
+    async with start() as files:
+        async with files.change():
+            write_sequences(tmp_path / "second.yaml", "hall", "stairs")
+        assert files.loaded["hall"] == "second"
+
+        caplog.clear()
+        async with files.change():
+            (tmp_path / "second.yaml").unlink()
+        assert not [r.getMessage() for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
+        assert files.loaded == {"hall": "first", "porch": "other"}
+        assert files.entities == {"sequence.hall", "sequence.porch"}

@@ -105,6 +105,8 @@ class AppManagement:
         self.deferred_app_starts: set[str] = set()
         self.cancelled_app_start_seeds: set[str] = set()
         self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
+        # Files that couldn't be used the last time config files were read
+        self.rejected_config_files: set[Path] = set()
 
         # Add Path for adbase
         sys.path.insert(0, os.path.dirname(__file__))
@@ -825,6 +827,7 @@ class AppManagement:
 
     async def read_all(self, config_files: Iterable[Path] | None) -> AllAppConfig:
         config_files = config_files if config_files is not None else self.dependency_manager.app_config_files
+        self.rejected_config_files = set()
 
         async def config_model_factory() -> AsyncGenerator[AllAppConfig, None]:
             """Creates a generator that sets the config_path of app configs"""
@@ -839,6 +842,7 @@ class AppManagement:
 
                 new_cfg = await safe_read(self, path)
                 if new_cfg is None:
+                    self.rejected_config_files.add(path)
                     continue
 
                 for name, cfg in new_cfg.root.items():
@@ -965,7 +969,12 @@ class AppManagement:
                     stopped_apps.discard(name)
                 self.logger.info("App config deleted: %s", name)
 
-            freshly_read_cfg.root["sequence"] = await self._merge_sequences(update_actions, freshly_read_cfg, files_to_check)
+            freshly_read_cfg.root["sequence"] = await self._merge_sequences(
+                update_actions,
+                freshly_read_cfg,
+                # Sequences from a rejected file are kept until the file is fixed
+                files_to_check - self.rejected_config_files,
+            )
             self.app_config.root.update(freshly_read_cfg.root)
             self.dependency_manager.app_deps.refresh_dep_graph()
 
@@ -1749,6 +1758,18 @@ class AppManagement:
 
                 await safe_import(self)
 
+    @executor_decorator
+    def _find_sequences(self, names: set[str], files: Iterable[Path]) -> dict[str, Sequence]:
+        """Finds sequences by name, ignoring everything else in the files"""
+        found = {}
+        for file in sorted(files):
+            try:
+                config = SequenceConfig.model_validate(read_config_file(file, app_config=True).get("sequence", {}))
+            except Exception:
+                continue  # This was already logged when the file last changed
+            found |= {name: seq for name, seq in config.root.items() if name in names}
+        return found
+
     async def _merge_sequences(self, update_actions: UpdateActions, new_cfg: AllAppConfig, changed_files: set[Path]) -> SequenceConfig:
         """Merges the sequences from the changed files with the ones from the other files, and adds any changes to the update actions"""
 
@@ -1759,10 +1780,10 @@ class AppManagement:
         merged = {name: seq for name, seq in current.items() if seq.config_path not in changed_files}
         merged |= get_sequences(new_cfg)
 
-        if current.keys() - merged.keys():
-            # An unchanged file could also define a sequence that was removed from a changed one
-            unchanged_files = self.config_filecheck.mtimes.keys() - changed_files
-            merged = get_sequences(await self.read_all(unchanged_files)) | merged
+        if removed := current.keys() - merged.keys():
+            # Another file could also define a sequence that was removed from a changed one
+            other_files = self.config_filecheck.mtimes.keys() - changed_files
+            merged |= await self._find_sequences(removed, other_files)
 
         for seq_name in merged.keys() - current.keys():
             self.logger.info(f"New sequence config: {seq_name}")
