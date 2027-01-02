@@ -14,6 +14,7 @@
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Fix a `KeyError` when an app is stopped or reloaded while one of its callbacks is being checked or is about to run #2790
+- Fix apps missing a state change that happens while another app listening to the same entity is being stopped
 
 **Breaking Changes**
 

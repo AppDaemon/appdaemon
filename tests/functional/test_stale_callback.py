@@ -153,3 +153,43 @@ async def test_app_changes_while_constraints_are_checked(
             assert checked == ["first"]
             assert not queued
             assert len(discarded) == 1
+
+
+@pytest.mark.parametrize("attribute", [None, "all"])
+async def test_state_change_while_another_app_stops(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    attribute: str | None,
+) -> None:
+    """An app still gets a state change that happens while another app with the same listener is being removed."""
+    app_cfg = {"module": "hello", "class": "HelloWorld"}
+    async with configured_appdaemon(app_cfgs={"stopping": app_cfg, "other": app_cfg}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        apps = ad.app_management
+        called = {name: asyncio.Event() for name in ("stopping", "other")}
+
+        def make_callback(name: str):
+            async def callback(*args, **kwargs):
+                called[name].set()
+
+            return callback
+
+        # The stopping app is first, so its callback is checked first
+        for name in called:
+            await apps.objects[name].object.listen_state(make_callback(name), "sensor.test", attribute=attribute, namespace="default")
+
+        # This runs after the app is removed and before its callbacks are
+        increase_inactive_apps = apps.increase_inactive_apps
+
+        async def change_state(name: str) -> None:
+            assert name not in apps.objects
+            assert name in ad.callbacks.callbacks
+            data = {"entity_id": "sensor.test", "old_state": {"state": "off"}, "new_state": {"state": "on"}}
+            await ad.state.process_state_callbacks("default", {"event_type": "state_changed", "data": data})
+            await increase_inactive_apps(name)
+
+        monkeypatch.setattr(apps, "increase_inactive_apps", change_state)
+        await apps.stop_app("stopping", delete=True)
+
+        await asyncio.wait_for(called["other"].wait(), timeout=5)
+        assert not called["stopping"].is_set()

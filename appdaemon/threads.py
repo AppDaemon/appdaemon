@@ -734,6 +734,10 @@ class Threading:
         pin_app: bool,
         pin_thread: int | None,
     ):
+        # An app is removed before its callbacks are, so a stopping app can still have some
+        if (managed := self.AD.app_management.objects.get(name)) is None:
+            return False
+
         executed = False
         # kwargs["handle"] = uuid_
         #
@@ -745,7 +749,7 @@ class Threading:
                 {
                     "id": uuid_,
                     "name": name,
-                    "objectid": self.AD.app_management.objects[name].id,
+                    "objectid": managed.id,
                     "type": "state",
                     "function": funcref,
                     "attribute": attribute,
@@ -848,7 +852,7 @@ class Threading:
                             {
                                 "id": uuid_,
                                 "name": name,
-                                "objectid": self.AD.app_management.objects[name].id,
+                                "objectid": managed.id,
                                 "type": "state",
                                 "function": funcref,
                                 "attribute": attribute,
