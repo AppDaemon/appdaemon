@@ -859,19 +859,15 @@ class AppManagement:
             if overlap := set(k.lower() for k in d2 if k in d1):
                 # There's a special case for the sequences in order to merge them if they're defined in multiple files
                 if "sequence" in overlap:
-                    d1["sequence"].update(d2.pop("sequence"))
+                    d1["sequence"].root.update(d2.pop("sequence").root)
                 else:
                     self.logger.warning(f"Apps re-defined: {overlap}")
 
             return d1.update(d2) or d1
 
-        models = [
-            m.model_dump(by_alias=True, exclude_unset=True)
-            async for m in config_model_factory()
-            if m is not None
-        ]  # fmt: skip
-        combined_configs = reduce(update, models, {})
-        return AllAppConfig.model_validate(combined_configs)
+        models = [m.root async for m in config_model_factory()]
+        # Each file has already been validated, so the combined config doesn't need to be validated again
+        return AllAppConfig.model_construct(reduce(update, models, {}))
 
     async def check_app_config_files(self, update_actions: UpdateActions) -> dict[str, set[str]] | None:
         """Updates self.mtimes_config and self.app_config"""

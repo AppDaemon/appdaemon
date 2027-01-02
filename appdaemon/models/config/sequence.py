@@ -58,9 +58,9 @@ def service_call_validator(v: dict[str, dict[str, Any]]):
         raise ade.BadSequenceStepDefinition(v)
 
 
-def service_call_serializer(value: Any, handler, info):
+def service_call_serializer(value: Any, handler):
     # https://docs.pydantic.dev/latest/api/functional_serializers/#pydantic.functional_serializers.WrapSerializer
-    partial_result = handler(value, info)
+    partial_result = handler(value)
     service_name = partial_result.pop("service")
     return {service_name: partial_result}
 
@@ -74,6 +74,11 @@ def step_discriminator(v: Any):
                 return "wait"
             else:
                 return "service_call"
+        # These are for serializing steps that have already been validated
+        case SleepStep():
+            return "sleep"
+        case ServiceCallStep():
+            return "service_call"
 
 
 # This type wraps up the logic for determining the type of each step
