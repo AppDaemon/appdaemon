@@ -1,17 +1,19 @@
 import asyncio
 import os
+import threading
 from pathlib import Path
 from shutil import copyfile
 from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from appdaemon import app_management
 from appdaemon.exceptions import ConfigReadFailure, InitializationFail
 from appdaemon.http import HTTP
 from appdaemon.models.config import MainConfig
 from appdaemon.models.config.http import HTTPConfig
 from appdaemon.models.internal.app_management import UpdateMode
-from appdaemon.utils.file import read_config_file
+from appdaemon.utils.file import read_config_file, write_config_file
 from pydantic import HttpUrl
 
 from tests.conftest import ConfiguredAppDaemonFunc
@@ -419,6 +421,39 @@ async def test_changes_at_the_same_time_are_all_kept(configured_appdaemon: Confi
             *(apps.create_app(name, **app, app_dir=str(tmp_path), app_file=config.name) for name in created),
         )
         assert read_config_file(config) == {"edited": {**app, "room": "kitchen"}, "kept": app} | dict.fromkeys(created, app)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_config_is_not_read_while_it_is_written(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "apps.yaml"
+    app = {"module": "hello", "class": "HelloWorld"}
+    emptied, finish = threading.Event(), threading.Event()
+
+    def slow_write(file: Path, **kwargs) -> None:
+        file.write_text("")
+        emptied.set()
+        assert finish.wait(timeout=5)
+        write_config_file(file, **kwargs)
+
+    async with configured_appdaemon(app_cfgs={"edited": {**app, "config_path": config}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        config.write_text(yaml.dump({"edited": app, "kept": app}))
+        monkeypatch.setattr(app_management, "write_config_file", slow_write)
+
+        edit = asyncio.ensure_future(ad.app_management.edit_app("edited", room="kitchen"))
+        assert await asyncio.to_thread(emptied.wait, 5)
+        read = asyncio.create_task(ad.app_management.read_all([config]))
+        await asyncio.wait([read], timeout=0.2)  # Without the lock, this is enough time to read the empty file
+        finish.set()
+
+        assert await edit
+        assert (await read).app_names() == {"edited", "kept"}
 
 
 @pytest.mark.ci

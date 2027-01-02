@@ -103,7 +103,7 @@ class AppManagement:
         self.deferred_app_starts: set[str] = set()
         self.cancelled_app_start_seeds: set[str] = set()
         self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
-        # Held from reading a config file to writing it, so that changes made at the same time aren't lost
+        # Held while a config file is read or changed, so that changes made at the same time aren't lost
         self.config_file_lock = threading.Lock()
 
         # Add Path for adbase
@@ -995,7 +995,8 @@ class AppManagement:
         The result has defaults and resolved secrets, so it must not be written back to a file.
         """
         assert threading.current_thread().name.startswith("ThreadPool")
-        raw_cfg = read_config_file(file, app_config=True)
+        with self.config_file_lock:  # The file is briefly empty while it's being written
+            raw_cfg = read_config_file(file, app_config=True)
         config_model = AllAppConfig.model_validate(raw_cfg)
         return config_model
 
