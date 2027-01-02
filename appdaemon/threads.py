@@ -941,6 +941,21 @@ class Threading:
         else:
             return False
 
+    def count_callback(self, name: str, objectid: str) -> bool:
+        """Counts a callback that is about to run, unless its app was stopped or reloaded since the worker found it.
+
+        Returns:
+            bool: Whether the callback should still run
+        """
+        # Get the object before checking it, because the app can also stop between these two lines
+        managed = self.AD.app_management.objects.get(name)
+        if self.AD.app_management.get_app_instance(name, objectid) is None:
+            if not self.AD.stopping:
+                self.logger.warning("Found stale callback for %s - discarding", name)
+            return False
+        managed.increment_callback_counter()
+        return True
+
     # noinspection PyBroadException
     async def async_worker(self, args):  # noqa: C901
         thread_id = threading.current_thread().name
@@ -1008,7 +1023,8 @@ class Threading:
                 async def safe_callback():
                     """Wraps actually calling the function for the callback with logic to transform exceptions based
                     on the callback type"""
-                    self.AD.app_management.objects[name].increment_callback_counter()
+                    if not self.count_callback(name, objectid):
+                        return
                     try:
                         await funcref()
                     except Exception as exc:
@@ -1107,7 +1123,8 @@ class Threading:
                     def safe_callback():
                         """Wraps actually calling the function for the callback with logic to transform exceptions based
                         on the callback type"""
-                        self.AD.app_management.objects[name].increment_callback_counter()
+                        if not self.count_callback(name, objectid):
+                            return
                         try:
                             funcref()
                         except Exception as exc:
