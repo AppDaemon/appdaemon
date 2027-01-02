@@ -68,9 +68,9 @@ def service_call_serializer(value: Any, handler, info):
 def step_discriminator(v: Any):
     match v:
         case dict():
-            if v.get("sleep"):
+            if v.get("sleep") is not None:
                 return "sleep"
-            elif v.get("wait_state"):
+            elif "wait_state" in v:
                 return "wait"
             else:
                 return "service_call"
