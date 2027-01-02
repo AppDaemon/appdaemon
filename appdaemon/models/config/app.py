@@ -95,9 +95,11 @@ def invalid_reason(name: str, cfg: Any) -> str:
             model = GlobalModules
         case "sequence":
             model = SequenceConfig
+        case _ if not isinstance(cfg, dict):
+            return "it's empty" if cfg is None else "it isn't a dictionary"
         case _:
             model = GlobalModule if discriminate_app(cfg) == "global" else AppConfig
-            cfg = {**cfg, "name": name} if isinstance(cfg, dict) else cfg
+            cfg = {**cfg, "name": name}
 
     try:
         model.model_validate(cfg)
@@ -108,6 +110,16 @@ def invalid_reason(name: str, cfg: Any) -> str:
     except Exception as e:
         return type(e).__name__
     return "unknown reason"
+
+
+def summarize_skipped(skipped: dict[str, list[str]], max_names: int = 5) -> str:
+    """Lists the names for each reason, shortened because files with other data can have many keys."""
+
+    def name_list(names: list[str]) -> str:
+        res = ", ".join(f"'{name}'" for name in names[:max_names])
+        return f"{res} and {extra} more" if (extra := len(names) - max_names) > 0 else res
+
+    return "; ".join(f"{name_list(names)} ({reason})" for reason, names in skipped.items())
 
 
 class AllAppConfig(RootModel):
@@ -122,6 +134,9 @@ class AllAppConfig(RootModel):
         values = deepcopy(values)
         if not isinstance(values, PydanticUndefinedType):
             for app_name, cfg in values.items():
+                if app_name not in ("global_modules", "sequence") and not isinstance(cfg, dict):
+                    raise ade.BadAppConfig(app_name, cfg, invalid_reason(app_name, cfg))
+
                 try:
                     match app_name:
                         case "global_modules":
@@ -156,14 +171,13 @@ class AllAppConfig(RootModel):
 
         cfg = {}
         for p in paths:
+            skipped: dict[str, list[str]] = {}
             try:
                 for new, new_cfg in read_config_file(p, app_config=True).items():
                     try:
                         cls.model_validate({new: new_cfg})
                     except Exception:
-                        logging.getLogger("AppDaemon").warning(
-                            f"Skipped '{new}' in {p}, its config isn't valid: {invalid_reason(new, new_cfg)}"
-                        )
+                        skipped.setdefault(invalid_reason(new, new_cfg), []).append(new)
                         continue
 
                     if new in cfg:
@@ -178,6 +192,9 @@ class AllAppConfig(RootModel):
                                 cfg[new].update(new_cfg)
                     else:
                         cfg[new] = new_cfg
+
+                if skipped:
+                    logging.getLogger("AppDaemon").warning(f"Skipped invalid config in {p}: {summarize_skipped(skipped)}")
             except ade.ConfigReadFailure as e:
                 logging.getLogger("AppDaemon").warning(f"Failed to read file: {e}")
                 continue

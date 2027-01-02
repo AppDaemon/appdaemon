@@ -19,7 +19,8 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit]
 @pytest.mark.parametrize(
     ("config", "expected"),
     [
-        ({"lights": "my-secret"}, ["'lights'"]),
+        ({"lights": "my-secret"}, ["The config for 'lights' is not valid: it isn't a dictionary"]),
+        ({"lights": None}, ["The config for 'lights' is not valid: it's empty"]),
         ({"global_modules": "my-secret"}, ["'global_modules'", "Input should be a valid set"]),
         ({"sequence": {"hall": "my-secret"}}, ["'sequence'", "hall: Input should be a valid dictionary"]),
         ({"sequence": {"hall": {"steps": [], "loop": "my-secret"}}}, ["'sequence'", "hall.loop: Input should be a valid boolean"]),
@@ -42,6 +43,7 @@ def test_invalid_config_is_logged_without_values(tmp_path: Path, caplog, config:
     assert str(path) in caplog.text
     assert "SequenceConfig" not in caplog.text
     assert "GlobalModules" not in caplog.text
+    assert "File " not in caplog.text
     for text in expected:
         assert text in caplog.text
     assert "my-secret" not in caplog.text

@@ -14,7 +14,8 @@ GOOD_APP = "good:\n  module: good\n  class: Good\n"
     [
         ("lights:\n  module: good\n  token: my-secret\n", "lights", "class: Field required"),
         ("lights:\n  module: good\n  class: Good\n  priority: my-secret\n", "lights", "priority: Input should be a valid number"),
-        ("lights: my-secret\n", "lights", "Input should be a valid dictionary"),
+        ("lights: my-secret\n", "lights", "it isn't a dictionary"),
+        ("lights:\n", "lights", "it's empty"),
         ("lights:\n  global: true\n  token: my-secret\n", "lights", "module: Field required"),
         ("global_modules: my-secret\n", "global_modules", "Input should be a valid set"),
         ("sequence:\n  hall:\n    steps:\n      - my-secret\n", "sequence", "hall.steps.0: Invalid value"),
@@ -32,8 +33,7 @@ def test_skipped_definition_is_logged_without_values(tmp_path: Path, caplog, con
     assert set(loaded.root) == {"good"}
     [record] = caplog.records
     assert record.levelno == logging.WARNING
-    assert f"Skipped '{name}' in {file}" in record.getMessage()
-    assert reason in record.getMessage()
+    assert record.getMessage().startswith(f"Skipped invalid config in {file}: '{name}' ({reason}")
     assert "my-secret" not in caplog.text
 
 
@@ -44,3 +44,15 @@ def test_valid_config_logs_nothing(tmp_path: Path, caplog):
     with caplog.at_level(logging.WARNING):
         assert set(AllAppConfig.from_config_files([file]).root) == {"good"}
     assert not caplog.records
+
+
+def test_file_with_many_skipped_keys_logs_one_short_warning(tmp_path: Path, caplog):
+    file = tmp_path / "translations.yaml"
+    file.write_text("".join(f"key{n}: text\n" for n in range(40)) + "lights:\n  module: lights\n" + GOOD_APP)
+
+    with caplog.at_level(logging.WARNING):
+        assert set(AllAppConfig.from_config_files([file]).root) == {"good"}
+
+    assert caplog.messages == [
+        f"Skipped invalid config in {file}: 'key0', 'key1', 'key2', 'key3', 'key4' and 35 more (it isn't a dictionary); 'lights' (class: Field required)"
+    ]

@@ -395,10 +395,13 @@ class CallbackException(AppDaemonException):
 class BadAppConfig(AppDaemonException):
     app_name: Path
     cfg: Any
+    reason: str | None = None
 
     def __str__(self):
         # The config can contain secrets, so only say where the problem is
         res = f"The config for '{self.app_name}' is not valid"
+        if self.reason:
+            res += f": {self.reason}"
         if isinstance(self.__cause__, ValidationError):
             res += "\n" + describe_validation_errors(self.__cause__, "\n")
         return res
