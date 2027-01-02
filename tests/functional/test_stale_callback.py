@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 import pytest
+from appdaemon.appdaemon import AppDaemon
 
 from tests.conftest import ConfiguredAppDaemonFunc
 
@@ -12,6 +13,16 @@ pytestmark = [
 ]
 
 APP_NAME = "hello_world"
+STALE_WARNING = f"Found stale callback for {APP_NAME} - discarding"
+
+
+async def change_app(ad: AppDaemon, app_lifecycle: str) -> None:
+    """Stops, removes or reloads the app"""
+    if app_lifecycle != "running":
+        await ad.app_management.stop_app(APP_NAME, delete=app_lifecycle != "stopped")
+    if app_lifecycle == "reloaded":
+        await ad.app_management.create_app_object(APP_NAME)
+        await ad.app_management.start_app(APP_NAME)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["thread", "async"])
@@ -37,11 +48,7 @@ async def test_app_changes_just_before_callback_runs(
             if callback == "idle":
                 finished.set()
                 return
-            if app_lifecycle != "running":
-                await apps.stop_app(APP_NAME, delete=app_lifecycle != "stopped")
-            if app_lifecycle == "reloaded":
-                await apps.create_app_object(APP_NAME)
-                await apps.start_app(APP_NAME)
+            await change_app(ad, app_lifecycle)
 
         monkeypatch.setattr(ad.threading, "update_thread_info", update_thread_info)
 
@@ -68,7 +75,7 @@ async def test_app_changes_just_before_callback_runs(
             ad.threading.select_q(args)
         await asyncio.wait_for(finished.wait(), timeout=5)
 
-        discarded = [r for r in caplog.records if r.getMessage() == f"Found stale callback for {APP_NAME} - discarding"]
+        discarded = [r for r in caplog.records if r.getMessage() == STALE_WARNING]
         assert not [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
         if app_lifecycle == "running":
             assert calls == ["called"]
@@ -84,3 +91,65 @@ async def test_app_changes_just_before_callback_runs(
             assert replacement is not original
             assert replacement.running
             assert replacement.callback_counter == 0
+
+
+@pytest.mark.parametrize("constraint_level", ["app", "callback"])
+@pytest.mark.parametrize("app_lifecycle", ["running", "stopped", "removed", "reloaded"])
+async def test_app_changes_while_constraints_are_checked(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    monkeypatch: pytest.MonkeyPatch,
+    constraint_level: str,
+    app_lifecycle: str,
+) -> None:
+    """A callback is discarded if its app goes away during one of its constraints, without checking the rest of them."""
+    constraints = {"first": 1, "second": 2}
+    app_cfg = {"module": "hello", "class": "HelloWorld"}
+    if constraint_level == "app":
+        app_cfg.update(constraints)
+
+    async with configured_appdaemon(app_cfgs={APP_NAME: app_cfg}) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
+        original = ad.app_management.objects[APP_NAME]
+        checked = []
+        queued = []
+
+        async def first(self, value):
+            checked.append("first")
+            await change_app(ad, app_lifecycle)
+            return True
+
+        async def second(self, value):
+            checked.append("second")
+            return True
+
+        # Set on the class so that they also apply to a reloaded app
+        app_class = type(original.object)
+        monkeypatch.setattr(app_class, "first", first, raising=False)
+        monkeypatch.setattr(app_class, "second", second, raising=False)
+        monkeypatch.setattr(app_class, "constraints", property(lambda self: list(constraints), lambda self, value: None), raising=False)
+        monkeypatch.setattr(ad.threading, "select_q", queued.append)
+
+        args = {
+            "type": "scheduler",
+            "function": lambda **kwargs: None,
+            "id": "test_stale",
+            "objectid": original.id,
+            "name": APP_NAME,
+            "pin_app": True,
+            "pin_thread": 0,
+            "kwargs": constraints if constraint_level == "callback" else {},
+        }
+        caplog.clear()
+        executed = await ad.threading.dispatch_worker(APP_NAME, args)
+
+        discarded = [r for r in caplog.records if r.getMessage() == STALE_WARNING]
+        if app_lifecycle == "running":
+            assert executed is True
+            assert checked == ["first", "second"]
+            assert len(queued) == 1
+            assert not discarded
+        else:
+            assert executed is False
+            assert checked == ["first"]
+            assert not queued
+            assert len(discarded) == 1

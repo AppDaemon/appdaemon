@@ -13,7 +13,7 @@
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
-- Fix a `KeyError` logged when an app is stopped or reloaded just as one of its callbacks is about to run #2790
+- Fix a `KeyError` when an app is stopped or reloaded while one of its callbacks is being checked or is about to run #2790
 
 **Breaking Changes**
 
