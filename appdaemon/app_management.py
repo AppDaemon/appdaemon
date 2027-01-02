@@ -1148,6 +1148,8 @@ class AppManagement:
                     if not hasattr(self, "dependency_manager"):
                         # The dependency manager could have already been initialized in a test environment
                         await self._init_dep_manager()
+                    # The sequence entities need to exist before any apps start
+                    await self._handle_sequence_change(update_actions, mode)
                     return
                 case UpdateMode.RELOAD_APPS:
                     all_apps = self.get_managed_app_names(include_globals=False, running=True)
@@ -1788,7 +1790,7 @@ class AppManagement:
         await self.AD.sequences.remove_sequences(update_actions.sequences.term_set)
 
         # Update the sequence steps in the internal sequence entity
-        if update_actions.sequences.changes or update_mode == UpdateMode.INIT:
+        if update_actions.sequences.changes or (update_mode == UpdateMode.INIT and "sequence" in self.app_config.root):
             await self.AD.sequences.update_sequence_entities(self.sequence_config)
 
     async def create_app(self, app: str, **app_config) -> None:
