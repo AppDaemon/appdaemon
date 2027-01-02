@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, RootModel, Tag, field_validator
+from pydantic import BaseModel, Discriminator, Field, RootModel, Tag, ValidationError, field_validator
 from pydantic_core import PydanticUndefinedType
 
 from appdaemon import exceptions as ade
@@ -88,6 +88,35 @@ AppOrGlobal = Annotated[
 ]
 
 
+def invalid_reason(name: str, cfg: Any) -> str:
+    """Describes why a definition isn't valid, without including any of its values because they can be secrets."""
+    match name:
+        case "global_modules":
+            model = GlobalModules
+        case "sequence":
+            model = SequenceConfig
+        case _:
+            model = GlobalModule if discriminate_app(cfg) == "global" else AppConfig
+            cfg = {**cfg, "name": name} if isinstance(cfg, dict) else cfg
+
+    try:
+        model.model_validate(cfg)
+    except ValidationError as e:
+        reasons = []
+        for error in e.errors():
+            # Messages with these in their context can contain the value, or only make sense to developers
+            generic = error.get("ctx", {}).keys() & {"error", "tag", "discriminator"}
+            msg = "Invalid value" if generic else error["msg"]
+            loc = ".".join(map(str, error["loc"]))
+            reasons.append(f"{loc} ({msg})" if loc else msg)
+        return ", ".join(reasons)
+    except ade.BadSequenceStepDefinition:
+        return "a sequence step isn't valid"
+    except Exception as e:
+        return type(e).__name__
+    return "unknown reason"
+
+
 class AllAppConfig(RootModel):
     root: dict[
         str | Literal["global_modules", "sequence"],
@@ -139,6 +168,9 @@ class AllAppConfig(RootModel):
                     try:
                         cls.model_validate({new: new_cfg})
                     except Exception:
+                        logging.getLogger("AppDaemon").warning(
+                            f"Skipped '{new}' in {p}, its config isn't valid: {invalid_reason(new, new_cfg)}"
+                        )
                         continue
 
                     if new in cfg:

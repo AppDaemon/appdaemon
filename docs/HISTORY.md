@@ -16,6 +16,7 @@
 - Fix typos in apps not being reported on Python 3.13 and newer #2770
 - Fix a null byte in one app file stopping all apps from starting #2772
 - Fix failed event callbacks being logged as scheduled callbacks #2773
+- Log a warning when an app or sequence is skipped at startup because its config isn't valid #2776
 
 **Breaking Changes**
 
