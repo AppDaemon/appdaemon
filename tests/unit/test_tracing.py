@@ -2,6 +2,7 @@
 
 import logging
 import os
+import socket
 import subprocess
 import sys
 from unittest.mock import AsyncMock, Mock
@@ -202,17 +203,35 @@ def test_context_ids_that_are_not_a_valid_trace_id(context_id: str) -> None:
     [
         ({"success": False, "error": {"code": "not_found", "message": "Action light.nope not found"}, "ad_status": "OK"}, "Action light.nope not found"),
         ({"success": False, "ad_status": "TIMEOUT"}, "Home Assistant didn't respond in time"),
+        ({"success": False, "ad_status": "TERMINATING"}, "Cancelled before Home Assistant responded"),
+        (None, "Not connected to Home Assistant"),
         ({"success": True, "ad_status": "OK"}, None),
     ],
 )
 @pytest.mark.asyncio
-async def test_failed_service_calls_are_marked(spans: InMemorySpanExporter, result: dict, reason: str | None) -> None:
+async def test_failed_service_calls_are_marked(spans: InMemorySpanExporter, result: dict | None, reason: str | None) -> None:
     plugin = Mock(namespace="default", services={}, websocket_send_json=AsyncMock(return_value=result))
     with tracing.service_span("default", "light", "nope"):
         assert await HassPlugin.call_plugin_service(plugin, "default", "light", "nope") is result
     (span,) = spans.get_finished_spans()
     assert span.status.description == reason
     assert (span.status.status_code is StatusCode.ERROR) == (reason is not None)
+
+
+async def call_while_disconnected() -> None:
+    plugin = Mock(**{"connect_event.is_set.return_value": False})
+    assert await HassPlugin.call_plugin_service(plugin, "default", "light", "turn_on") is None
+
+
+@pytest.mark.asyncio
+async def test_service_calls_while_disconnected_are_marked(spans: InMemorySpanExporter) -> None:
+    with trace.get_tracer("test").start_as_current_span("callback"):
+        await call_while_disconnected()
+        with tracing.service_span("default", "light", "turn_on"):
+            await call_while_disconnected()
+    service, callback = spans.get_finished_spans()
+    assert service.status.description == "Not connected to Home Assistant"
+    assert callback.status.status_code is StatusCode.UNSET
 
 
 # Sent logs
@@ -238,7 +257,68 @@ def test_sent_logs_include_the_level_and_exception() -> None:
     assert warning.attributes == {"appdaemon.app": "AppDaemon"}
 
 
+# Settings
+
+
+@pytest.mark.parametrize(("ratio", "expected"), [("0", False), ("1", True)])
+def test_sampling_applies_to_home_assistant_events(ratio: str, expected: bool) -> None:
+    output = run_python(
+        "from appdaemon.plugins.hass.trace import hass_event_context\n"
+        "assert tracing.setup(TracingConfig(endpoint='http://localhost:1'), logger)\n"
+        f"with hass_event_context({{'context': {{'id': '{CONTEXT_ID}'}}}}), tracing.service_span('a', 'b', 'c') as span:\n"
+        "    print(span.is_recording())\n"
+        "tracing._providers.clear()\n",
+        OTEL_TRACES_SAMPLER="parentbased_traceidratio",
+        OTEL_TRACES_SAMPLER_ARG=ratio,
+    )
+    assert output.split() == [str(expected)]
+
+
+def test_invalid_settings_are_reported_and_leave_tracing_off() -> None:
+    output = run_python("assert not tracing.setup(TracingConfig(), logger)\n", OTEL_BSP_MAX_EXPORT_BATCH_SIZE="5000")
+    assert "Tracing is off because it couldn't be set up" in output
+
+
+def test_exit_does_not_wait_long_for_a_receiver_that_never_answers() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        output = run_python(
+            "import atexit, time\n"
+            "atexit.register(lambda: print(time.monotonic() - start))\n"  # Runs last
+            f"assert tracing.setup(TracingConfig(endpoint='http://127.0.0.1:{server.getsockname()[1]}', logs=True), logger)\n"
+            "logger.addHandler(tracing.log_handler())\n"
+            "tracing.log_handler().setFormatter(__import__('appdaemon.logging').logging.AppNameFormatter('{message}', style='{'))\n"
+            "logger.error('hello')\n"
+            "with tracing.service_span('a', 'b', 'c'): pass\n"
+            "tracing.SHUTDOWN_TIMEOUT = 1\n"
+            "start = time.monotonic()\n"
+        )
+    assert 0.5 < float(output.split()[-1]) < 3
+
+
 # Credentials in URLs
+
+
+def test_credentials_are_redacted_from_logs_and_errors(spans: InMemorySpanExporter) -> None:
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider()
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    handler = tracing.LogHandler(provider)
+    handler.setFormatter(AppNameFormatter(fmt="{message}", style="{"))
+    request = '"GET /api/appdaemon/hello?api_password=hunter2&key=1&token=hunter2 HTTP/1.1" 200'
+    with tracing.service_span("a", "b", "c"):
+        try:
+            raise ValueError(request)
+        except ValueError as e:
+            tracing.record_error(e)
+            handler.handle(logging.LogRecord("Access", logging.INFO, __file__, 1, request, (), sys.exc_info()))
+
+    record = exporter.get_finished_logs()[0].log_record
+    assert record.body == '"GET /api/appdaemon/hello?api_password=REDACTED&key=1&token=REDACTED HTTP/1.1" 200'
+    assert "hunter2" not in str(record.attributes)
+    (span,) = spans.get_finished_spans()
+    assert len(span.events) == 1
+    assert "REDACTED" in span.status.description
+    assert "hunter2" not in span.to_json()
 
 
 @pytest.mark.parametrize(

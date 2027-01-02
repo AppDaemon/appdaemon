@@ -2,7 +2,7 @@ import functools
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from appdaemon import utils
+from appdaemon import tracing, utils
 
 if TYPE_CHECKING:
     from .hassplugin import HassPlugin
@@ -41,6 +41,7 @@ def hass_check(func):
     def func_wrapper(self: "HassPlugin", *args, **kwargs):
         if not self.connect_event.is_set():
             self.logger.warning("Attempt to call Home Assistant while disconnected: %s", func.__name__)
+            tracing.mark_service_failed("Not connected to Home Assistant")
             return no_func()
         else:
             return func(self, *args, **kwargs)

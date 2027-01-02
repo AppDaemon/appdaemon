@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from . import dependency
 from . import exceptions as ade
+from . import tracing
 from .appdaemon import AppDaemon
 from .entity import Entity
 from .events import EventCallback
@@ -3778,7 +3779,8 @@ class ADAPI:
             except asyncio.CancelledError:
                 pass
 
-        task = self.AD.loop.create_task(coro, name=name)
+        with tracing.task_context():
+            task = self.AD.loop.create_task(coro, name=name)
         if callback is not None:
             self.logger.debug("Adding add_done_callback for future %s for %s", task, self.name)
             # Use the native python mechanism to add a callback to the task.

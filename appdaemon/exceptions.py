@@ -638,6 +638,13 @@ class SequenceStepExecutionFail(AppDaemonException):
     n: int
     step: Any
 
+    def __str__(self):
+        # The arguments can contain secrets, so only include the service
+        res = f"Failed to execute sequence step {self.n}"
+        if service := getattr(self.step, "service", None):
+            res += f": {self.step.domain}/{service}"
+        return res
+
 
 @dataclass
 class NoADConfig(AppDaemonException):

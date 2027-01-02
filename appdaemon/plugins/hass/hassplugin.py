@@ -840,9 +840,13 @@ class HassPlugin(PluginBase):
         result = await send_coro
         match result:
             case {"success": False, "error": {"message": str(message)}}:
-                tracing.mark_failed(message)
+                tracing.mark_service_failed(message)
             case {"ad_status": "TIMEOUT"}:
-                tracing.mark_failed("Home Assistant didn't respond in time")
+                tracing.mark_service_failed("Home Assistant didn't respond in time")
+            case {"ad_status": "TERMINATING"}:
+                tracing.mark_service_failed("Cancelled before Home Assistant responded")
+            case None:
+                tracing.mark_service_failed("Not connected to Home Assistant")
         return result
 
     #

@@ -539,7 +539,11 @@ class AppManagement:
             self.logger.warning(f"Cannot start app {app_name}, as it is already running")
             return
 
-        self.validate_app_dependencies(app_name, app_cfg)
+        try:
+            self.validate_app_dependencies(app_name, app_cfg)
+        except ade.AppDaemonException as e:
+            tracing.record_error(e)
+            raise
 
         if self.AD.plugins.any_plugin_inactive():
             self.logger.warning("Cannot start app '%s' while a plugin is inactive", app_name)
@@ -1855,7 +1859,8 @@ class AppManagement:
             app_config['name'] = app
             self.app_config.root[app] = AppConfig.model_validate(app_config)
             await self.create_app_object(app)
-            await self.start_app(app)
+            with tracing.initialize_span(app):
+                await self.start_app(app)
             return
 
     @executor_decorator

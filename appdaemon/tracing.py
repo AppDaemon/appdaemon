@@ -5,9 +5,12 @@ When it's off, OpenTelemetry isn't imported and every function returns immediate
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import re
+import threading
+import traceback
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from hashlib import sha256
@@ -29,19 +32,26 @@ ORIGIN_ATTRIBUTES_KEY = "appdaemon-origin-attributes"
 
 LINK_KEY = "appdaemon-link"
 """Trace context value with the span that set a timer"""
+INITIALIZE_KEY = "appdaemon-initialize"
+"""Trace context value that's set while an app starts"""
 
 _OFF: AbstractContextManager[None] = nullcontext()
-_SECRET_PARAMS = re.compile(r"(?<![^?&])(api_password|token)=[^&#]*")
+_SECRET_PARAMS = re.compile(r"""(?<![^?&])(api_password|token)=[^&#\s"']*""")
 _URL_ATTRIBUTES = ("http.target", "http.url", "url.query", "url.full")
 
+SHUTDOWN_TIMEOUT = 5
+"""Seconds to wait for the last traces and logs to be sent, in case the receiver is down"""
+
 _tracer: Tracer | None = None
+_sampler: Any = None
+_providers: list[Any] = []
 _log_handler: logging.Handler | None = None
 _redacted_provider: Any = None
 
 
 def setup(config: TracingConfig | None, logger: logging.Logger) -> bool:
     """Turns tracing on or off, and returns whether it's on."""
-    global _tracer, _log_handler
+    global _tracer, _sampler, _log_handler
     _tracer = _log_handler = None
     if config is None or not config.enabled:
         return False
@@ -56,14 +66,33 @@ def setup(config: TracingConfig | None, logger: logging.Logger) -> bool:
     except ImportError as e:
         logger.error('Tracing is off because a package is missing (%s). Install it with: pip install "appdaemon[otel]"', e.name)
         return False
+    except Exception as e:  # Such as an invalid OTEL_* variable
+        logger.error("Tracing is off because it couldn't be set up: %s", e)
+        return False
 
     tracer = provider.get_tracer("appdaemon", __version__)
     if isinstance(tracer, trace.NoOpTracer):  # OTEL_SDK_DISABLED
         return False
 
     _redact_urls(provider)
-    _tracer, _log_handler = tracer, log_handler
+    _tracer, _sampler, _log_handler = tracer, getattr(provider, "sampler", None), log_handler
     return True
+
+
+def _shut_down_at_exit(provider: Any) -> None:
+    if not _providers:
+        atexit.register(_shut_down)
+    _providers.append(provider)
+
+
+def _shut_down() -> None:
+    """Sends what's left. OpenTelemetry's own shutdown can take a minute if the receiver is down."""
+    threads = [threading.Thread(target=provider.shutdown, daemon=True) for provider in _providers]
+    for thread in threads:
+        thread.start()
+    deadline = monotonic() + SHUTDOWN_TIMEOUT
+    for thread in threads:
+        thread.join(max(0, deadline - monotonic()))
 
 
 def _resource() -> Resource:
@@ -90,7 +119,8 @@ def _create_provider(config: TracingConfig) -> Any:
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-    provider = TracerProvider(resource=_resource())
+    provider = TracerProvider(resource=_resource(), shutdown_on_exit=False)
+    _shut_down_at_exit(provider)
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=_endpoint(config, "traces"))))
     trace.set_tracer_provider(provider)
 
@@ -109,7 +139,8 @@ def _get_logger_provider(config: TracingConfig) -> Any:
 
     provider = logs.get_logger_provider()
     if not isinstance(provider, LoggerProvider):  # Nothing else has set one up
-        provider = LoggerProvider(resource=_resource())
+        provider = LoggerProvider(resource=_resource(), shutdown_on_exit=False)
+        _shut_down_at_exit(provider)
         provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=_endpoint(config, "logs"))))
         logs.set_logger_provider(provider)
     return provider
@@ -131,16 +162,16 @@ class LogHandler(logging.Handler):
             attributes = {"appdaemon.app": record.appname}
             if record.exc_info and record.exc_info[0]:
                 attributes["exception.type"] = record.exc_info[0].__name__
-                attributes["exception.message"] = str(record.exc_info[1])
+                attributes["exception.message"] = _redact(str(record.exc_info[1]))
             if record.exc_text:
-                attributes["exception.stacktrace"] = record.exc_text
+                attributes["exception.stacktrace"] = _redact(record.exc_text)
             self.provider.get_logger(record.name).emit(
                 LogRecord(
                     timestamp=int(record.created * 1e9),
                     context=context.get_current(),
                     severity_text=record.levelname,
                     severity_number=SeverityNumber(min(max(record.levelno // 10, 1), 5) * 4 + 1),
-                    body=record.message,
+                    body=_redact(record.message),
                     attributes=attributes,
                 )
             )
@@ -157,6 +188,11 @@ def enabled() -> bool:
     return _tracer is not None
 
 
+def _redact(text: str) -> str:
+    """Removes AppDaemon's credentials from any URLs in the text."""
+    return _SECRET_PARAMS.sub(r"\1=REDACTED", text)
+
+
 def _redact_urls(provider: Any) -> None:
     """Removes AppDaemon's credentials from the URLs in spans."""
     global _redacted_provider
@@ -170,7 +206,7 @@ def _redact_urls(provider: Any) -> None:
             for name in _URL_ATTRIBUTES:
                 value = (span.attributes or {}).get(name)
                 if isinstance(value, str) and "=" in value:
-                    span.set_attribute(name, _SECRET_PARAMS.sub(r"\1=REDACTED", value))
+                    span.set_attribute(name, _redact(value))
 
     provider.add_span_processor(RedactURLs())
     _redacted_provider = provider
@@ -187,11 +223,15 @@ def carry_context(args: dict[str, Any]) -> None:
 
 def callback_span(args: dict[str, Any], func: Callable) -> AbstractContextManager[Any]:
     """Span for a callback, in the trace stored by :py:func:`carry_context`."""
-    if _tracer is None:
-        return _OFF
+    return _OFF if _tracer is None else _callback_span(_tracer, args, func)
+
+
+@contextmanager
+def _callback_span(tracer: Tracer, args: dict[str, Any], func: Callable):
+    from opentelemetry.context import Context
 
     function = getattr(func, "__name__", type(func).__name__)
-    parent, queued = args.get(TRACE_CONTEXT_KEY, (None, None))
+    parent, queued = args.get(TRACE_CONTEXT_KEY, (Context(), None))
     attributes = {
         "appdaemon.app": args["name"],
         "appdaemon.callback.function": function,
@@ -202,10 +242,13 @@ def callback_span(args: dict[str, Any], func: Callable) -> AbstractContextManage
     for key in ("entity", "event"):
         if isinstance(value := args.get(key), str):
             attributes[f"appdaemon.{key}"] = value
-    if parent is not None:
-        attributes.update(parent.get(ORIGIN_ATTRIBUTES_KEY, {}))
-    links = _links(parent.get(LINK_KEY) if parent is not None else None)
-    return _tracer.start_as_current_span(f"{args['name']}.{function}", context=parent, attributes=attributes, links=links)
+    attributes.update(parent.get(ORIGIN_ATTRIBUTES_KEY, {}))
+    links = _links(parent.get(LINK_KEY))
+
+    # These only describe this callback, not any others that it triggers
+    context = Context({k: v for k, v in parent.items() if k not in (ORIGIN_ATTRIBUTES_KEY, LINK_KEY, INITIALIZE_KEY)})
+    with _use_context(context), tracer.start_as_current_span(f"{args['name']}.{function}", attributes=attributes, links=links) as span:
+        yield span
 
 
 def _links(span_context: SpanContext | None) -> list[Any]:
@@ -235,14 +278,30 @@ def timer_context(set_by: SpanContext | None) -> AbstractContextManager[None]:
 
 def initialize_span(app_name: str) -> AbstractContextManager[Any]:
     """Span for starting an app. Errors are recorded with :py:func:`record_error`."""
-    if _tracer is None:
-        return _OFF
-    return _tracer.start_as_current_span(
+    return _OFF if _tracer is None else _initialize_span(_tracer, app_name)
+
+
+@contextmanager
+def _initialize_span(tracer: Tracer, app_name: str):
+    from opentelemetry import context
+
+    span = tracer.start_as_current_span(
         f"{app_name}.initialize",
         attributes={"appdaemon.app": app_name},
         record_exception=False,
         set_status_on_exception=False,
     )
+    with _use_context(context.set_value(INITIALIZE_KEY, True)), span:
+        yield
+
+
+def task_context() -> AbstractContextManager[None]:
+    """Keeps a task that's created while an app starts out of that trace, because it can run for as long as the app."""
+    if _tracer is None:
+        return _OFF
+    from opentelemetry import context
+
+    return _use_context(context.Context()) if context.get_value(INITIALIZE_KEY) else _OFF
 
 
 def sequence_span(name: str, app_name: str, loop: bool) -> AbstractContextManager[Any]:
@@ -269,17 +328,21 @@ def record_error(error: Exception) -> None:
     from opentelemetry import trace
 
     span = trace.get_current_span()
-    span.record_exception(error)
-    span.set_status(trace.StatusCode.ERROR, f"{type(error).__name__}: {error}")
+    message = _redact(str(error))
+    stacktrace = _redact("".join(traceback.format_exception(error)))
+    span.record_exception(error, {"exception.message": message, "exception.stacktrace": stacktrace})
+    span.set_status(trace.StatusCode.ERROR, f"{type(error).__name__}: {message}")
 
 
-def mark_failed(reason: str) -> None:
-    """Marks the current span as failed, for a failure that doesn't raise an error."""
+def mark_service_failed(reason: str) -> None:
+    """Marks the current service call as failed, for a failure that doesn't raise an error."""
     if _tracer is None:
         return
     from opentelemetry import trace
 
-    trace.get_current_span().set_status(trace.StatusCode.ERROR, reason)
+    span = trace.get_current_span()
+    if "appdaemon.service.name" in (getattr(span, "attributes", None) or {}):
+        span.set_status(trace.StatusCode.ERROR, reason)
 
 
 def log_fields() -> dict[str, str]:
@@ -350,7 +413,9 @@ def event_context(
         if trace_id:
             # Joining a trace takes a parent span, so make up an ID for one
             span_id = int.from_bytes(sha256(trace_id.to_bytes(16, "big")).digest()[:8], "big")
-            parent = trace.SpanContext(trace_id, span_id, is_remote=True, trace_flags=trace.TraceFlags(trace.TraceFlags.SAMPLED))
+            sampled = _sampler is None or _sampler.should_sample(ctx, trace_id, "event").decision.is_sampled()
+            flags = trace.TraceFlags(trace.TraceFlags.SAMPLED if sampled else trace.TraceFlags.DEFAULT)
+            parent = trace.SpanContext(trace_id, span_id, is_remote=True, trace_flags=flags)
             ctx = trace.set_span_in_context(trace.NonRecordingSpan(parent), ctx)
 
     if attributes:

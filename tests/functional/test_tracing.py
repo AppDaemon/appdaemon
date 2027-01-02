@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+from unittest.mock import Mock
 
 import pytest
 from appdaemon import tracing
 from appdaemon.logging import JSONFormatter, Logging
 from appdaemon.models.config.sequence import SequenceConfig
+from appdaemon.plugins.hass.hassplugin import HassPlugin
 from opentelemetry import logs, trace
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
@@ -68,8 +70,10 @@ async def test_callbacks_and_their_service_calls_join_the_trace_of_the_event(
             callback = await wait_for_span(spans, f"{APP_NAME}.{function}")
             assert callback.parent.span_id == request.get_span_context().span_id
             assert callback.attributes["appdaemon.event"] == "trace_me"
+            assert callback.attributes["appdaemon.app"] == APP_NAME
             assert callback.attributes["appdaemon.callback.queue_time"] >= 0
-            (service,) = (s for s in spans.get_finished_spans() if s.parent and s.parent.span_id == callback.context.span_id)
+            children = [s for s in spans.get_finished_spans() if s.parent and s.parent.span_id == callback.context.span_id]
+            (service,) = (s for s in children if s.name.startswith("service"))
             assert service.name == "service tracing/work"
             assert service.context.trace_id == request.get_span_context().trace_id
             assert "hunter2" not in str(service.to_json())
@@ -155,6 +159,74 @@ async def test_failed_initialize_is_traced(
     assert [e.attributes["exception.message"] for e in span.events] == ["broken initialize"]
     errors = [r.log_record for r in sent_logs.get_finished_logs() if r.log_record.severity_text == "ERROR"]
     assert any("broken initialize" in r.body and r.span_id == span.context.span_id for r in errors)
+
+
+async def test_app_with_a_failed_dependency_has_a_failed_span(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
+) -> None:
+    app_cfgs = {"broken": APP_CFGS[APP_NAME] | {"fail": True}, APP_NAME: APP_CFGS[APP_NAME] | {"dependencies": ["broken"]}}
+    async with configured_appdaemon(app_cfgs=app_cfgs, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        span = await wait_for_span(spans, f"{APP_NAME}.initialize")
+    assert span.status.status_code is StatusCode.ERROR
+
+
+async def test_restarting_an_app_is_traced(configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter) -> None:
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        spans.clear()
+        await ad.app_management.restart_app(APP_NAME)
+        await wait_for_span(spans, f"{APP_NAME}.initialize")
+
+
+async def test_tasks_created_at_startup_have_their_own_trace(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
+) -> None:
+    app_cfgs = {APP_NAME: APP_CFGS[APP_NAME] | {"task": True}}
+    async with configured_appdaemon(app_cfgs=app_cfgs, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        service = await wait_for_span(spans, "service tracing/work")
+        started = await wait_for_span(spans, f"{APP_NAME}.initialize")
+    assert service.parent is None
+    assert service.context.trace_id != started.context.trace_id
+
+
+async def test_home_assistant_events_give_callbacks_their_trace(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
+) -> None:
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        plugin = Mock(namespace="default", AD=ad)
+        event = {"event_type": "trace_me", "data": {}, "context": {"id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"}}
+        await HassPlugin.receive_event.__wrapped__(plugin, event)
+        callback = await wait_for_span(spans, f"{APP_NAME}.async_callback")
+        triggered = await wait_for_span(spans, f"{APP_NAME}.another_callback")
+    assert callback.context.trace_id == triggered.context.trace_id == 0x01563E3AB5D3D6764C61EFB99302BD5B
+    # Only the first callback was triggered by Home Assistant
+    assert "homeassistant.context.id" in callback.attributes
+    assert "homeassistant.context.id" not in triggered.attributes
+
+
+async def test_repeating_timers_have_no_link(configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter) -> None:
+    app_cfgs = {APP_NAME: APP_CFGS[APP_NAME] | {"repeat": True}}
+    async with configured_appdaemon(app_cfgs=app_cfgs, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        timer = await wait_for_span(spans, f"{APP_NAME}.timer_callback")
+    assert timer.parent is None
+    assert not timer.links
+
+
+async def test_failed_sequence_does_not_include_service_data(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
+) -> None:
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        steps = [{"tracing/missing": {"code": "hunter2"}}]
+        await ad.events.process_event("default", {"event_type": "start_sequence", "data": {"sequence": steps}})
+        run = await wait_for_span(spans, "inline sequence")
+    assert run.status.status_code is StatusCode.ERROR
+    assert "tracing/missing" in run.status.description
+    assert "hunter2" not in run.to_json()
 
 
 @pytest.mark.parametrize("reset", [False, True])
