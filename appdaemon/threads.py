@@ -734,6 +734,10 @@ class Threading:
         pin_app: bool,
         pin_thread: int | None,
     ):
+        # An app is removed before its callbacks are, so a stopping app can still have some
+        if (managed := self.AD.app_management.objects.get(name)) is None:
+            return False
+
         executed = False
         # kwargs["handle"] = uuid_
         #
@@ -745,7 +749,7 @@ class Threading:
                 {
                     "id": uuid_,
                     "name": name,
-                    "objectid": self.AD.app_management.objects[name].id,
+                    "objectid": managed.id,
                     "type": "state",
                     "function": funcref,
                     "attribute": attribute,
@@ -848,7 +852,7 @@ class Threading:
                             {
                                 "id": uuid_,
                                 "name": name,
-                                "objectid": self.AD.app_management.objects[name].id,
+                                "objectid": managed.id,
                                 "type": "state",
                                 "function": funcref,
                                 "attribute": attribute,
@@ -881,11 +885,9 @@ class Threading:
         match self.AD.app_management.app_config.root.get(name):
             case AppConfig(disable=False) as app_cfg:
                 for arg, val in app_cfg.args.items():
-                    constrained = await self.check_constraint(
-                        arg,
-                        val,
-                        self.AD.app_management.objects[name].object,
-                    )
+                    if (app := self.find_callback_app(name, args["objectid"])) is None:
+                        return False
+                    constrained = await self.check_constraint(arg, val, app)
                     if not constrained:
                         unconstrained = False
                 if not await self.check_time_constraint(app_cfg.args, name):
@@ -901,11 +903,9 @@ class Threading:
             myargs[LOG_EVENT_CONTEXT_KEY] = levels
         if "kwargs" in myargs:
             for arg in myargs["kwargs"].keys():
-                constrained = await self.check_constraint(
-                    arg,
-                    myargs["kwargs"][arg],
-                    self.AD.app_management.objects[name].object,
-                )
+                if (app := self.find_callback_app(name, args["objectid"])) is None:
+                    return False
+                constrained = await self.check_constraint(arg, myargs["kwargs"][arg], app)
                 if not constrained:
                     unconstrained = False
             if not await self.check_time_constraint(myargs["kwargs"], name):
@@ -940,6 +940,26 @@ class Threading:
             return True
         else:
             return False
+
+    def find_callback_app(self, name: str, objectid: str) -> "ADBase | None":
+        """Gets the app that a callback belongs to, or logs that the callback is stale if it was stopped or reloaded."""
+        app = self.AD.app_management.get_app_instance(name, objectid)
+        if app is None and not self.AD.stopping:
+            self.logger.warning("Found stale callback for %s - discarding", name)
+        return app
+
+    def count_callback(self, name: str, objectid: str) -> bool:
+        """Counts a callback that is about to run, unless its app was stopped or reloaded since the worker found it.
+
+        Returns:
+            bool: Whether the callback should still run
+        """
+        # Get the object before checking it, because the app can also stop between these two lines
+        managed = self.AD.app_management.objects.get(name)
+        if self.find_callback_app(name, objectid) is None:
+            return False
+        managed.increment_callback_counter()
+        return True
 
     # noinspection PyBroadException
     async def async_worker(self, args):  # noqa: C901
@@ -1008,7 +1028,8 @@ class Threading:
                 async def safe_callback():
                     """Wraps actually calling the function for the callback with logic to transform exceptions based
                     on the callback type"""
-                    self.AD.app_management.objects[name].increment_callback_counter()
+                    if not self.count_callback(name, objectid):
+                        return
                     try:
                         await funcref()
                     except Exception as exc:
@@ -1107,7 +1128,8 @@ class Threading:
                     def safe_callback():
                         """Wraps actually calling the function for the callback with logic to transform exceptions based
                         on the callback type"""
-                        self.AD.app_management.objects[name].increment_callback_counter()
+                        if not self.count_callback(name, objectid):
+                            return
                         try:
                             funcref()
                         except Exception as exc:

@@ -387,6 +387,11 @@ class Scheduler:
 
     # noinspection PyBroadException
     async def exec_schedule(self, name: str, args: dict[str, Any], uuid_: str) -> None:
+        if (managed := self.AD.app_management.objects.get(name)) is None:
+            # The app is being removed. Cancel the timer now, or the scheduler would keep retrying it until that's done
+            await self.cancel_timer(name, uuid_, silent=True)
+            return
+
         self._log_exec_start(args)
         try:
             # Call function
@@ -404,7 +409,7 @@ class Scheduler:
                     {
                         "id": uuid_,
                         "name": name,
-                        "objectid": self.AD.app_management.objects[name].id,
+                        "objectid": managed.id,
                         "type": "state",
                         "function": args["callback"],
                         "attribute": args["kwargs"]["__attribute"],
@@ -449,7 +454,7 @@ class Scheduler:
                     {
                         "id": uuid_,
                         "name": name,
-                        "objectid": self.AD.app_management.objects[name].id,
+                        "objectid": managed.id,
                         "type": "scheduler",
                         "function": args["callback"],
                         "pin_app": args["pin_app"],
@@ -457,6 +462,11 @@ class Scheduler:
                         "kwargs": args["kwargs"],
                     },
                 )
+
+            # The timer could have been cancelled by now, such as by its app stopping
+            if not self.timer_running(name, uuid_):
+                return
+
             # If it is a repeating entry, rewrite with new timestamp
             if args["repeat"]:
                 # restart the timer
@@ -481,7 +491,7 @@ class Scheduler:
             error_logger.error("Scheduler entry has been deleted")
             error_logger.error("-" * 60)
             await self.AD.state.remove_entity("admin", "scheduler_callback.{}".format(uuid_))
-            self.schedule[name].pop(uuid_, None)
+            self.schedule.get(name, {}).pop(uuid_, None)
 
     def init_sun(self):
         latitude = self.AD.latitude
