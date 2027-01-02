@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from pydantic import ValidationError
 
 from . import exceptions as ade
+from . import tracing
 from .dependency import DependencyResolutionFail, find_all_dependents, get_full_module_name
 from .dependency_manager import DependencyManager
 from .models.config import AllAppConfig, AppConfig, GlobalModule
@@ -548,6 +549,7 @@ class AppManagement:
             self.objects[app_name].running = True
             await self.initialize_app(app_name)
         except Exception as e:
+            tracing.record_error(e)
             self.logger.warning(f"App '{app_name}' failed to start")
 
             self.objects[app_name].running = False
@@ -660,7 +662,8 @@ class AppManagement:
                 await self.stop_app(app_name, delete=False)
 
             if not reservation.is_set():
-                await self.start_app(app_name)
+                with tracing.initialize_span(app_name):
+                    await self.start_app(app_name)
         except ade.AppDaemonException as e:
             self.logger.warning(e)
         finally:
@@ -1709,7 +1712,8 @@ class AppManagement:
                                 )
                             )
                             break
-                        await safe_start(self)
+                        with tracing.initialize_span(app_name):
+                            await safe_start(self)
 
     async def _import_modules(self, update_actions: UpdateActions) -> set[str]:
         """Calls ``self.import_module`` for each module in the list

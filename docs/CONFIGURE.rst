@@ -503,13 +503,17 @@ Then turn it on in ``appdaemon.yaml`` and restart AppDaemon:
       tracing:
         enabled: true
         endpoint: http://localhost:4318
+        logs: true
 
-``endpoint`` is any OTLP/HTTP receiver. For example, this runs `Jaeger <https://www.jaegertracing.io>`__, with its UI at
-``http://localhost:16686``:
+``endpoint`` is any OTLP/HTTP receiver. For example, this runs `Grafana <https://github.com/grafana/docker-otel-lgtm>`__ with
+everything needed to show both traces and logs, at ``http://localhost:3000``:
 
 .. code:: bash
 
-    docker run --rm -p 16686:16686 -p 4318:4318 jaegertracing/jaeger:latest
+    docker run --rm -p 3000:3000 -p 4318:4318 grafana/otel-lgtm:latest
+
+``logs`` also sends AppDaemon's log messages, each with the trace it was logged in. It's off by default, because some receivers,
+such as Jaeger, only accept traces. The normal logs aren't affected.
 
 Standard ``OTEL_*`` environment variables, such as ``OTEL_SERVICE_NAME``, also work.
 
@@ -518,12 +522,16 @@ Which trace a callback joins depends on what triggered it:
 - **Home Assistant events** use a ``traceparent`` in the event's context or data, or else the context ID. Trace viewers may report a
   missing parent, because Home Assistant doesn't send traces itself.
 - **HTTP API requests** use the ``traceparent`` header.
-- **Anything else**, such as a timer, starts a new trace.
+- **Timers** start a new trace. Unless the timer repeats, it has a link to the callback that set it.
+- **Anything else** starts a new trace.
+
+Starting an app and running a sequence are traced too. Each run of a looping sequence has its own trace.
 
 With ``output_format: json`` in :ref:`logs`, messages logged during a trace have its ``trace_id`` and ``span_id``, including errors in
-callbacks. Errors in ``initialize()`` aren't traced yet.
+callbacks and ``initialize()``.
 
-Spans don't include states, event data or service data, but do include the message and traceback of errors in callbacks.
+Spans don't include states, event data or service data, but do include the message and traceback of errors, and the reason
+when Home Assistant rejects a service call.
 
 secrets
 =======

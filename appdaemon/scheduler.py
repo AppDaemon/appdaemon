@@ -17,6 +17,7 @@ import pytz
 from astral import LocationInfo
 from astral.location import Location
 
+from . import tracing
 from .utils import parse
 from .utils.datetime import SUN_EVENT_INTERVAL, ensure_timezone, now_is_between
 from .utils.functools import _sanitize_kwargs, get_kwargs, resolve_offset, unwrapped, validate_offset_within_interval
@@ -225,6 +226,8 @@ class Scheduler:
             "pin_app": pin_app,
             "pin_thread": pin_thread,
             "kwargs": kwargs,
+            # Repeating timers are usually set once at startup, so a link wouldn't say much
+            "set_by": None if repeat else tracing.current_span(),
         }
 
         if callback is None:
@@ -673,7 +676,8 @@ class Scheduler:
                                     self.logger.debug("Firing scheduled callback %s for '%s'", func.__name__, name)
                                 else:
                                     self.logger.debug("Firing timeout/cancellation entry for '%s'", name)
-                                await self.exec_schedule(name, args, uuid_)
+                                with tracing.timer_context(args.get("set_by")):
+                                    await self.exec_schedule(name, args, uuid_)
                         case _:
                             raise ValueError(f"Unknown entry format: {entry}")
 

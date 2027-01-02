@@ -1,10 +1,11 @@
-"""Optional OpenTelemetry tracing of callbacks and service calls.
+"""Optional OpenTelemetry tracing of apps, and sending of their logs.
 
 When it's off, OpenTelemetry isn't imported and every function returns immediately.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -16,9 +17,8 @@ from typing import TYPE_CHECKING, Any
 from .version import __version__
 
 if TYPE_CHECKING:
-    from logging import Logger
-
-    from opentelemetry.trace import Tracer
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.trace import SpanContext, Tracer
 
     from .models.config.appdaemon import TracingConfig
 
@@ -27,18 +27,22 @@ TRACE_CONTEXT_KEY = "_appdaemon_trace_context"
 ORIGIN_ATTRIBUTES_KEY = "appdaemon-origin-attributes"
 """Trace context value with attributes that describe where an event came from"""
 
+LINK_KEY = "appdaemon-link"
+"""Trace context value with the span that set a timer"""
+
 _OFF: AbstractContextManager[None] = nullcontext()
 _SECRET_PARAMS = re.compile(r"(?<![^?&])(api_password|token)=[^&#]*")
 _URL_ATTRIBUTES = ("http.target", "http.url", "url.query", "url.full")
 
 _tracer: Tracer | None = None
+_log_handler: logging.Handler | None = None
 _redacted_provider: Any = None
 
 
-def setup(config: TracingConfig | None, logger: Logger) -> bool:
+def setup(config: TracingConfig | None, logger: logging.Logger) -> bool:
     """Turns tracing on or off, and returns whether it's on."""
-    global _tracer
-    _tracer = None
+    global _tracer, _log_handler
+    _tracer = _log_handler = None
     if config is None or not config.enabled:
         return False
 
@@ -48,6 +52,7 @@ def setup(config: TracingConfig | None, logger: Logger) -> bool:
         provider = trace.get_tracer_provider()
         if isinstance(provider, trace.ProxyTracerProvider):
             provider = _create_provider(config)
+        log_handler = LogHandler(_get_logger_provider(config)) if config.logs else None
     except ImportError as e:
         logger.error('Tracing is off because a package is missing (%s). Install it with: pip install "appdaemon[otel]"', e.name)
         return False
@@ -57,8 +62,22 @@ def setup(config: TracingConfig | None, logger: Logger) -> bool:
         return False
 
     _redact_urls(provider)
-    _tracer = tracer
+    _tracer, _log_handler = tracer, log_handler
     return True
+
+
+def _resource() -> Resource:
+    from opentelemetry.sdk.resources import SERVICE_NAME, Resource
+
+    resource = Resource.create()
+    if str(resource.attributes.get(SERVICE_NAME, "unknown_service")).startswith("unknown_service"):
+        resource = resource.merge(Resource({SERVICE_NAME: "appdaemon"}))
+    return resource
+
+
+def _endpoint(config: TracingConfig, path: str) -> str | None:
+    # The exporters don't add the path themselves when given an endpoint
+    return f"{config.endpoint.rstrip('/')}/v1/{path}" if config.endpoint else None
 
 
 def _create_provider(config: TracingConfig) -> Any:
@@ -68,18 +87,11 @@ def _create_provider(config: TracingConfig) -> Any:
     from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
     from opentelemetry.instrumentation.aiohttp_server import AioHttpServerInstrumentor
     from opentelemetry.instrumentation.requests import RequestsInstrumentor
-    from opentelemetry.sdk.resources import SERVICE_NAME, Resource
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-    resource = Resource.create()
-    if str(resource.attributes.get(SERVICE_NAME, "unknown_service")).startswith("unknown_service"):
-        resource = resource.merge(Resource({SERVICE_NAME: "appdaemon"}))
-
-    # The exporter doesn't add the path itself when given an endpoint
-    endpoint = f"{config.endpoint.rstrip('/')}/v1/traces" if config.endpoint else None
-    provider = TracerProvider(resource=resource)
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
+    provider = TracerProvider(resource=_resource())
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=_endpoint(config, "traces"))))
     trace.set_tracer_provider(provider)
 
     # Skip frequent health checks and long-lived streams
@@ -87,6 +99,58 @@ def _create_provider(config: TracingConfig) -> Any:
     for instrumentor in (AioHttpServerInstrumentor, AioHttpClientInstrumentor, RequestsInstrumentor):
         instrumentor().instrument(tracer_provider=provider)
     return provider
+
+
+def _get_logger_provider(config: TracingConfig) -> Any:
+    from opentelemetry import logs
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+
+    provider = logs.get_logger_provider()
+    if not isinstance(provider, LoggerProvider):  # Nothing else has set one up
+        provider = LoggerProvider(resource=_resource())
+        provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=_endpoint(config, "logs"))))
+        logs.set_logger_provider(provider)
+    return provider
+
+
+class LogHandler(logging.Handler):
+    """Sends log messages over OpenTelemetry, with the trace they were logged in."""
+
+    def __init__(self, provider: Any) -> None:
+        super().__init__()
+        self.provider = provider
+
+    def emit(self, record: logging.LogRecord) -> None:
+        from opentelemetry import context
+        from opentelemetry.logs import LogRecord, SeverityNumber
+
+        try:
+            self.format(record)  # Fills in message, appname and exc_text
+            attributes = {"appdaemon.app": record.appname}
+            if record.exc_info and record.exc_info[0]:
+                attributes["exception.type"] = record.exc_info[0].__name__
+                attributes["exception.message"] = str(record.exc_info[1])
+            if record.exc_text:
+                attributes["exception.stacktrace"] = record.exc_text
+            self.provider.get_logger(record.name).emit(
+                LogRecord(
+                    timestamp=int(record.created * 1e9),
+                    context=context.get_current(),
+                    severity_text=record.levelname,
+                    severity_number=SeverityNumber(min(max(record.levelno // 10, 1), 5) * 4 + 1),
+                    body=record.message,
+                    attributes=attributes,
+                )
+            )
+        except Exception:
+            self.handleError(record)
+
+
+def log_handler() -> logging.Handler | None:
+    """Handler that sends log messages, if that's turned on."""
+    return _log_handler
 
 
 def enabled() -> bool:
@@ -140,7 +204,62 @@ def callback_span(args: dict[str, Any], func: Callable) -> AbstractContextManage
             attributes[f"appdaemon.{key}"] = value
     if parent is not None:
         attributes.update(parent.get(ORIGIN_ATTRIBUTES_KEY, {}))
-    return _tracer.start_as_current_span(f"{args['name']}.{function}", context=parent, attributes=attributes)
+    links = _links(parent.get(LINK_KEY) if parent is not None else None)
+    return _tracer.start_as_current_span(f"{args['name']}.{function}", context=parent, attributes=attributes, links=links)
+
+
+def _links(span_context: SpanContext | None) -> list[Any]:
+    from opentelemetry.trace import Link
+
+    return [Link(span_context)] if span_context is not None else []
+
+
+def current_span() -> SpanContext | None:
+    """The current span, to link to later."""
+    if _tracer is None:
+        return None
+    from opentelemetry import trace
+
+    span_context = trace.get_current_span().get_span_context()
+    return span_context if span_context.is_valid else None
+
+
+def timer_context(set_by: SpanContext | None) -> AbstractContextManager[None]:
+    """Starts a new trace for a timer's callback, linked to the span that set the timer."""
+    if _tracer is None or set_by is None:
+        return _OFF
+    from opentelemetry import context
+
+    return _use_context(context.set_value(LINK_KEY, set_by, context.Context()))
+
+
+def initialize_span(app_name: str) -> AbstractContextManager[Any]:
+    """Span for starting an app. Errors are recorded with :py:func:`record_error`."""
+    if _tracer is None:
+        return _OFF
+    return _tracer.start_as_current_span(
+        f"{app_name}.initialize",
+        attributes={"appdaemon.app": app_name},
+        record_exception=False,
+        set_status_on_exception=False,
+    )
+
+
+def sequence_span(name: str, app_name: str, loop: bool) -> AbstractContextManager[Any]:
+    """Span for one run through a sequence's steps.
+
+    A looping sequence can run forever, so each run gets its own trace, linked to whatever started the sequence.
+    """
+    if _tracer is None:
+        return _OFF
+    from opentelemetry.context import Context
+
+    return _tracer.start_as_current_span(
+        name,
+        context=Context() if loop else None,
+        links=_links(current_span()) if loop else None,
+        attributes={"appdaemon.app": app_name},
+    )
 
 
 def record_error(error: Exception) -> None:
@@ -152,6 +271,15 @@ def record_error(error: Exception) -> None:
     span = trace.get_current_span()
     span.record_exception(error)
     span.set_status(trace.StatusCode.ERROR, f"{type(error).__name__}: {error}")
+
+
+def mark_failed(reason: str) -> None:
+    """Marks the current span as failed, for a failure that doesn't raise an error."""
+    if _tracer is None:
+        return
+    from opentelemetry import trace
+
+    trace.get_current_span().set_status(trace.StatusCode.ERROR, reason)
 
 
 def log_fields() -> dict[str, str]:

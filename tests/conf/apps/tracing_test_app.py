@@ -16,6 +16,12 @@ class TracingTestApp(ADAPI):
         self.listen_event(self.async_callback, "trace_me")
         self.listen_event(self.failing_callback, "fail_me")
         self.listen_event(self.async_failing_callback, "fail_me")
+        self.listen_event(self.set_timer, "set_timer")
+        self.listen_event(self.start_sequence, "start_sequence")
+        if message := self.args.get("message"):
+            self.log(message)
+        if self.args.get("fail"):
+            raise ValueError("broken initialize")
 
     def work(self, namespace: str, domain: str, service: str, kwargs: dict[str, Any]) -> None:
         pass
@@ -27,6 +33,17 @@ class TracingTestApp(ADAPI):
     async def async_callback(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None:
         await self.call_service("tracing/work", secret="hunter2")
         self.async_done.set()
+
+    def set_timer(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None:
+        handle = self.run_in(self.timer_callback, 0.3)
+        if data.get("reset"):
+            self.reset_timer(handle)
+
+    def timer_callback(self, **kwargs: Any) -> None:
+        pass
+
+    def start_sequence(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None:
+        self.run_sequence(data["sequence"])
 
     def failing_callback(self, event_type: str, data: dict[str, Any], **kwargs: Any) -> None:
         raise ValueError("broken app")

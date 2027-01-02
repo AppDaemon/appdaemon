@@ -46,6 +46,8 @@ class TracingConfig(BaseModel, extra="forbid"):
     enabled: bool = True
     endpoint: str | None = None
     """Base URL of an OTLP/HTTP receiver"""
+    logs: bool = False
+    """Whether to send log messages too"""
 
 
 class AppDaemonConfig(BaseModel, extra="allow"):

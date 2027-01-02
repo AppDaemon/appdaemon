@@ -49,11 +49,11 @@ changelog = "https://github.com/AppDaemon/appdaemon/blob/master/docs/HISTORY.rst
 # Packages for the tracing option
 [project.optional-dependencies]
 otel = [
-    "opentelemetry-exporter-otlp-proto-http>=1.39.0",
-    "opentelemetry-instrumentation-aiohttp-client>=0.60b0",
-    "opentelemetry-instrumentation-aiohttp-server>=0.60b0",
-    "opentelemetry-instrumentation-requests>=0.60b0",
-    "opentelemetry-sdk>=1.39.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.0",
+    "opentelemetry-instrumentation-aiohttp-client>=0.67b0",
+    "opentelemetry-instrumentation-aiohttp-server>=0.67b0",
+    "opentelemetry-instrumentation-requests>=0.67b0",
+    "opentelemetry-sdk>=1.46.0",
 ]
 
 [dependency-groups]

@@ -138,6 +138,8 @@ class AppDaemon:
 
         # Logging needs the scheduler for its timestamps
         if tracing.setup(self.config.tracing, self.logger):
+            if handler := tracing.log_handler():
+                self.logging.add_handler(handler)
             self.logger.info("OpenTelemetry tracing is enabled")
 
         if not self.apps_enabled:

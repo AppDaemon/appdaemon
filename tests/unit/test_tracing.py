@@ -4,15 +4,22 @@ import logging
 import os
 import subprocess
 import sys
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from appdaemon import tracing
+from appdaemon.logging import AppNameFormatter
 from appdaemon.models.config.appdaemon import TracingConfig
+from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.plugins.hass.trace import context_id_to_trace_id, hass_event_context
 from opentelemetry import trace
+from opentelemetry.logs import SeverityNumber
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from pydantic import ValidationError
 
 pytestmark = [
@@ -120,6 +127,20 @@ def test_exporter_uses_the_config_and_then_the_environment(
     assert output.split() == [expected_url, expected_name]
 
 
+def test_logs_go_to_the_same_receiver() -> None:
+    output = run_python(
+        "from opentelemetry.exporter.otlp.proto.http import log_exporter\n"
+        "made = []\n"
+        "class Exporter(log_exporter.OTLPLogExporter):\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        super().__init__(*args, **kwargs); made.append(self)\n"
+        "log_exporter.OTLPLogExporter = Exporter\n"
+        "assert tracing.setup(TracingConfig(endpoint='http://tempo:4318/', logs=True), logger)\n"
+        "print(made[0]._endpoint, tracing.log_handler().provider.resource.attributes['service.name'])\n"
+    )
+    assert output.split() == ["http://tempo:4318/v1/logs", "appdaemon"]
+
+
 def test_unknown_options_are_rejected() -> None:
     with pytest.raises(ValidationError):
         TracingConfig(unknown_option=True)
@@ -171,6 +192,50 @@ def test_unusable_context_starts_a_new_trace(spans: InMemorySpanExporter, contex
 @pytest.mark.parametrize("context_id", ["0" * 26, "Z" * 26, "U" * 26, "I" * 26, "é" * 26])
 def test_context_ids_that_are_not_a_valid_trace_id(context_id: str) -> None:
     assert context_id_to_trace_id(context_id) is None
+
+
+# Service calls that Home Assistant doesn't carry out
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        ({"success": False, "error": {"code": "not_found", "message": "Action light.nope not found"}, "ad_status": "OK"}, "Action light.nope not found"),
+        ({"success": False, "ad_status": "TIMEOUT"}, "Home Assistant didn't respond in time"),
+        ({"success": True, "ad_status": "OK"}, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failed_service_calls_are_marked(spans: InMemorySpanExporter, result: dict, reason: str | None) -> None:
+    plugin = Mock(namespace="default", services={}, websocket_send_json=AsyncMock(return_value=result))
+    with tracing.service_span("default", "light", "nope"):
+        assert await HassPlugin.call_plugin_service(plugin, "default", "light", "nope") is result
+    (span,) = spans.get_finished_spans()
+    assert span.status.description == reason
+    assert (span.status.status_code is StatusCode.ERROR) == (reason is not None)
+
+
+# Sent logs
+
+
+def test_sent_logs_include_the_level_and_exception() -> None:
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider()
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    handler = tracing.LogHandler(provider)
+    handler.setFormatter(AppNameFormatter(fmt="{message}", style="{"))
+    try:
+        raise ValueError("broken")
+    except ValueError:
+        handler.handle(logging.LogRecord("Error.my_app", logging.ERROR, __file__, 1, "Failed: %s", ("x",), sys.exc_info()))
+    handler.handle(logging.LogRecord("AppDaemon._events", logging.WARNING, __file__, 1, "100%", (), None))
+
+    error, warning = (r.log_record for r in exporter.get_finished_logs())
+    assert (error.body, error.severity_number, error.attributes["appdaemon.app"]) == ("Failed: x", SeverityNumber.ERROR, "my_app")
+    assert (error.attributes["exception.type"], error.attributes["exception.message"]) == ("ValueError", "broken")
+    assert "Traceback" in error.attributes["exception.stacktrace"]
+    assert (warning.body, warning.severity_number) == ("100%", SeverityNumber.WARN)
+    assert warning.attributes == {"appdaemon.app": "AppDaemon"}
 
 
 # Credentials in URLs

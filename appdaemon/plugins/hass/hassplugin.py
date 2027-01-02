@@ -18,6 +18,7 @@ import aiohttp
 from aiohttp import ClientResponseError, WebSocketError, WSMsgType
 from pydantic import BaseModel
 
+from appdaemon import tracing
 from appdaemon.appdaemon import AppDaemon
 from appdaemon.models.config.plugin import HASSConfig, StartupConditions
 from appdaemon.plugin_management import PluginBase
@@ -836,7 +837,13 @@ class HassPlugin(PluginBase):
             req["target"] = target
 
         send_coro = self.websocket_send_json(timeout=hass_timeout, silent=suppress_log_messages, **req)
-        return await send_coro
+        result = await send_coro
+        match result:
+            case {"success": False, "error": {"message": str(message)}}:
+                tracing.mark_failed(message)
+            case {"ad_status": "TIMEOUT"}:
+                tracing.mark_failed("Home Assistant didn't respond in time")
+        return result
 
     #
     # Events

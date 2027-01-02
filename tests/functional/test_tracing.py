@@ -5,7 +5,10 @@ import logging
 import pytest
 from appdaemon import tracing
 from appdaemon.logging import JSONFormatter, Logging
-from opentelemetry import trace
+from appdaemon.models.config.sequence import SequenceConfig
+from opentelemetry import logs, trace
+from opentelemetry.sdk.logs import LoggerProvider
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -31,6 +34,18 @@ def spans(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
     yield exporter
     tracing._tracer = None
+
+
+@pytest.fixture
+def sent_logs(monkeypatch: pytest.MonkeyPatch, logging_obj: Logging):
+    exporter = InMemoryLogRecordExporter()
+    provider = LoggerProvider()
+    provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    monkeypatch.setattr(logs, "get_logger_provider", lambda: provider)
+    yield exporter
+    for log in logging_obj.config.values():
+        log["logger"].removeHandler(tracing._log_handler)
+    tracing._log_handler = None
 
 
 async def wait_for_span(exporter: InMemorySpanExporter, name: str):
@@ -103,6 +118,77 @@ async def test_error_logs_have_the_ids_of_the_failed_callback(
     ids = {"trace_id": f"{span.context.trace_id:032x}", "span_id": f"{span.context.span_id:016x}"}
     messages = [line["message"] for line in lines if ids.items() <= line.items()]
     assert any("ValueError: broken app" in message for message in messages)
+
+
+async def test_sent_logs_have_the_app_and_trace(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter, sent_logs: InMemoryLogRecordExporter
+) -> None:
+    app_cfgs = {APP_NAME: APP_CFGS[APP_NAME] | {"message": "hello from the app"}}
+    async with configured_appdaemon(app_cfgs=app_cfgs, extra_ad_cfg={"tracing": {"enabled": True, "logs": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        await ad.events.process_event("default", {"event_type": "fail_me", "data": {}})
+        failed = await wait_for_span(spans, f"{APP_NAME}.failing_callback")
+        started = await wait_for_span(spans, f"{APP_NAME}.initialize")
+
+    records = [r.log_record for r in sent_logs.get_finished_logs()]
+    (message,) = (r for r in records if r.body == "hello from the app")
+    assert message.attributes["appdaemon.app"] == APP_NAME
+    assert (message.trace_id, message.span_id) == (started.context.trace_id, started.context.span_id)
+    errors = [r for r in records if r.severity_text == "ERROR" and r.span_id == failed.context.span_id]
+    assert any("ValueError: broken app" in r.body for r in errors)
+
+
+async def test_logs_are_not_sent_by_default(configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter) -> None:
+    async with configured_appdaemon(extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        assert tracing.log_handler() is None
+
+
+async def test_failed_initialize_is_traced(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter, sent_logs: InMemoryLogRecordExporter
+) -> None:
+    app_cfgs = {APP_NAME: APP_CFGS[APP_NAME] | {"fail": True}}
+    async with configured_appdaemon(app_cfgs=app_cfgs, extra_ad_cfg={"tracing": {"enabled": True, "logs": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        span = await wait_for_span(spans, f"{APP_NAME}.initialize")
+    assert span.status.status_code is StatusCode.ERROR
+    assert [e.attributes["exception.message"] for e in span.events] == ["broken initialize"]
+    errors = [r.log_record for r in sent_logs.get_finished_logs() if r.log_record.severity_text == "ERROR"]
+    assert any("broken initialize" in r.body and r.span_id == span.context.span_id for r in errors)
+
+
+@pytest.mark.parametrize("reset", [False, True])
+async def test_timer_is_linked_to_the_callback_that_set_it(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter, reset: bool
+) -> None:
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        await ad.events.process_event("default", {"event_type": "set_timer", "data": {"reset": reset}})
+        setter = await wait_for_span(spans, f"{APP_NAME}.set_timer")
+        timer = await wait_for_span(spans, f"{APP_NAME}.timer_callback")
+    assert timer.parent is None
+    assert timer.context.trace_id != setter.context.trace_id
+    assert [link.context.span_id for link in timer.links] == [setter.context.span_id]
+
+
+@pytest.mark.parametrize("loop", [False, True])
+async def test_sequence_is_traced(configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter, loop: bool) -> None:
+    async with configured_appdaemon(app_cfgs=APP_CFGS, extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        steps = [{"tracing/work": {}}, {"sleep": 0.05}]
+        ad.app_management.app_config.root["sequence"] = SequenceConfig.model_validate({"hall": {"steps": steps, "loop": loop}})
+        await ad.events.process_event("default", {"event_type": "start_sequence", "data": {"sequence": "sequence.hall"}})
+        starter = await wait_for_span(spans, f"{APP_NAME}.start_sequence")
+        run = await wait_for_span(spans, "sequence.hall")
+        await ad.sequences.cancel_sequence("hall")
+
+    (service,) = (s for s in spans.get_finished_spans() if s.parent and s.parent.span_id == run.context.span_id)
+    assert service.name == "service tracing/work"
+    if loop:
+        assert run.parent is None
+        assert [link.context.span_id for link in run.links] == [starter.context.span_id]
+    else:
+        assert run.parent.span_id == starter.context.span_id
 
 
 async def test_setup_runs_when_messages_can_be_logged(
