@@ -14,6 +14,7 @@
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Errors for invalid apps and sequences no longer log their config, which can contain secrets #2787
+- Log which field is wrong when an app's config has a value of the wrong type #2794
 
 **Breaking Changes**
 
