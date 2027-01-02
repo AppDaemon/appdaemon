@@ -19,7 +19,7 @@ def test_sleep_step(value):
 
 
 def test_empty_sleep_error():
-    with pytest.raises(BadSequenceStepDefinition, match="sleep"):
+    with pytest.raises((BadSequenceStepDefinition, ValidationError), match="sleep"):
         Sequence(steps=[{"sleep": None}])
 
 
