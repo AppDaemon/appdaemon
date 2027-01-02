@@ -15,6 +15,7 @@
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Fix a `KeyError` when an app is stopped or reloaded while one of its callbacks is being checked or is about to run #2790
 - Fix apps missing a state change that happens while another app listening to the same entity is being stopped
+- Fix other apps' timers running about a second late when an app is stopped as its own timer is due
 
 **Breaking Changes**
 

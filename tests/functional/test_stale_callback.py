@@ -306,3 +306,34 @@ async def test_timer_due_while_app_is_removed(
         assert not get_errors(caplog)
         assert calls == []
         assert not timer_exists(ad, handle)
+
+
+async def test_timer_error_while_app_is_removed(configured_appdaemon: ConfiguredAppDaemonFunc, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An error in a timer whose app has just been removed doesn't delay another app's timer."""
+    app_cfg = {"module": "hello", "class": "HelloWorld"}
+    async with configured_appdaemon(app_cfgs={APP_NAME: app_cfg, "other": app_cfg}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        app = ad.app_management.objects[APP_NAME].object
+        other_called = asyncio.Event()
+        dispatch_worker = ad.threading.dispatch_worker
+
+        async def callback(**kwargs):
+            pass
+
+        async def other_callback(**kwargs):
+            other_called.set()
+
+        async def fail_after_removal(name: str, args: dict):
+            if name == APP_NAME:
+                await ad.app_management.terminate_app(APP_NAME, delete=True)
+                raise RuntimeError("broken timer")
+            return await dispatch_worker(name, args)
+
+        monkeypatch.setattr(ad.threading, "dispatch_worker", fail_after_removal)
+        handle = await app.run_in(callback, 0.2)
+        due = ad.sched.schedule[APP_NAME][handle]["timestamp"]
+        await ad.sched.insert_schedule("other", due, other_callback, False, None)
+
+        await asyncio.wait_for(other_called.wait(), timeout=5)
+        assert (await ad.sched.get_now() - due).total_seconds() < 0.7
+        assert not timer_exists(ad, handle)
