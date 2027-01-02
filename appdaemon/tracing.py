@@ -37,7 +37,9 @@ INITIALIZE_KEY = "appdaemon-initialize"
 """Trace context value that's set while an app starts"""
 
 _OFF: AbstractContextManager[None] = nullcontext()
-_SECRET_PARAMS = re.compile(r"""(?<![^?&])(api_password|token)=[^&#\s"']*""")
+# Any character of the names can be percent-encoded
+_SECRET_NAMES = "|".join("".join(f"(?:{c}|%(?i:{ord(c):02x}))" for c in name) for name in ("api_password", "token"))
+_SECRET_PARAMS = re.compile(rf"(?<![^?&])({_SECRET_NAMES})=[^&#\s]*")
 _URL_ATTRIBUTES = ("http.target", "http.url", "url.query", "url.full")
 
 SHUTDOWN_TIMEOUT = 5
@@ -71,7 +73,11 @@ def setup(config: TracingConfig | None, logger: logging.Logger) -> bool:
         log_handler = _create_log_handler(config) if config.logs else None
         # Done last, so that nothing is sent if any of the above fails
         if is_new:
-            _instrument(provider)
+            try:
+                _instrument(provider)
+            except Exception:
+                provider.shutdown()  # Some of it may already be traced
+                raise
             trace.set_tracer_provider(provider)
             _shut_down_at_exit(provider)
         else:

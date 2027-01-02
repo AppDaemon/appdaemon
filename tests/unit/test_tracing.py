@@ -17,6 +17,7 @@ from appdaemon.models.config.appdaemon import TracingConfig
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.plugins.hass.trace import context_id_to_trace_id, hass_event_context
 from opentelemetry import context, trace
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.logs import SeverityNumber
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
@@ -317,6 +318,40 @@ def test_exit_does_not_wait_long_for_a_receiver_that_never_answers() -> None:
     assert 0.5 < float(output.split()[-1]) < 3
 
 
+def test_nothing_is_sent_if_only_part_of_http_can_be_traced(receiver: tuple[int, list[tuple[str, bytes]]]) -> None:
+    port, received = receiver
+    output = run_python(
+        "import asyncio, aiohttp\n"
+        "from opentelemetry.instrumentation.requests import RequestsInstrumentor\n"
+        "def fail(*args, **kwargs):\n"
+        "    raise RuntimeError('broken')\n"
+        "RequestsInstrumentor.instrument = fail\n"
+        f"assert not tracing.setup(TracingConfig(endpoint='http://127.0.0.1:{port}'), logger)\n"
+        "async def main():\n"
+        "    async with aiohttp.ClientSession() as session:\n"
+        "        try:\n"
+        "            await session.get('http://127.0.0.1:1/')\n"
+        "        except aiohttp.ClientError:\n"
+        "            pass\n"
+        "    await asyncio.sleep(1)\n"
+        "asyncio.run(main())\n",
+        OTEL_BSP_SCHEDULE_DELAY="100",
+    )
+    assert "couldn't be set up: broken" in output
+    assert received == []
+
+
+def test_removing_credentials_keeps_the_rest_of_a_span(spans: InMemorySpanExporter) -> None:
+    tracer = trace.get_tracer("test")
+    with tracer.start_as_current_span("parent") as parent:
+        link = trace.Link(parent.get_span_context(), {"a": 1})
+        with tracer.start_as_current_span("child", kind=trace.SpanKind.CLIENT, links=[link], attributes={"b": "c"}) as child:
+            child.add_event("event", {"d": 2})
+            child.set_status(StatusCode.ERROR, "failed")
+    for span in spans.get_finished_spans():
+        assert encode_spans([tracing._redact_span(span)]) == encode_spans([span])
+
+
 class Receiver(BaseHTTPRequestHandler):
     received: list[tuple[str, bytes]]
 
@@ -391,6 +426,10 @@ def test_credentials_are_redacted_from_logs_and_errors(spans: InMemorySpanExport
         ("/api/appdaemon/x?api_password=hunter2", "/api/appdaemon/x?api_password=REDACTED"),
         ("http://h/app/x?a=1&token=abc&b=2", "http://h/app/x?a=1&token=REDACTED&b=2"),
         ("api_password=hunter2&a=1", "api_password=REDACTED&a=1"),
+        ("/x?token=a'b\"c&d=1", "/x?token=REDACTED&d=1"),
+        ("/x?api%5Fpassword=hunter2", "/x?api%5Fpassword=REDACTED"),
+        ("/x?next=/y?token=hunter2", "/x?next=/y?token=REDACTED"),
+        ("/x?my_token=keep", "/x?my_token=keep"),
         ("/x?my_token=keep", "/x?my_token=keep"),
     ],
 )
