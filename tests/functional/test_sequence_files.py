@@ -240,3 +240,49 @@ async def test_remove_sequence_ignores_errors_in_other_files(start, tmp_path: Pa
         assert not [r.getMessage() for r in caplog.records if r.levelname in ("WARNING", "ERROR")]
         assert files.loaded == {"hall": "first", "porch": "other"}
         assert files.entities == {"sequence.hall", "sequence.porch"}
+
+
+async def test_rename_file_while_sequence_runs(start, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    hall = tmp_path / "hall.yaml"
+    write_sequences(hall, "hall", sleep=60)
+    async with start() as files:
+        task = await files.ad.sequences.run_sequence("test", "default", "hall")
+        while await files.ad.sequences.get_state("hall") != "active":
+            await asyncio.sleep(0.01)
+
+        async with files.change():
+            hall.rename(tmp_path / "renamed.yaml")
+        assert files.loaded == {"hall": "renamed"}
+        assert not task.done()
+        assert await files.ad.sequences.get_state("hall") == "active"
+        assert "sequence config" not in caplog.text.lower()
+
+
+async def test_empty_sequence_key(start, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    hall = tmp_path / "hall.yaml"
+    write_sequences(hall, "hall")
+    async with start() as files:
+        async with files.change():
+            hall.write_text("sequence:\n#  hall:\n#    steps: []\n")
+        assert files.loaded == {}
+        assert files.entities == set()
+        assert "BadAppConfigFile" not in caplog.text
+
+
+@pytest.mark.parametrize("hot_reload", [True, False])
+async def test_hot_reload(start, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hot_reload: bool) -> None:
+    def write(sleep: int) -> None:
+        hall = {"steps": [{"sleep": sleep}], "hot_reload": hot_reload}
+        (tmp_path / "hall.yaml").write_text(yaml.safe_dump({"sequence": {"hall": hall}}))
+
+    write(60)
+    (tmp_path / "hello.py").write_text("from appdaemon.adapi import ADAPI\n\n\nclass Hello(ADAPI):\n    def initialize(self):\n        pass\n")
+    (tmp_path / "hello.yaml").write_text("hello:\n  module: hello\n  class: Hello\n")
+    async with start() as files:
+        async with files.change():
+            pass
+        app = files.ad.app_management.objects["hello"]
+        await files.ad.sequences.run_sequence("hello", "default", "hall")
+        async with files.change():
+            write(30)
+        assert (files.ad.app_management.objects["hello"] is not app) == hot_reload

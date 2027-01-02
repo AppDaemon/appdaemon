@@ -1794,7 +1794,9 @@ class AppManagement:
             update_actions.sequences.term.add(seq_name)
 
         for seq_name in merged.keys() & current.keys():
-            if not deep_compare(merged[seq_name].model_dump(), current[seq_name].model_dump()):
+            # Moving a sequence to another file doesn't change it
+            new_seq, old_seq = (seqs[seq_name].model_dump(exclude={"config_path"}) for seqs in (merged, current))
+            if not deep_compare(new_seq, old_seq):
                 self.logger.info(f"Sequence config modified: {seq_name}")
                 update_actions.sequences.reload.add(seq_name)
                 seq_eid = self.AD.sequences.normalized(seq_name)
