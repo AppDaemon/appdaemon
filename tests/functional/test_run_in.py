@@ -27,35 +27,36 @@ async def test_run_in_delay(configured_appdaemon: ConfiguredAppDaemonFunc, delay
         "test_run_in": {
             "module": "scheduler_test_app",
             "class": "RunInTestApp",
+            "delay": delay,
+            "test_id": test_id,
+            "register_delay": register_delay,
         }
     }
 
-    kwargs = dict(delay=delay, test_id=test_id, register_delay=register_delay)
-
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=['test_run_in']) as (ad, caplog):
-        async with ad.app_management.app_run_context("test_run_in", **kwargs):
-            logger.info(f"===== Running app test_run_in for {format_timedelta(run_time)}")
-            if run_time is not None:
-                await asyncio.sleep(run_time)
+        # Let startup start the app. Starting it here as well could get it restarted partway through the test.
+        await ad.utility.app_update_event.wait()
+        logger.info(f"===== Running app test_run_in for {format_timedelta(run_time)}")
+        await asyncio.sleep(run_time)
 
-            assert "RunInTestApp initialized" in caplog.text
-            registered = executed = None
-            for record in caplog.records:
-                match record:
-                    case logging.LogRecord(msg=str(msg), created=created) if msg.startswith("Registering run_in"):
-                        # The app registers two callbacks, and the last one before the callback runs is the one to time
-                        registered = created
-                    case logging.LogRecord(
-                        msg="Run in callback executed with kwargs: %s",
-                        args={"test_id": tid},
-                        created=created,
-                    ) if tid == test_id:
-                        executed = created
-                        break
+        assert "RunInTestApp initialized" in caplog.text
+        registered = executed = None
+        for record in caplog.records:
+            match record:
+                case logging.LogRecord(msg=str(msg), created=created) if msg.startswith("Registering run_in"):
+                    # The app registers two callbacks, and the last one before the callback runs is the one to time
+                    registered = created
+                case logging.LogRecord(
+                    msg="Run in callback executed with kwargs: %s",
+                    args={"test_id": tid},
+                    created=created,
+                ) if tid == test_id:
+                    executed = created
+                    break
 
-            assert registered is not None, "Run in callback was not registered"
-            assert executed is not None, "Run in callback was not executed"
-            error = executed - registered - parse_timedelta(delay).total_seconds()
-            logger.info(f"Scheduler run_in finished with delay {format_timedelta(delay)}, error {format_timedelta(error)}")
-            assert error >= 0, "Callback ran early"
-            assert error <= TOLERANCE, "Callback ran late"
+        assert registered is not None, "Run in callback was not registered"
+        assert executed is not None, "Run in callback was not executed"
+        error = executed - registered - parse_timedelta(delay).total_seconds()
+        logger.info(f"Scheduler run_in finished with delay {format_timedelta(delay)}, error {format_timedelta(error)}")
+        assert error >= 0, "Callback ran early"
+        assert error <= TOLERANCE, "Callback ran late"
