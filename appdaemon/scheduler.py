@@ -55,7 +55,8 @@ class Scheduler:
 
     name: str = "_scheduler"
     active_event: asyncio.Event
-    loop_task: asyncio.Task[None]
+    loop_task: asyncio.Task[None] | None = None
+    """The task for the :meth:`~.scheduler.Scheduler.loop` method, or ``None`` if the scheduler hasn't been started"""
 
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
@@ -109,8 +110,9 @@ class Scheduler:
 
     def stop(self) -> None:
         """Stops the scheduler by cancelling the task for :py:meth:`~appdaemon.scheduler.Scheduler.loop`"""
-        self.loop_task.cancel()
-        self.logger.debug("Scheduler loop task was cancelled")
+        if self.loop_task is not None:
+            self.loop_task.cancel()
+            self.logger.debug("Scheduler loop task was cancelled")
 
     @property
     def active(self) -> bool:
@@ -715,11 +717,11 @@ class Scheduler:
 
                 self.logger.debug("Delay = %s seconds", delay)
 
+                self.active = True
                 if delay > 0 and self.AD.timewarp > 0:
                     #
                     # Sleep until the next event
                     #
-                    self.active = True
                     result = await self.sleep(delay / self.AD.timewarp)
                     sleep_msg = "Sleep done, not cancelled" if result is False else "Sleep cancelled"
                     self.logger.debug(sleep_msg)
@@ -748,9 +750,12 @@ class Scheduler:
             self.sleep_task = None
 
     async def kick(self):
-        while self.sleep_task is None:
-            await asyncio.sleep(1)
-        self.sleep_task.cancel()
+        # The scheduler loop may be busy or not started yet, so wait for its next sleep. There won't be one after a stop,
+        # and it never sleeps with a timewarp of 0.
+        while self.sleep_task is None and not self.AD.stopping and self.AD.timewarp != 0:
+            await self.AD.utility.sleep(1, timeout_ok=True)
+        if self.sleep_task is not None:
+            self.sleep_task.cancel()
 
     #
     # App API Calls

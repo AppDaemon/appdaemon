@@ -2388,8 +2388,9 @@ Set appdaemon to run as fast as possible:
 
     $ appdaemon -t 0
 
+With ``-t 0``, time doesn't wait for callbacks to finish. They can see a later time than they were scheduled for, and some may not run before the end time.
 
-The ``timewarp`` flag in ``appdaemon.yaml`` is an alternative way of changing the speed, and will override the ``-t`` command line setting.
+The ``timewarp`` setting in ``appdaemon.yaml`` is an alternative way of changing the speed. The ``-t`` command line option overrides it.
 
 Automatically stopping
 ~~~~~~~~~~~~~~~~~~~~~~

@@ -377,17 +377,19 @@ class Threading:
                 raise RuntimeError(f"Invalid thread id {tid} for app '{args['name']}'")
 
     async def check_overdue_and_dead_threads(self):
+        for thread_id in self.threads:
+            # Threads end on purpose when AppDaemon is stopping
+            if not self.get_thread(thread_id).is_alive() and not self.AD.stopping:
+                self.logger.critical("Thread %s has died", thread_id)
+                self.logger.critical("Pinned apps were: %s", self.get_pinned_apps(thread_id))
+                self.logger.critical("Thread will be restarted")
+                await self.add_thread(silent=False, id=int(thread_id.split("-")[1]))
+
         threshold = self.AD.thread_duration_warning_threshold
         if self.AD.real_time is True and threshold != 0:
             now = await self.AD.sched.get_now()
             last_check, self.last_overdue_check = self.last_overdue_check, now
             for thread_id in self.threads:
-                if not self.get_thread(thread_id).is_alive():
-                    self.logger.critical("Thread %s has died", thread_id)
-                    self.logger.critical("Pinned apps were: %s", self.get_pinned_apps(thread_id))
-                    self.logger.critical("Thread will be restarted")
-                    id = thread_id.split("-")[1]
-                    await self.add_thread(silent=False, id=id)
                 callback = await self.get_state(f"thread.{thread_id}")
                 if callback != "idle":
                     start = datetime.datetime.fromisoformat(
@@ -518,6 +520,8 @@ class Threading:
 
         This is where the Thread object is actually created and started. The thread will begin running the `worker`
         method as its target, and a new entity will be added to the `thread` domain in the `admin` namespace to track it.
+
+        If `id` is given, the new thread replaces the dead one with that ID and keeps its queue.
         """
         if id is None:
             thread_id = self.thread_count
@@ -534,7 +538,6 @@ class Threading:
                 {"q": 0, "is_alive": True, "time_called": "never"},
             )
             self.threads[thread.name] = {"queue": Queue(maxsize=0)}
-            thread.start()
         else:
             await self.set_state(
                 thread_entity,
@@ -543,6 +546,7 @@ class Threading:
             )
 
         self.threads[thread.name]["thread"] = thread
+        thread.start()
 
     async def assign_app_threads(self, log_thread_counts: bool = False):
         """Assigns thread numbers to apps that are supposed to be pinned.
