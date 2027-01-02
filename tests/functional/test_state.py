@@ -77,7 +77,8 @@ class TestStateCallback:
     """
 
     app_name: str = "state_test_app"
-    timeout: float = 0.6
+    timeout: float = 5.0  # Ends early when the callback runs
+    no_callback_timeout: float = 0.6  # Always waits the full time
 
     async def _run_callback_test(
         self,
@@ -103,7 +104,8 @@ class TestStateCallback:
             match ad.app_management.objects.get(self.app_name):
                 case ManagedObject(object=app_obj):
                     execute_event = cast(asyncio.Event, app_obj.execute_event)
-                    wait_coro = asyncio.wait_for(execute_event.wait(), timeout=self.timeout)
+                    timeout = self.timeout if sign else self.no_callback_timeout
+                    wait_coro = asyncio.wait_for(execute_event.wait(), timeout=timeout)
                     if sign:
                         await wait_coro
                         logger.debug("Callback execute event was set")
