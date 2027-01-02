@@ -548,7 +548,7 @@ To configure the HASS plugin, in addition to the required parameters above, you 
 -  ``api_port`` (optional) - Port the AppDaemon RESTFul API will listen
    on. If not specified, the RESTFul API will be turned off.
 -  ``retry_secs`` (optional) - If specified, AD will wait for this many seconds in between retries to connect to HASS (default 5 seconds)
--  ``plugin_startup_conditions`` - see `HASS Plugin Startup Conditions <#startup-conditions>`__
+-  ``appdaemon_startup_conditions`` and ``plugin_startup_conditions`` - see `HASS Plugin Startup Conditions <#startup-conditions>`__
 -  ``q_timeout`` (optional, 30 seconds) - amount of time to wait for a response from Home Assistant before returning an error
 -  ``suppress_log_messages`` - (optional, false) - if set to true, all ``call_service()`` related log messages will be suppressed by default. Will be overridden by the ``suppress_log_messages`` argument in ``call_service()``
 
@@ -659,7 +659,7 @@ Startup Conditions
 
 The HASS plugin has the ability to pause startup until various criteria have been met. This can be useful to avoid running apps that require certain entities to exist or to wait for an event to happen before the apps are started. These conditions are checked whenever the HASS plugin is started, including after restarts.  AppDaemon will not start the HASS plugin until all of these conditions are met.
 
-When AppDaemon starts, it waits for all the loaded plugins to become ready before starting any apps. The ``plugin_startup_conditions`` prevent the HASS plugin from becoming ready until the conditions are met. Therefore, no apps will have their ``initialize`` method ran until the conditions are met.
+When AppDaemon starts, it waits for all the loaded plugins to become ready before starting any apps. The ``appdaemon_startup_conditions`` prevent the HASS plugin from becoming ready until the conditions are met. Therefore, no apps will have their ``initialize`` method ran until the conditions are met. The ``plugin_startup_conditions`` take the same options, but only apply when the plugin reconnects to Home Assistant later.
 
 Each condition only has to be met once in order to be completed. If while waiting for an event, a state condition goes from unmet to met and back again, the associated condition will still be considered met.
 
@@ -671,7 +671,7 @@ Example placement in ``appdaemon.yaml``:
       plugins:
         hass:
           type: hass
-          plugin_startup_conditions:
+          appdaemon_startup_conditions:
             delay: ...
             state: ...
             event: ...
