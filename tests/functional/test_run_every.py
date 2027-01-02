@@ -81,6 +81,8 @@ class RunEveryTestResults:
 
 INTERVALS = ["00:0.35", 1, 0.87]
 STARTS = ["now - 00:00.5", "now", "now + 00:0.5"]
+TOLERANCE = timedelta(seconds=0.15)
+"""Allowed timing error, with room for a busy machine"""
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize(("start", "interval"), product(STARTS, INTERVALS))
@@ -114,13 +116,19 @@ async def test_run_every(
         }
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name, "_scheduler"]) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
+        (timer,) = ad.sched.schedule[app_name].values()
+        first = timer["timestamp"]
         await asyncio.sleep(run_time.total_seconds())
+        # The times in the log are only approximate, so check the exact scheduled times here
+        assert timer["timestamp"] > first
+        assert (timer["timestamp"] - first) % interval == timedelta(0)
 
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
     assert results.num_calls >= n, "Callback wasn't executed enough"
     for err in results.errors(interval):
-        assert err < timedelta(seconds=0.01), "Buffer exceeded"
+        assert err < TOLERANCE, "Buffer exceeded"
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -146,15 +154,16 @@ async def test_now_immediate(
         }
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name]) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
         await asyncio.sleep(run_time.total_seconds())
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
     assert results.num_calls > 0
     match start:
         case "now":
-            assert (results.start_delay - interval) <= timedelta(seconds=0.01)
+            assert abs(results.start_delay - interval) <= TOLERANCE
         case "immediate":
-            assert results.start_delay <= timedelta(seconds=0.01)
+            assert results.start_delay <= TOLERANCE
 
 
 @pytest.fixture
@@ -197,6 +206,7 @@ async def test_start_time_types(
         }
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name]) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
         await asyncio.sleep(run_time.total_seconds())
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
