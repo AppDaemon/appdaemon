@@ -15,6 +15,7 @@
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Fix apps hanging after their worker thread dies, for example from calling `sys.exit()`. The thread is now really restarted and runs the callbacks that were waiting, also with time travel or a `thread_duration_warning_threshold` of `0`
 - Fix shutdown always taking 3 seconds with time travel
+- Fix apps never starting with a `timewarp` of `0`
 - Fix an incomplete shutdown, which left namespaces open, when AppDaemon is stopped while it is still waiting for plugins
 
 **Breaking Changes**

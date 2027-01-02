@@ -717,11 +717,11 @@ class Scheduler:
 
                 self.logger.debug("Delay = %s seconds", delay)
 
+                self.active = True
                 if delay > 0 and self.AD.timewarp > 0:
                     #
                     # Sleep until the next event
                     #
-                    self.active = True
                     result = await self.sleep(delay / self.AD.timewarp)
                     sleep_msg = "Sleep done, not cancelled" if result is False else "Sleep cancelled"
                     self.logger.debug(sleep_msg)
@@ -750,8 +750,9 @@ class Scheduler:
             self.sleep_task = None
 
     async def kick(self):
-        # The scheduler loop may be busy or not started yet, so wait for its next sleep. There won't be one after a stop.
-        while self.sleep_task is None and not self.AD.stopping:
+        # The scheduler loop may be busy or not started yet, so wait for its next sleep. There won't be one after a stop,
+        # and it never sleeps with a timewarp of 0.
+        while self.sleep_task is None and not self.AD.stopping and self.AD.timewarp != 0:
             await self.AD.utility.sleep(1, timeout_ok=True)
         if self.sleep_task is not None:
             self.sleep_task.cancel()

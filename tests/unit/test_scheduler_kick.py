@@ -55,3 +55,9 @@ async def test_kick_after_stop_returns(sched: Scheduler):
     sched.AD.stopping = True
     sched.AD.stop_event.set()
     await asyncio.wait_for(sched.kick(), 0.5)
+
+
+async def test_kick_returns_when_the_scheduler_never_sleeps(sched: Scheduler):
+    sched.AD.timewarp = 0
+
+    await asyncio.wait_for(sched.kick(), 0.5)
