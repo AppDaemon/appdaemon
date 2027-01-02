@@ -748,9 +748,11 @@ class Scheduler:
             self.sleep_task = None
 
     async def kick(self):
-        while self.sleep_task is None:
-            await asyncio.sleep(1)
-        self.sleep_task.cancel()
+        # The scheduler loop may be busy or not started yet, so wait for its next sleep. There won't be one after a stop.
+        while self.sleep_task is None and not self.AD.stopping:
+            await self.AD.utility.sleep(1, timeout_ok=True)
+        if self.sleep_task is not None:
+            self.sleep_task.cancel()
 
     #
     # App API Calls
