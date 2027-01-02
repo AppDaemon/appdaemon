@@ -379,7 +379,7 @@ class HTTP:
 
     async def start_server(self) -> None:
         self.logger.debug("Starting webserver on %s:%s", self.host, self.port)
-        self.runner = web.AppRunner(self.app, access_log=self.access)
+        self.runner = web.AppRunner(self.app, access_log=self.access, logger=self.logger)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.host, int(self.port), ssl_context=self.context)
         try:
@@ -429,7 +429,6 @@ class HTTP:
                 else:
                     response = await self._list_dash(request)
 
-                self.logger.debug("hashed=%s", hashed)
                 # Set cookie to last for 1 year
                 response.set_cookie("adcreds", hashed.decode("utf-8"), max_age=31536000)
 

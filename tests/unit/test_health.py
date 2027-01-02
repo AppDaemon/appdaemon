@@ -72,8 +72,8 @@ def _make_ad(
     return ad
 
 
-def _make_http(ad: MagicMock, password: str | None = None) -> HTTP:
-    http_cfg = {"url": "http://127.0.0.1:5050"} | ({"password": password} if password else {})
+def _make_http(ad: MagicMock, password: str | None = None, **http_cfg) -> HTTP:
+    http_cfg |= {"url": "http://127.0.0.1:5050"} | ({"password": password} if password else {})
     ad_cfg = {"latitude": 0, "longitude": 0, "elevation": 0, "time_zone": "UTC", "config_dir": ".", "config_file": "appdaemon.yaml"}
     http = HTTP(ad, MainConfig.model_validate({"appdaemon": ad_cfg, "http": http_cfg}))
     http.work_factor = 4  # keeps the test cookies cheap
