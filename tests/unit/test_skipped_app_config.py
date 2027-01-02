@@ -19,7 +19,7 @@ GOOD_APP = "good:\n  module: good\n  class: Good\n"
         ("global_modules: my-secret\n", "global_modules", "Input should be a valid set"),
         ("sequence:\n  hall:\n    steps:\n      - my-secret\n", "sequence", "hall.steps.0: Invalid value"),
         ("sequence:\n  hall:\n    steps:\n      - lock/unlock: my-secret\n", "sequence", "a sequence step isn't valid"),
-        ("sequence:\n  hall:\n    steps:\n      - unlock:\n          code: my-secret\n", "sequence", "hall.steps.0.service_call: Invalid value"),
+        ("sequence:\n  hall:\n    steps:\n      - unlock:\n          code: my-secret\n", "sequence", "hall.steps.0.service_call: 'unlock' should be in the form 'domain/service'"),
     ],
 )
 def test_skipped_definition_is_logged_without_values(tmp_path: Path, caplog, config: str, name: str, reason: str):

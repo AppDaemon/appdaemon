@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit]
         ({"sequence": {"hall": "my-secret"}}, ["'sequence'", "hall: Input should be a valid dictionary"]),
         ({"sequence": {"hall": {"steps": [], "loop": "my-secret"}}}, ["'sequence'", "hall.loop: Input should be a valid boolean"]),
         ({"sequence": {"hall": {"steps": ["my-secret"]}}}, ["'sequence'", "hall.steps.0: Invalid value"]),
-        ({"sequence": {"hall": {"steps": [{"unlock": {"code": "my-secret"}}]}}}, ["'sequence'", "hall.steps.0.service_call: Invalid value"]),
+        ({"sequence": {"hall": {"steps": [{"unlock": {"code": "my-secret"}}]}}}, ["'sequence'", "hall.steps.0.service_call: 'unlock' should be in the form 'domain/service'"]),
         ({"sequence": {"hall": {"steps": [{"lock/unlock": "my-secret"}]}}}, ["'sequence'", "step definition for 'lock/unlock'"]),
         ({"lights": {"module": "lights", "code": "my-secret"}}, ["App config error in 'lights', missing field 'class'"]),
         ({"lights": {"module": "lights", "class": "Lights", "priority": "my-secret"}}, ["App config error in 'lights', priority: Input should be a valid number"]),
@@ -62,9 +62,9 @@ async def test_invalid_inline_sequence_is_logged_without_values(caplog):
     sequences = object.__new__(Sequences)
     sequences.logger = logging.getLogger("test.sequences")
 
-    await sequences.run_sequence("app", "default", [{"unlock": {"code": "my-secret"}}])
+    await sequences.run_sequence("app", "default", [{"lock.unlock": {"code": "my-secret"}}])
 
-    assert "steps.0.service_call: Invalid value" in caplog.text
+    assert "steps.0.service_call: 'lock.unlock' should be in the form 'domain/service'" in caplog.text
     assert "my-secret" not in caplog.text
 
 
