@@ -281,6 +281,7 @@ class HassPlugin(PluginBase):
             await self.notify_plugin_started(meta=meta, state=state)
         except AppDaemonException:
             # Reconnecting won't fix this, so don't keep the apps waiting
+            self.first_time = False
             self.ready_event.set()
             raise
         self.first_time = False

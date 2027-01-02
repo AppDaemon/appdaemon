@@ -235,6 +235,7 @@ async def test_apps_start_if_states_cannot_be_stored(start, monkeypatch: pytest.
     monkeypatch.setattr(State, "add_persistent_namespace", fail)
     async with start(FakeHomeAssistant(), persist_entities=True) as (ad, _):
         await apps_started(ad)
+        assert not ad.plugins.plugin_objs["default"]["object"].first_time
     assert len(startup_states(ad)) == 1
 
 
