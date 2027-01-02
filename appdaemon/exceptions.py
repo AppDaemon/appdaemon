@@ -121,13 +121,15 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
                                 logger.error(f"{indent}  {' ' * start}{'^' * (end - start)}")
             case SyntaxError():
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
-                logger.error(f"{indent}  {exc.text.rstrip()}")
+                # Some errors, like a null byte in the file, have no source line
+                if exc.text and exc.offset:
+                    logger.error(f"{indent}  {exc.text.rstrip()}")
 
-                if exc.end_offset == 0:
-                    error_len = len(exc.text) - exc.offset
-                else:
-                    error_len = exc.end_offset - exc.offset
-                logger.error(f"{indent}  {' ' * (exc.offset - 1)}{'^' * error_len}")
+                    if exc.end_offset in (None, 0, -1):
+                        error_len = len(exc.text) - exc.offset
+                    else:
+                        error_len = exc.end_offset - exc.offset
+                    logger.error(f"{indent}  {' ' * (exc.offset - 1)}{'^' * error_len}")
             case _:
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 if tb := traceback.extract_tb(exc.__traceback__):

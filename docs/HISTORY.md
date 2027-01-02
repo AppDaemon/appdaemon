@@ -14,6 +14,7 @@
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Fix typos in apps not being reported on Python 3.13 and newer #2770
+- Fix a null byte in one app file stopping all apps from starting #2772
 
 **Breaking Changes**
 
