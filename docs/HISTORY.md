@@ -16,8 +16,10 @@
 - Fix typos in apps not being reported on Python 3.13 and newer #2770
 - Fix a null byte in one app file stopping all apps from starting #2772
 - Fix failed event callbacks being logged as scheduled callbacks #2773
-- Log a warning when an app or sequence is skipped at startup because its config isn't valid #2776
+- Log a warning for each file with apps or sequences skipped at startup because their config isn't valid #2776
 - Errors for invalid apps and sequences no longer log their config, which can contain secrets #2787
+- An invalid `http` URL is no longer logged, because it can contain a password
+- Name the service when a sequence uses the wrong form, like `light.turn_off` instead of `light/turn_off`
 - Log which field is wrong when an app's config has a value of the wrong type #2794
 
 **Breaking Changes**
