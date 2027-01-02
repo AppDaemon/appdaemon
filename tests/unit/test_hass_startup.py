@@ -35,22 +35,22 @@ def test_hass_websocket_message_size_rejects_negative_values():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("is_ready", "expected"),
+    ("is_running", "expected"),
     [
-        (False, ["ready", "services", "started"]),
+        (False, ["running", "services", "started"]),
         (True, ["started"]),
     ],
 )
-async def test_services_refreshed_after_home_assistant_started(is_ready: bool, expected: list[str]):
+async def test_services_refreshed_after_home_assistant_started(is_running: bool, expected: list[str]):
     """Services are fetched again only if the plugin had to wait for Home Assistant to start."""
     calls = []
     plugin = MagicMock()
     plugin.first_time = True
-    plugin.is_ready = is_ready
-    plugin.config.enable_started_event = True
+    plugin.running_event.is_set.return_value = is_running
+    plugin.config.enable_started_event = False
     plugin.websocket_send_json = AsyncMock(return_value={"success": True, "ad_duration": 0})
     plugin.wait_for_conditions = AsyncMock()
-    plugin.ready_event.wait = AsyncMock(side_effect=lambda: calls.append("ready"))
+    plugin.running_event.wait = AsyncMock(side_effect=lambda: calls.append("running"))
     plugin.get_hass_services = AsyncMock(side_effect=lambda: calls.append("services"))
     plugin.get_hass_config = AsyncMock(return_value={})
     plugin.get_complete_state = AsyncMock(return_value={})
@@ -59,13 +59,15 @@ async def test_services_refreshed_after_home_assistant_started(is_ready: bool, e
     await HassPlugin.__post_auth__(plugin)
 
     assert calls == expected
+    # One more request, to see if it is running, only if that isn't known yet
+    assert plugin.get_hass_config.await_count == (1 if is_running else 2)
 
 
 @pytest.mark.asyncio
 async def test_none_complete_state_closes_websocket_without_starting_plugin():
     plugin = MagicMock()
     plugin.first_time = True
-    plugin.is_ready = True
+    plugin.running_event.is_set.return_value = True
     plugin.config.enable_started_event = True
     plugin.websocket_send_json = AsyncMock(return_value={"success": True, "ad_duration": 0})
     plugin.wait_for_conditions = AsyncMock()
@@ -77,6 +79,7 @@ async def test_none_complete_state_closes_websocket_without_starting_plugin():
     await HassPlugin.__post_auth__(plugin)
 
     plugin.notify_plugin_started.assert_not_awaited()
+    plugin.ready_event.set.assert_not_called()
     plugin.ws.close.assert_awaited_once()
 
 

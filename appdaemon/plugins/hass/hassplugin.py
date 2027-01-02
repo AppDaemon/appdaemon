@@ -19,6 +19,7 @@ from aiohttp import ClientResponseError, WebSocketError, WSMsgType
 from pydantic import BaseModel
 
 from appdaemon.appdaemon import AppDaemon
+from appdaemon.exceptions import AppDaemonException
 from appdaemon.models.config.plugin import HASSConfig, StartupConditions
 from appdaemon.plugin_management import PluginBase
 from appdaemon.types import TimeDeltaLike
@@ -86,6 +87,8 @@ class HassPlugin(PluginBase):
     _result_futures: dict[int, asyncio.Future]
     _silent_results: dict[int, bool]
     _request_context: dict[int, dict[str, Any]]
+    running_event: asyncio.Event
+    """Set while Home Assistant is running. ``ready_event`` is set later, once its states are loaded."""
     startup_conditions: list[StartupWaitCondition]
     maintenance_tasks: list[asyncio.Task]
     """List of tasks that run in the background as part of the plugin operation. These are tracked because they might
@@ -105,6 +108,7 @@ class HassPlugin(PluginBase):
         self._result_futures = {}
         self._silent_results = {}
         self._request_context = {}
+        self.running_event = asyncio.Event()
         self.startup_conditions = []
         self.maintenance_tasks = []
 
@@ -256,13 +260,13 @@ class HassPlugin(PluginBase):
         if conditions is not None:
             self.logger.info("All plugin startup conditions met")
 
-        if not self.config.enable_started_event and not self.is_ready:
+        if not self.config.enable_started_event and not self.running_event.is_set():
             # check the metadata to see if it's already running
-            await self.get_hass_config()  # this will set the ready event if it is
+            await self.get_hass_config()  # this will set the running event if it is
 
-        if not self.is_ready:
+        if not self.running_event.is_set():
             self.logger.info("Waiting for Home Assistant to start")
-            await self.ready_event.wait()
+            await self.running_event.wait()
             # Services registered while Home Assistant was starting are missing from the list fetched on connect
             await self.get_hass_services()
 
@@ -273,8 +277,14 @@ class HassPlugin(PluginBase):
             await self.ws.close()
             return
 
-        await self.notify_plugin_started(meta=meta, state=state)
+        try:
+            await self.notify_plugin_started(meta=meta, state=state)
+        except AppDaemonException:
+            # Reconnecting won't fix this, so don't keep the apps waiting
+            self.ready_event.set()
+            raise
         self.first_time = False
+        self.ready_event.set()
 
         self.logger.info(f"Completed initialization in {self.time_str()}")
 
@@ -328,7 +338,7 @@ class HassPlugin(PluginBase):
         match event:
             case {"event_type": "homeassistant_started"}:
                 self.logger.info(f"Home Assistant fully started after {time_str(self.start)}")
-                self.ready_event.set()
+                self.running_event.set()
             case {"event_type": "service_registered", "data": {"domain": domain, "service": service}}:
                 # https://data.home-assistant.io/docs/events/#service_registered
                 await self.check_register_service(domain, service, silent=True)
@@ -597,6 +607,7 @@ class HassPlugin(PluginBase):
                     if self.is_ready:
                         # Will only run the first time through the loop after a failure
                         await self.AD.plugins.notify_plugin_stopped(self.name, self.namespace)
+                    self.running_event.clear()
                     self.ready_event.clear()
                     await self.AD.utility.sleep(self.config.retry_secs.total_seconds(), timeout_ok=True)
 
@@ -672,7 +683,7 @@ class HassPlugin(PluginBase):
         match resp:
             case {"success": True, "result": meta}:
                 if meta.get("state") == "RUNNING":
-                    self.ready_event.set()
+                    self.running_event.set()
                 self.metadata = meta
                 return self.metadata
             case _:
