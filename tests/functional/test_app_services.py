@@ -294,8 +294,8 @@ async def test_config_services_preserve_references(
         edited_event = asyncio.get_running_loop().create_future()
         process_event = ad.events.process_event
 
-        async def record_event(namespace, event):
-            await process_event(namespace, event)
+        async def record_event(namespace, event, **kwargs):
+            await process_event(namespace, event, **kwargs)
             if event["event_type"] == "app_edited":
                 edited_event.set_result(event["data"])
 
@@ -511,8 +511,8 @@ async def test_manual_start_hook_can_wait_for_another_app_initialized(
         initialized = asyncio.Event()
         original_process_event = ad.events.process_event
 
-        async def watch_initialized(namespace, event):
-            await original_process_event(namespace, event)
+        async def watch_initialized(namespace, event, **kwargs):
+            await original_process_event(namespace, event, **kwargs)
             if (
                 namespace == "admin"
                 and event.get("event_type") == "app_initialized"
