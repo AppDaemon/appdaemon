@@ -144,9 +144,8 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
             case {"msg": str(msg), "type": str(type_), "loc": loc}:
                 match root:
                     case BadAppConfigFile():
-                        app_name, *_, field = loc
-                        if type_ == "missing" and field in ("module", "class"):
-                            logger.error(f"{indent}App config error in '{app_name}', missing field '{field}'")
+                        if type_ == "missing" and len(loc) > 1 and loc[-1] in ("module", "class"):
+                            logger.error(f"{indent}App config error in '{loc[0]}', missing field '{loc[-1]}'")
                         # There's a bunch of other types of validation errors that could come up here, but
                         # most of them are just confusing to the user, so we skip them.
                     case _:
@@ -369,7 +368,16 @@ class BadAppConfig(AppDaemonException):
     cfg: Any
 
     def __str__(self):
-        return f"The key/value pair of {self.app_name}={self.cfg} is not valid"
+        # The config can contain secrets, so only say where the problem is
+        res = f"The config for '{self.app_name}' is not valid"
+        if isinstance(self.__cause__, ValidationError):
+            for error in self.__cause__.errors():
+                # Messages with these in their context can contain the value
+                generic = error.get("ctx", {}).keys() & {"error", "tag", "discriminator"}
+                msg = "Invalid value" if generic else error["msg"]
+                loc = ".".join(map(str, error["loc"]))
+                res += f"\n{loc}: {msg}" if loc else f"\n{msg}"
+        return res
 
 
 @dataclass
@@ -630,13 +638,25 @@ class BadSequenceStepDefinition(AppDaemonException):
     step: Any
 
     def __str__(self):
-        return f"Bad sequence step definition: {self.step}"
+        # The arguments can contain secrets, so only include the names
+        names = ", ".join(f"'{key}'" for key in self.step) if isinstance(self.step, dict) else ""
+        res = "Bad sequence step definition"
+        if names:
+            res += f" for {names}"
+        return f"{res}: expected a service name with a dictionary of arguments"
 
 
 @dataclass
 class SequenceStepExecutionFail(AppDaemonException):
     n: int
     step: Any
+
+    def __str__(self):
+        # The arguments can contain secrets, so only include the service
+        res = f"Failed to execute sequence step {self.n}"
+        if service := getattr(self.step, "service", None):
+            res += f": {self.step.domain}/{service}"
+        return res
 
 
 @dataclass
