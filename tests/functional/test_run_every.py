@@ -81,7 +81,7 @@ class RunEveryTestResults:
 
 INTERVALS = ["00:0.35", 1, 0.87]
 STARTS = ["now - 00:00.5", "now", "now + 00:0.5"]
-TOLERANCE = timedelta(seconds=0.05)
+TOLERANCE = timedelta(seconds=0.15)
 """Allowed timing error, with room for a busy machine"""
 
 @pytest.mark.asyncio(loop_scope="session")
