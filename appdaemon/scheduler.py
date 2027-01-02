@@ -109,6 +109,8 @@ class Scheduler:
 
     def stop(self) -> None:
         """Stops the scheduler by cancelling the task for :py:meth:`~appdaemon.scheduler.Scheduler.loop`"""
+        if not hasattr(self, "loop_task"):
+            return  # AppDaemon stopped before the scheduler started
         self.loop_task.cancel()
         self.logger.debug("Scheduler loop task was cancelled")
 

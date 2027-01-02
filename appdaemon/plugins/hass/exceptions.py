@@ -16,15 +16,6 @@ class HAAuthenticationError(ade.AppDaemonException):
 
 
 @dataclass
-class HAEventsSubError(ade.AppDaemonException):
-    code: int
-    msg: str
-
-    def __str__(self) -> str:
-        return f"{self.code}: {self.msg}"
-
-
-@dataclass
 class HAFailedAuthentication(ade.AppDaemonException):
     pass
 

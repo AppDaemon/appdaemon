@@ -369,7 +369,12 @@ class PluginManagement:
         self.logger.debug("Stopping plugins")
         for plugin, cfg in self.plugin_objs.items():
             match cfg:
-                case {"object": PluginBase() as plugin, "active": True, "name": str() as name}:
+                case {"object": PluginBase() as plugin, "active": active, "name": str() as name}:
+                    # HASS can be connected again before it is active. Leave out a plugin that is down, because
+                    # stopping MQTT would block until its attempt to connect times out.
+                    if not active and not plugin.connect_event.is_set():
+                        continue
+
                     stop_func = getattr(plugin, "stop", None)
                     if not callable(stop_func):
                         if stop_func is not None:

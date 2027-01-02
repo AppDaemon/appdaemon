@@ -1136,6 +1136,9 @@ class AppManagement:
         match mode:
             case UpdateMode.INIT:
                 await self.AD.sched.active_event.wait()
+            case UpdateMode.PLUGIN_FAILED | UpdateMode.PLUGIN_RESTART if not self.AD.sched.active:
+                # Still waiting for the plugins, so there are no apps to stop, and it's too early to start any
+                return
 
         async with self.check_updates_lock:
             await self._process_filters()
