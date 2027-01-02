@@ -13,7 +13,7 @@
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
-- Fix creating an app in an existing config file, which failed and left the file empty #ISSUE
+- Fix creating an app in an existing config file, which failed and left the file empty #2801
 
 **Breaking Changes**
 
