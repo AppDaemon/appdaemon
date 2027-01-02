@@ -344,11 +344,14 @@ class EventCallbackFail(AppCallbackFail):
     event: str | None = None
 
     def __str__(self):
-        res = super().__str__(f"Scheduled callback failed for app '{self.app_name}'")
+        if self.event is None:
+            res = super().__str__(f"Event callback failed for app '{self.app_name}'")
+        else:
+            res = super().__str__(f"Event callback failed for '{self.event}' from '{self.app_name}'")
 
         if isinstance(self.__cause__, TypeError):
             res += f"\n{self.__cause__}"
-            res += "\nState callbacks should have the following signature:"
+            res += "\nEvent callbacks should have the following signature:"
             res += "\n  my_callback(self, event_name, data, **kwargs):"
             res += "\nSee https://appdaemon.readthedocs.io/en/latest/APPGUIDE.html#event-callbacks for more information"
         return res
