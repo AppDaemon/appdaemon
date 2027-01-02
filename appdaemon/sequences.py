@@ -126,7 +126,7 @@ class Sequences:
                     try:
                         cfg = Sequence(name=seq_eid, namespace=namespace, steps=sequence)
                     except ValidationError as e:
-                        reasons = "\n".join(map(ade.describe_validation_error, e.errors()))
+                        reasons = ade.describe_validation_errors(e, "\n")
                         self.logger.error(f"Error creating inline sequence:\n{reasons}")
                         return
         except Exception as e:

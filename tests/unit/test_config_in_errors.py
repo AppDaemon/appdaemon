@@ -1,13 +1,17 @@
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from appdaemon import exceptions as ade
-from appdaemon.models.config.app import AllAppConfig
+from appdaemon.app_management import AppManagement
+from appdaemon.models.config.app import AllAppConfig, AppConfig
+from appdaemon.models.config.http import HTTPConfig
 from appdaemon.models.config.sequence import Sequence
 from appdaemon.sequences import Sequences
 from appdaemon.utils.functools import warning_decorator
+from pydantic import ValidationError
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit]
 
@@ -85,4 +89,50 @@ async def test_warning_decorator_logs_validation_error_without_values(caplog):
     await validate(SimpleNamespace(logger=logger, error=logger))
 
     assert "Invalid Sequence\nloop: Input should be a valid boolean" in caplog.text
+    assert "my-secret" not in caplog.text
+
+
+def test_failed_app_update_is_logged_without_values(caplog):
+    config = AppConfig(name="lights", module="lights", **{"class": "Lights"})
+    manager = SimpleNamespace(app_config=SimpleNamespace(root={"lights": config}), logger=logging.getLogger("test.update"))
+
+    AppManagement.update_app(manager, "lights", priority="my-secret")
+
+    assert "Failed to update app 'lights': priority: Input should be a valid number" in caplog.text
+    assert "my-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings")
+async def test_failed_app_restore_is_logged_without_values(caplog):
+    config = AppConfig.model_construct(name="lights", module_name="lights", class_name="Lights", priority="my-secret")
+    manager = SimpleNamespace(
+        app_config=SimpleNamespace(root={"lights": config}),
+        logger=logging.getLogger("test.restore"),
+        objects={"lights": None},
+        start_app=AsyncMock(),
+        stop_app=AsyncMock(),
+    )
+
+    async with AppManagement.app_run_context(manager, "lights"):
+        pass
+
+    assert "Failed to restore app 'lights' to original state: priority: Input should be a valid number" in caplog.text
+    assert "my-secret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("http://bob:my-secret@host:port", "invalid port number"),
+        ("ftp://bob:my-secret@host", "URL scheme should be 'http' or 'https'"),
+    ],
+)
+def test_invalid_url_is_logged_without_password(tmp_path: Path, caplog, url: str, reason: str):
+    with pytest.raises(ValidationError) as exc_info:
+        HTTPConfig(url=url)
+    ade.user_exception_block(logging.getLogger("Error"), exc_info.value, tmp_path)
+
+    assert "Invalid URL for url" in caplog.text
+    assert reason in caplog.text
     assert "my-secret" not in caplog.text

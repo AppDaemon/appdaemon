@@ -102,7 +102,7 @@ def invalid_reason(name: str, cfg: Any) -> str:
     try:
         model.model_validate(cfg)
     except ValidationError as e:
-        return ", ".join(map(ade.describe_validation_error, e.errors()))
+        return ade.describe_validation_errors(e)
     except ade.BadSequenceStepDefinition:
         return "a sequence step isn't valid"
     except Exception as e:

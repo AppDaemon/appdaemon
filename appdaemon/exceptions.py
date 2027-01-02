@@ -154,6 +154,10 @@ def describe_validation_error(error: Mapping[str, Any]) -> str:
     return f"{loc}: {msg}" if loc else msg
 
 
+def describe_validation_errors(exc: ValidationError, separator: str = ", ") -> str:
+    return separator.join(map(describe_validation_error, exc.errors()))
+
+
 def validation_block(root: BaseException, exc: ValidationError, logger: Logger, indent: str = "    ") -> None:
     """Generate a user-friendly block of text for a ValidationError."""
     for error in exc.errors():
@@ -183,7 +187,8 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
                             case "value_error":
                                 logger.error(f"{indent}{msg}")
                             case "url_parsing" | "url_scheme":
-                                logger.error(f"{indent}Invalid URL for {field_name}: {input_}")
+                                # Leave out the URL because it can contain a password
+                                logger.error(f"{indent}Invalid URL for {field_name}: {msg}")
                             case _:
                                 logger.error(f"{indent}'{type_}' error from {loc}")
             case _:
@@ -395,8 +400,7 @@ class BadAppConfig(AppDaemonException):
         # The config can contain secrets, so only say where the problem is
         res = f"The config for '{self.app_name}' is not valid"
         if isinstance(self.__cause__, ValidationError):
-            for error in self.__cause__.errors():
-                res += f"\n{describe_validation_error(error)}"
+            res += "\n" + describe_validation_errors(self.__cause__, "\n")
         return res
 
 

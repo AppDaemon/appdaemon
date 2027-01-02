@@ -1913,7 +1913,7 @@ class AppManagement:
                 try:
                     self.app_config.root[app] = AppConfig.model_validate(updated)
                 except ValidationError as e:
-                    self.logger.warning("Failed to update app '%s': %s", app, e)
+                    self.logger.warning("Failed to update app '%s': %s", app, ade.describe_validation_errors(e))
             case None:
                 self.logger.warning("App '%s' not found in configuration", app)
 
@@ -1958,7 +1958,7 @@ class AppManagement:
                 self.app_config.root[app] = AppConfig.model_validate(original_config)
                 self.logger.debug("Restored app '%s' to original state", app)
             except ValidationError as e:
-                self.logger.warning("Failed to restore app '%s' to original state: %s", app, e)
+                self.logger.warning("Failed to restore app '%s' to original state: %s", app, ade.describe_validation_errors(e))
             if created_app_object:
                 self.objects.pop(app)
 
