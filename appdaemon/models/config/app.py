@@ -102,14 +102,7 @@ def invalid_reason(name: str, cfg: Any) -> str:
     try:
         model.model_validate(cfg)
     except ValidationError as e:
-        reasons = []
-        for error in e.errors():
-            # Messages with these in their context can contain the value, or only make sense to developers
-            generic = error.get("ctx", {}).keys() & {"error", "tag", "discriminator"}
-            msg = "Invalid value" if generic else error["msg"]
-            loc = ".".join(map(str, error["loc"]))
-            reasons.append(f"{loc} ({msg})" if loc else msg)
-        return ", ".join(reasons)
+        return ", ".join(map(ade.describe_validation_error, e.errors()))
     except ade.BadSequenceStepDefinition:
         return "a sequence step isn't valid"
     except Exception as e:
