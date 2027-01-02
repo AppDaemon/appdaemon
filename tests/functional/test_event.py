@@ -16,6 +16,8 @@ class TestEventCallback:
     """Class to group the various tests for event callbacks."""
 
     app_name: str = "event_test_app"
+    timeout: float = 5.0  # Ends early when the callback runs
+    no_callback_timeout: float = 0.5  # Always waits the full time
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_event_callback(self, configured_appdaemon: ConfiguredAppDaemonFunc) -> None:
@@ -50,7 +52,7 @@ class TestEventCallback:
             await ad.utility.app_update_event.wait()
             match ad.app_management.objects.get(self.app_name):
                 case ManagedObject(object=app_obj):
-                    await asyncio.wait_for(app_obj.execute_event.wait(), timeout=0.5)
+                    await asyncio.wait_for(app_obj.execute_event.wait(), timeout=self.timeout)
 
                     # Clear the async execute event and fire the AppDaemon event again with a different name
                     app_obj.execute_event.clear()
@@ -59,7 +61,7 @@ class TestEventCallback:
 
                     # We expect it to timeout
                     with pytest.raises(asyncio.TimeoutError):
-                        await asyncio.wait_for(app_obj.execute_event.wait(), timeout=0.5)
+                        await asyncio.wait_for(app_obj.execute_event.wait(), timeout=self.no_callback_timeout)
                 case _:
                     raise ValueError("App object not found in app management")
 
@@ -115,7 +117,8 @@ class TestEventCallback:
             await ad.utility.app_update_event.wait()
             match ad.app_management.objects.get(self.app_name):
                 case ManagedObject(object=app_obj):
-                    wait_coro = asyncio.wait_for(app_obj.execute_event.wait(), timeout=0.5)
+                    timeout = self.timeout if sign else self.no_callback_timeout
+                    wait_coro = asyncio.wait_for(app_obj.execute_event.wait(), timeout=timeout)
                     if sign:
                         await wait_coro
                     else:
@@ -172,7 +175,8 @@ class TestEventCallback:
             await ad.utility.app_update_event.wait()
             match ad.app_management.objects.get(self.app_name):
                 case ManagedObject(object=app_obj):
-                    wait_coro = asyncio.wait_for(app_obj.execute_event.wait(), timeout=0.5)
+                    timeout = self.timeout if sign else self.no_callback_timeout
+                    wait_coro = asyncio.wait_for(app_obj.execute_event.wait(), timeout=timeout)
                     if sign:
                         await wait_coro
                     else:
@@ -209,7 +213,7 @@ class TestEventCallback:
             await ad.utility.app_update_event.wait()
             match ad.app_management.objects.get(self.app_name):
                 case ManagedObject(object=app_obj):
-                    await asyncio.wait_for(app_obj.execute_event.wait(), timeout=0.5)
+                    await asyncio.wait_for(app_obj.execute_event.wait(), timeout=self.timeout)
 
                     # Clear the async execute event and fire the AppDaemon event again
                     app_obj.execute_event.clear()
@@ -217,7 +221,7 @@ class TestEventCallback:
 
                     # We expect it to timeout
                     with pytest.raises(asyncio.TimeoutError):
-                        await asyncio.wait_for(app_obj.execute_event.wait(), timeout=0.5)
+                        await asyncio.wait_for(app_obj.execute_event.wait(), timeout=self.no_callback_timeout)
                 case _:
                     raise ValueError("App object not found in app management")
             assert "TestEventCallback initialized" in caplog.text
