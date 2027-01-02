@@ -2,6 +2,7 @@ import asyncio
 import logging
 
 import pytest
+from appdaemon.adapi import ADAPI
 from appdaemon.appdaemon import AppDaemon
 
 from tests.conftest import ConfiguredAppDaemonFunc
@@ -193,3 +194,115 @@ async def test_state_change_while_another_app_stops(
 
         await asyncio.wait_for(called["other"].wait(), timeout=5)
         assert not called["stopping"].is_set()
+
+
+@pytest.fixture
+def constrained_app(monkeypatch: pytest.MonkeyPatch):
+    """Returns a function that makes ``first`` change the app and ``second`` always pass"""
+
+    def constrain(ad: AppDaemon, app_lifecycle: str) -> ADAPI:
+        async def first(self, value):
+            await change_app(ad, app_lifecycle)
+            return True
+
+        async def second(self, value):
+            return True
+
+        app = ad.app_management.objects[APP_NAME].object
+        # Set on the class so that they also apply to a reloaded app
+        monkeypatch.setattr(type(app), "first", first, raising=False)
+        monkeypatch.setattr(type(app), "second", second, raising=False)
+        monkeypatch.setattr(type(app), "constraints", property(lambda self: ["first", "second"], lambda self, value: None), raising=False)
+        return app
+
+    return constrain
+
+
+def timer_exists(ad: AppDaemon, handle: str) -> bool:
+    return ad.sched.timer_running(APP_NAME, handle) or ad.state.entity_exists("admin", f"scheduler_callback.{handle}")
+
+
+def get_errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("timer", ["run_in", "run_every", "duration"])
+@pytest.mark.parametrize("app_lifecycle", ["stopped", "removed", "reloaded"])
+async def test_app_changes_while_timer_constraints_are_checked(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    constrained_app,
+    timer: str,
+    app_lifecycle: str,
+) -> None:
+    """A timer is dropped if its app goes away during a constraint, without delaying another app's timer."""
+    app_cfg = {"module": "hello", "class": "HelloWorld"}
+    async with configured_appdaemon(app_cfgs={APP_NAME: app_cfg, "other": app_cfg}) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
+        app = constrained_app(ad, app_lifecycle)
+        calls = []
+        other_called = asyncio.Event()
+
+        async def callback(*args, **kwargs):
+            calls.append("called")
+
+        async def other_callback(**kwargs):
+            other_called.set()
+
+        constraints = {"first": 1, "second": 2}
+        caplog.clear()
+        match timer:
+            case "run_in":
+                handle = await app.run_in(callback, 0.2, **constraints)
+            case "run_every":
+                handle = await app.run_every(callback, "now+0.2", 60, **constraints)
+            case "duration":
+                listener = await app.listen_state(callback, "sensor.test", duration=0.2, namespace="default", **constraints)
+                data = {"entity_id": "sensor.test", "old_state": {"state": "off"}, "new_state": {"state": "on"}}
+                await ad.state.process_state_callbacks("default", {"event_type": "state_changed", "data": data})
+                handle = ad.callbacks.callbacks[APP_NAME][listener]["kwargs"]["__duration"]
+
+        # Due at the same time, so that it runs in the same pass of the scheduler
+        due = ad.sched.schedule[APP_NAME][handle]["timestamp"]
+        await ad.sched.insert_schedule("other", due, other_callback, False, None)
+
+        await asyncio.wait_for(other_called.wait(), timeout=5)
+        assert (await ad.sched.get_now() - due).total_seconds() < 0.7
+        assert not get_errors(caplog)
+        assert calls == []
+        assert not timer_exists(ad, handle)
+
+
+@pytest.mark.parametrize("timer", ["run_in", "run_every"])
+async def test_timer_due_while_app_is_removed(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    timer: str,
+) -> None:
+    """A timer is dropped if it comes due after its app is removed and before its schedule is."""
+    app_cfg = {"module": "hello", "class": "HelloWorld"}
+    async with configured_appdaemon(app_cfgs={APP_NAME: app_cfg}) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
+        app = ad.app_management.objects[APP_NAME].object
+        calls = []
+
+        async def callback(**kwargs):
+            calls.append("called")
+
+        caplog.clear()
+        if timer == "run_in":
+            handle = await app.run_in(callback, 0.2)
+        else:
+            handle = await app.run_every(callback, "now+0.2", 60)
+
+        # Removing the app has to wait for this lock before it can clear the schedule
+        async with ad.callbacks.callbacks_lock:
+            stopping = asyncio.create_task(ad.app_management.stop_app(APP_NAME, delete=True))
+            async with asyncio.timeout(5):
+                while timer_exists(ad, handle):
+                    await asyncio.sleep(0.05)
+            assert APP_NAME not in ad.app_management.objects
+            assert not stopping.done()
+        await stopping
+
+        assert not get_errors(caplog)
+        assert calls == []
+        assert not timer_exists(ad, handle)
