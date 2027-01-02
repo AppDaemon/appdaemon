@@ -404,6 +404,26 @@ async def test_create_keeps_existing_config(
 @pytest.mark.ci
 @pytest.mark.functional
 @pytest.mark.asyncio(loop_scope="session")
+async def test_changes_at_the_same_time_are_all_kept(configured_appdaemon: ConfiguredAppDaemonFunc, tmp_path: Path) -> None:
+    config = tmp_path / "apps.yaml"
+    app = {"module": "hello", "class": "HelloWorld"}
+    app_cfgs = {name: {**app, "config_path": config} for name in ("edited", "removed")}
+    async with configured_appdaemon(app_cfgs=app_cfgs) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        config.write_text(yaml.dump({"edited": app, "removed": app, "kept": app}))
+        apps = ad.app_management
+        created = [f"created_{i}" for i in range(5)]
+        await asyncio.gather(
+            apps.edit_app("edited", room="kitchen"),
+            apps.remove_app("removed"),
+            *(apps.create_app(name, **app, app_dir=str(tmp_path), app_file=config.name) for name in created),
+        )
+        assert read_config_file(config) == {"edited": {**app, "room": "kitchen"}, "kept": app} | dict.fromkeys(created, app)
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
 async def test_create_does_not_replace_invalid_config(
     configured_appdaemon: ConfiguredAppDaemonFunc,
     tmp_path: Path,
