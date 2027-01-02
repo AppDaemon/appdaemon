@@ -270,19 +270,19 @@ async def test_empty_sequence_key(start, tmp_path: Path, caplog: pytest.LogCaptu
 
 
 @pytest.mark.parametrize("hot_reload", [True, False])
-async def test_hot_reload(start, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hot_reload: bool) -> None:
+async def test_hot_reload(start, tmp_path: Path, hot_reload: bool) -> None:
     def write(sleep: int) -> None:
         hall = {"steps": [{"sleep": sleep}], "hot_reload": hot_reload}
         (tmp_path / "hall.yaml").write_text(yaml.safe_dump({"sequence": {"hall": hall}}))
 
     write(60)
-    (tmp_path / "hello.py").write_text("from appdaemon.adapi import ADAPI\n\n\nclass Hello(ADAPI):\n    def initialize(self):\n        pass\n")
-    (tmp_path / "hello.yaml").write_text("hello:\n  module: hello\n  class: Hello\n")
+    (tmp_path / "hot_reload_app.py").write_text("from appdaemon.adapi import ADAPI\n\n\nclass HotReload(ADAPI):\n    def initialize(self):\n        pass\n")
+    (tmp_path / "hot_reload_app.yaml").write_text("hot_reload_app:\n  module: hot_reload_app\n  class: HotReload\n")
     async with start() as files:
         async with files.change():
             pass
-        app = files.ad.app_management.objects["hello"]
-        await files.ad.sequences.run_sequence("hello", "default", "hall")
+        app = files.ad.app_management.objects["hot_reload_app"]
+        await files.ad.sequences.run_sequence("hot_reload_app", "default", "hall")
         async with files.change():
             write(30)
-        assert (files.ad.app_management.objects["hello"] is not app) == hot_reload
+        assert (files.ad.app_management.objects["hot_reload_app"] is not app) == hot_reload
