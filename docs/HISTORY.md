@@ -18,6 +18,7 @@
 - Fix failed event callbacks being logged as scheduled callbacks #2773
 - Log a warning when an app or sequence is skipped at startup because its config isn't valid #2776
 - Errors for invalid apps and sequences no longer log their config, which can contain secrets #2787
+- Log which field is wrong when an app's config has a value of the wrong type #2794
 
 **Breaking Changes**
 

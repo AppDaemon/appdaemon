@@ -10,7 +10,7 @@ import logging
 import sys
 import traceback
 from abc import ABC
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -143,6 +143,15 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
     logger.error("=" * width)
 
 
+def describe_validation_error(error: Mapping[str, Any]) -> str:
+    """Say where a validation error is and what's wrong, without the value because it can be a secret."""
+    # Messages with these in their context can contain the value
+    generic = error.get("ctx", {}).keys() & {"error", "tag", "discriminator"}
+    msg = "Invalid value" if generic else error["msg"]
+    loc = ".".join(map(str, error["loc"]))
+    return f"{loc}: {msg}" if loc else msg
+
+
 def validation_block(root: BaseException, exc: ValidationError, logger: Logger, indent: str = "    ") -> None:
     """Generate a user-friendly block of text for a ValidationError."""
     for error in exc.errors():
@@ -150,10 +159,14 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
             case {"msg": str(msg), "type": str(type_), "loc": loc}:
                 match root:
                     case BadAppConfigFile():
-                        if type_ == "missing" and len(loc) > 1 and loc[-1] in ("module", "class"):
-                            logger.error(f"{indent}App config error in '{loc[0]}', missing field '{loc[-1]}'")
-                        # There's a bunch of other types of validation errors that could come up here, but
-                        # most of them are just confusing to the user, so we skip them.
+                        match loc:
+                            case (app_name, *_, "module" | "class" as field) if type_ == "missing":
+                                logger.error(f"{indent}App config error in '{app_name}', missing field '{field}'")
+                            case (app_name, str(branch), _, *field) if branch.startswith("tagged-union"):
+                                reason = describe_validation_error({**error, "loc": field})
+                                logger.error(f"{indent}App config error in '{app_name}', {reason}")
+                        # The other errors come from trying the config as a sequence or global_modules, which would
+                        # only confuse the user, so we skip them.
                     case _:
                         # This is an error with appdaemon config, not app config
                         field_name = '.'.join(map(str, loc))
@@ -381,11 +394,7 @@ class BadAppConfig(AppDaemonException):
         res = f"The config for '{self.app_name}' is not valid"
         if isinstance(self.__cause__, ValidationError):
             for error in self.__cause__.errors():
-                # Messages with these in their context can contain the value
-                generic = error.get("ctx", {}).keys() & {"error", "tag", "discriminator"}
-                msg = "Invalid value" if generic else error["msg"]
-                loc = ".".join(map(str, error["loc"]))
-                res += f"\n{loc}: {msg}" if loc else f"\n{msg}"
+                res += f"\n{describe_validation_error(error)}"
         return res
 
 

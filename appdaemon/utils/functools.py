@@ -239,7 +239,8 @@ def warning_decorator(
             except ade.AppDaemonException as e:
                 raise e
             except ValidationError as e:
-                log_error_block(error_logger, header=error_text, exception_text=str(e))
+                reasons = "\n".join(map(ade.describe_validation_error, e.errors()))
+                log_error_block(error_logger, header=error_text, exception_text=f"Invalid {e.title}\n{reasons}")
             except Exception as e:
                 log_error_block(
                     error_logger,
