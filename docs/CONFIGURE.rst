@@ -487,7 +487,7 @@ tracing
 =======
 
 AppDaemon can send `OpenTelemetry <https://opentelemetry.io>`__ traces, which show what an event triggered and where the time went.
-This is experimental and off by default. To use it, install the extra packages:
+This is off by default. To use it, install the extra packages:
 
 .. code:: bash
 
