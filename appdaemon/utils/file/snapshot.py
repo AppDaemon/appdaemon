@@ -31,7 +31,10 @@ def sources_changed(sources: dict[Path, bytes]) -> bool:
 
 @contextmanager
 def capture_sources(initial_sources: Mapping[Path, bytes] | None = None) -> Iterator[dict[Path, bytes]]:
-    sources = {Path(path).resolve(): data for path, data in (initial_sources or {}).items()}
+    parent = _sources.get()
+    sources = parent if initial_sources is None and parent is not None else {
+        Path(path).resolve(): data for path, data in (initial_sources or {}).items()
+    }
     token = _sources.set(sources)
     try:
         yield sources

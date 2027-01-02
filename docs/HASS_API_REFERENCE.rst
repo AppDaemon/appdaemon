@@ -517,8 +517,8 @@ Turning up the logging level to ``DEBUG`` to inspect the raw JSON being sent ove
 Error Handling
 ^^^^^^^^^^^^^^
 
-Python got a :py:ref:`match/case structure in v3.10 <match>`, which has some very convenient patterns for handling the
-results returned by service calls. See :py:ref:`this tutorial <tut-match>` for more information about the different ways
+Python got a `match/case structure in v3.10 <https://docs.python.org/3/reference/compound_stmts.html#the-match-statement>`_, which has some very convenient patterns for handling the
+results returned by service calls. See `this tutorial <https://docs.python.org/3/tutorial/controlflow.html#match-statements>`_ for more information about the different ways
 to use it. For example, this service call will fail because it has ``bogus_arg=42``, which isn't allowed by the
 ``light/turn_on`` service in Home Assistant.
 

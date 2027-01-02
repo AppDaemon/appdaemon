@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .appdaemon import AppDaemon
 from .authorization import AuthenticationRequired, AuthorizationDenied
 from .health import overall_status, readiness_checks
-from .models.config.yaml import MainConfig
+from .models.config.yaml import MainConfig, process_restart_sections
 from .runtime import RuntimeShutdownError, ShutdownResult
 from .runtime_journal import ReloadRecord, ReloadStage, ReloadStatus, RuntimeOperationJournal
 from .utils.file.snapshot import sources_changed
@@ -323,7 +323,7 @@ class RuntimeSupervisor:
         self._persist(operation)
         try:
             configuration = self.prepare()
-            if configuration.model.logs != self.initial.model.logs or configuration.model.appdaemon.uvloop != self.initial.model.appdaemon.uvloop:
+            if process_restart_sections(self.initial.model, configuration.model):
                 raise ValueError("Process-owned logging or event-loop configuration cannot change in-process")
         except Exception as error:
             self.logger.error("Runtime reload preflight rejected (%s)", type(error).__name__)

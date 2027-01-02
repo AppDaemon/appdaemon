@@ -307,6 +307,11 @@ manifest has no web section, executable routes must use
 ``/extensions/<extension-id>/``. Dynamic aiohttp path parameters are not accepted
 for executable extension endpoints. A web namespace cannot overlap reserved
 AppDaemon routes or another extension's web namespace.
+``/docs`` and all paths below it are reserved for Core's bundled documentation.
+Extensions previously using this namespace must move their manifest web path
+and executable routes to another namespace, such as ``/extensions/<extension-id>``.
+The conflicting extension is rejected with a diagnostic; unrelated extensions
+and AppDaemon continue starting.
 
 Lifecycle activation and shutdown have bounded waits. A failed initialization or
 startup call is stopped and cleaned up, registered tasks are cancelled, and

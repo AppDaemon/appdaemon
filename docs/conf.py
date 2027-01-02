@@ -24,15 +24,9 @@ release = __version__
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
 
-extensions = [
-    "sphinx_copybutton",
-    "sphinx.ext.autodoc",
-    "sphinx.ext.napoleon",
-    "sphinx.ext.intersphinx",
-    "myst_parser"
-]
+extensions = ["sphinx_copybutton", "sphinx.ext.autodoc", "sphinx.ext.napoleon", "sphinx.ext.intersphinx", "myst_parser"]
 
-copybutton_exclude = '.linenos, .gp'
+copybutton_exclude = ".linenos, .gp"
 
 # -- MyST configuration ------------------------------------------------------
 myst_enable_extensions = [
@@ -51,4 +45,7 @@ html_static_path = ["css"]
 # -- Intersphinx configuration -----------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/extensions/intersphinx.html
 
-intersphinx_mapping = {"python": ("https://docs.python.org/3", None)}
+intersphinx_mapping = {} if os.environ.get("APPDAEMON_OFFLINE_DOCS") == "1" else {"python": ("https://docs.python.org/3", None)}
+
+if os.environ.get("APPDAEMON_OFFLINE_DOCS") == "1":
+    html_copy_source = False

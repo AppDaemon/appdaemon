@@ -792,7 +792,7 @@ names can be managed by using ``__init__.py`` files.
     ... # more apps down here
 
 In this example `foo.py` can import from both `utils.py` modules like this, which uses
-:py:ref:`package relative imports <relativeimports>` to reference the `utils.py` next to it as distinct from the one in
+`package relative imports <https://docs.python.org/3/reference/import.html#package-relative-imports>`_ to reference the `utils.py` next to it as distinct from the one in
 the `common` directory
 
 .. code-block:: python

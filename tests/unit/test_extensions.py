@@ -1428,6 +1428,70 @@ def test_overlapping_extension_namespaces_are_rejected(tmp_path):
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("namespace", ["/docs", "/docs/example"])
+async def test_reserved_documentation_namespace_does_not_stop_core(tmp_path, monkeypatch, caplog, namespace):
+    from appdaemon.auth import AuthManager
+    from appdaemon.documentation import setup_documentation_routes
+    from appdaemon.extensions import ExtensionManifest, WebManifest
+    from appdaemon.models.config import MainConfig
+
+    ad = fake_ad(tmp_path)
+    ad.loop = asyncio.get_running_loop()
+    ad.stopping = False
+    ad.logging.get_access = lambda: logging.getLogger("access")
+    ad.auth = AuthManager(ad)
+    docs = tmp_path / "bundled_docs"
+    docs.mkdir()
+    (docs / "index.html").write_text("<html>core docs</html>")
+    (docs / "DOCUMENTATION_VERSION").write_text("5.0.0")
+    monkeypatch.setattr("appdaemon.http.setup_documentation_routes", lambda app, _: setup_documentation_routes(app, docs))
+    config = MainConfig.model_validate(
+        {
+            "appdaemon": {
+                "latitude": 0,
+                "longitude": 0,
+                "elevation": 0,
+                "time_zone": "UTC",
+                "config_dir": str(tmp_path),
+                "config_file": "appdaemon.yaml",
+            },
+            "http": {"url": "http://127.0.0.1:5050"},
+            "api": {},
+        }
+    )
+    ad.http = HTTP(ad, config)
+    assets = tmp_path / "extension"
+    (assets / "dist").mkdir(parents=True)
+    (assets / "dist" / "index.html").write_text("extension")
+
+    class Extension:
+        pass
+
+    entry = type("Entry", (), {"load": lambda self: Extension()})()
+    conflict = ExtensionRecord(
+        id="bad",
+        name="Bad",
+        version="1",
+        status="discovered",
+        entry_point=entry,
+        package_root=assets,
+        manifest=ExtensionManifest(id="bad", manifest_version=1, web=WebManifest(path=namespace, directory="dist")),
+    )
+    healthy = ExtensionRecord(id="good", name="Good", version="1", status="discovered", entry_point=entry)
+    manager = make_manager(ad, [])
+    manager.records = {"bad": conflict, "good": healthy}
+    await manager.activate_all()
+    assert conflict.status == "failed"
+    assert healthy.status == "active"
+    assert "reserved AppDaemon namespace" in conflict.error
+    assert "change the extension web path" in caplog.text
+    async with TestClient(TestServer(ad.http.app)) as client:
+        assert (await client.get("/docs/index.html")).status == 200
+        assert (await client.get("/api/appdaemon")).status == 200
+    await manager.stop()
+
+
 def test_persistent_data_directory_is_not_created(tmp_path):
     ad = fake_ad(tmp_path)
     ad.loop = __import__("asyncio").new_event_loop()

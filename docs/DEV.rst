@@ -214,13 +214,49 @@ Assistance with the docs is always welcome, whether its fixing typos and incorre
 
 This will start a local web server (http://localhost:9999) that will host the documentation. If any of the files change, the server will automatically regenerate the documentation its hosting, which takes a moment, but this feature is still very useful. When you finish your edits, you can stop the server via ``Ctrl-C``.
 
+Distribution documentation
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``uv build`` uses the in-tree PEP 517 adapter in ``build_backend.py`` and
+``uv_build`` to generate offline Sphinx HTML into the wheel. The sdist contains
+the source documents and the small set of test sources referenced by autodoc;
+building a wheel from that sdist regenerates the same versioned HTML. Update
+``docs/sources.txt`` when adding or removing tracked documentation inputs.
+Unexpected or missing inputs fail the build. Sphinx, its extensions and autodoc
+dependencies are isolated build requirements, not runtime requirements.
+Intersphinx fetching is disabled for distribution builds; external hyperlinks
+remain optional. For repeatable releases, export the locked runtime and
+documentation-build dependencies as frontend build constraints and set a fixed
+``SOURCE_DATE_EPOCH``. The constraints include the pinned ``uv_build`` backend
+and apply to the isolated build environment, not the installed application.
+Bundled third-party asset notices are available at ``/docs/_licenses/NOTICES.txt``;
+the build includes the original notices from its resolved asset packages.
+
+.. code-block:: console
+
+   $ mkdir -p build
+   $ uv export --locked --no-default-groups --group doc-build --no-emit-project \
+       --no-hashes --no-annotate --no-header --output-file build/doc-build-constraints.txt
+   $ SOURCE_DATE_EPOCH=0 uv build --build-constraints build/doc-build-constraints.txt
+   $ uv run --group test pytest tests/packaging/test_documentation_build.py
+
+Use ``uv build --offline`` with the same constraints when all locked build
+dependencies are already cached. Otherwise uv must first obtain those packages.
+Repeatability assumes the same source, uv and Python versions, platform, build
+dependencies and epoch. Other PEP 517 frontends must apply equivalent
+constraints; an unconstrained build can resolve different dependency versions.
+
+An editable install does not generate documentation; build and install a wheel
+to test the bundled ``/docs/`` route.
+
 Dependencies
 ^^^^^^^^^^^^
 The ``pyproject.toml`` file defines the dependencies according to the `PEP 631 <https://peps.python.org/pep-0631/>`_ convention, and the dependencies are tracked using a `lockfile <https://docs.astral.sh/uv/concepts/projects/layout/#the-lockfile>`_, which is managed by uv. In general, only the minimum versions are specified in ``pyproject.toml``, but uv resolves everything to the latest compatible versions and stores the exact versions in the lockfile. This **pins** all the exact versions of all the dependencies, both direct and indirect.
 
 .. literalinclude:: ../pyproject.toml
    :language: toml
-   :lines: 12-32
+   :start-at: [project]
+   :end-before: [project.urls]
    :caption: Project dependencies from pyproject.toml
 
 Testing

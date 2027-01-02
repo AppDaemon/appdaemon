@@ -682,6 +682,13 @@ class ManagedRequestHandler(RequestHandler):
                 not legacy_attempt and identity["is_administrator"] and supervisor is not None
                 and supervisor.journal is not None and not supervisor.journal_error and self.AD is supervisor.active
             )
+            requested_features = data.get("features", [])
+            self._configuration_negotiated = (
+                not legacy_attempt and identity["is_administrator"]
+                and self.AD.configuration_management is not None
+                and isinstance(requested_features, list)
+                and "config_management_v1" in requested_features
+            )
             return {
                 "version": utils.__version__,
                 "stream_version": STREAM_PROTOCOL_VERSION,
@@ -699,7 +706,8 @@ class ManagedRequestHandler(RequestHandler):
                 ] + ([] if legacy_attempt else [
                     "admin_extensions_inspection_v1",
                     "admin_extension_enablement_v1",
-                ]) + (["admin_runtime_reload_v1"] if self._runtime_reload_negotiated else []),
+                ]) + (["admin_runtime_reload_v1"] if self._runtime_reload_negotiated else [])
+                + (["config_management_v1"] if self._configuration_negotiated else []),
                 **({"runtime": supervisor.metadata()} if self._runtime_reload_negotiated else {}),
                 "auth": identity,
             }

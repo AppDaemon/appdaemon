@@ -14,7 +14,8 @@ isolated server and database in a temporary directory, invokes the installed
 
   .. literalinclude:: ../pyproject.toml
     :language: toml
-    :lines: 88-96
+    :start-at: [tool.pytest.ini_options]
+    :end-before: [tool.codespell]
     :caption: Pytest configuration options
 
 - Pytest-asyncio manages creating the event loop, which is normally handled by :py:class:`~appdaemon.__main__.ADMain`.

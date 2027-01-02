@@ -11,6 +11,7 @@ from logging.handlers import RotatingFileHandler
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .appdaemon import AppDaemon
+from .models.config.log import RUNTIME_FILTER_TIMEOUT
 from .utils.functools import _sanitize_kwargs
 from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import Singleton, callback_kwargs_metadata
@@ -322,7 +323,7 @@ class Logging(metaclass=Singleton):
         default_format = "{asctime} {levelname} {appname}: {message}"
         default_date_format = "%Y-%m-%d %H:%M:%S.%f"
         default_filter_threshold = 1
-        default_filter_timeout = 0.1
+        default_filter_timeout = RUNTIME_FILTER_TIMEOUT
         default_filter_repeat_delay = 5
         self.log_level = log_level
 

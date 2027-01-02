@@ -2,10 +2,10 @@ import asyncio
 import json
 import os
 import re
-import ssl
 import time
 import traceback
 import uuid
+from pathlib import Path
 from socket import gaierror
 from typing import TYPE_CHECKING, Any, Callable, Optional
 from urllib.parse import urlparse
@@ -34,6 +34,7 @@ from .authorization import (
 from . import health
 from .admin import Admin
 from .dashboard import Dashboard
+from .documentation import setup_documentation_routes
 from .models.config import MainConfig
 from .runtime import RuntimeExecutor
 from .stream.adstream import ADStream
@@ -99,16 +100,15 @@ def securedata(myfunc):
     async def wrapper(*args):
         self = args[0]
         request = args[1]
-        public_endpoint = (
-            myfunc.__name__ == "call_app_endpoint"
-            and request.get(MANAGED_AUTH_KEY, False) is True
-            and self._is_public_app_handler(request.match_info.get("endpoint"), route=False)
-        )
+        public_endpoint = myfunc.__name__ == "call_app_endpoint" and request.get(MANAGED_AUTH_KEY, False) is True and self._is_public_app_handler(request.match_info.get("endpoint"), route=False)
         if public_endpoint or await self.is_authorized(request):
             try:
                 if not public_endpoint:
                     await _authorize_request(
-                        self, request, HTTP_POLICIES.get(myfunc.__name__, ADMINISTRATOR), f"http.{myfunc.__name__}",
+                        self,
+                        request,
+                        HTTP_POLICIES.get(myfunc.__name__, ADMINISTRATOR),
+                        f"http.{myfunc.__name__}",
                         legacy_allowed=True,
                     )
                 return await myfunc(*args)
@@ -157,10 +157,7 @@ def route_secure(myfunc):
         self = args[0]
         request = args[1]
         context = request.get(AUTH_CONTEXT_KEY)
-        if (
-            request.get(MANAGED_AUTH_KEY, False) is True
-            and self._is_public_app_handler(request.match_info.get("route"), route=True)
-        ):
+        if request.get(MANAGED_AUTH_KEY, False) is True and self._is_public_app_handler(request.match_info.get("route"), route=True):
             return await myfunc(*args)
         if not isinstance(context, AuthContext) and request.get(MANAGED_AUTH_KEY, False) is not True:
             context = await self.AD.auth.authenticate_legacy_route(
@@ -278,7 +275,7 @@ class HTTP:
                 self.managed_auth = ManagedHTTPAuth(
                     self.AD.auth,
                     allow_legacy_password=main_cfg.auth.allow_legacy_password,
-                    public_static_paths=frozenset({"/javascript", "/fonts", "/webfonts", "/images", "/css"}),
+                    public_static_paths=frozenset({"/javascript", "/fonts", "/webfonts", "/images", "/css", "/docs"}),
                     trusted_proxies=main_cfg.http.trusted_proxies if main_cfg.http else [],
                 )
                 self.app = web.Application(middlewares=[self.managed_auth.middleware])
@@ -301,7 +298,10 @@ class HTTP:
 
                 assert main_cfg.http is not None
                 self.stream = ManagedADStream(
-                    self.AD, self.app, self.transport, allow_legacy_password=main_cfg.auth.allow_legacy_password,
+                    self.AD,
+                    self.app,
+                    self.transport,
+                    allow_legacy_password=main_cfg.auth.allow_legacy_password,
                     max_connections=main_cfg.http.managed_stream_max_connections,
                     handshake_timeout=main_cfg.http.managed_stream_handshake_timeout,
                     max_outbound_bytes=main_cfg.http.managed_stream_max_outbound_bytes,
@@ -310,11 +310,8 @@ class HTTP:
                 self.stream = ADStream(self.AD, self.app, self.transport)
             self.executor = RuntimeExecutor(5, lambda: self.AD.require_runtime_work(cleanup=self.AD.in_shutdown_cleanup))
 
-            if self.ssl_certificate is not None and self.ssl_key is not None:
-                self.context = ssl.SSLContext(ssl.PROTOCOL_SSLv23)
-                self.context.load_cert_chain(self.ssl_certificate, self.ssl_key)
-            else:
-                self.context = None
+            assert main_cfg.http is not None
+            self.context = main_cfg.http.create_ssl_context()
 
             self.setup_http_routes()
 
@@ -611,14 +608,7 @@ class HTTP:
         # Dashboard name and skin are used to build filesystem paths, so reject
         # any value containing path separators or parent references (CWE-22).
         for value in (name, skin):
-            if (
-                not value
-                or "/" in value
-                or "\\" in value
-                or ".." in value
-                or os.path.splitdrive(value)[0]
-                or (os.altsep is not None and os.altsep in value)
-            ):
+            if not value or "/" in value or "\\" in value or ".." in value or os.path.splitdrive(value)[0] or (os.altsep is not None and os.altsep in value):
                 return self.get_response(request, 400, "Invalid dashboard request")
 
         response = await run_in_executor(self, self.dashboard_obj.get_dashboard, name, skin, recompile)
@@ -681,6 +671,7 @@ class HTTP:
             self.logger.debug("get_state() called, ns=%s, entity=%s", namespace, entity_id)
             from appdaemon.stream.app_inspection import safe_legacy_app_identities
             from appdaemon.stream.state_security import external_state
+
             identities = await safe_legacy_app_identities(self.AD) if namespace == "admin" else {}
             state = external_state(self.AD.state.get_entity(namespace, entity_id), namespace, entity_id, identities)
 
@@ -705,6 +696,7 @@ class HTTP:
             self.logger.debug("get_namespace() called, ns=%s", namespace)
             from appdaemon.stream.app_inspection import safe_legacy_app_identities
             from appdaemon.stream.state_security import external_state
+
             identities = await safe_legacy_app_identities(self.AD) if namespace == "admin" else {}
             state = external_state(self.AD.state.get_entity(namespace), namespace, identities=identities)
 
@@ -785,6 +777,7 @@ class HTTP:
             self.logger.debug("get_state() called")
             from appdaemon.stream.app_inspection import safe_legacy_app_identities
             from appdaemon.stream.state_security import external_state
+
             state = external_state(self.AD.state.get_entity(), identities=await safe_legacy_app_identities(self.AD))
 
             if state is None:
@@ -861,13 +854,15 @@ class HTTP:
             context = request.get(AUTH_CONTEXT_KEY)
             if context is not None and not context.method.startswith("legacy."):
                 res = await self.AD.services.call_service_external(
-                    context, namespace, domain, service, args,
+                    context,
+                    namespace,
+                    domain,
+                    service,
+                    args,
                     source=request_security(request).client if request.get(MANAGED_AUTH_KEY, False) is True else request.remote,
                 )
             else:
-                res = await self.AD.services.call_service(
-                    namespace=namespace, domain=domain, service=service, data=args
-                )
+                res = await self.AD.services.call_service(namespace=namespace, domain=domain, service=service, data=args)
             return web.json_response({"response": res}, status=200, dumps=convert_json)
 
         except (AuthenticationRequired, AuthorizationDenied, SQLAlchemyError):
@@ -952,6 +947,7 @@ class HTTP:
 
     def setup_http_routes(self):
         # Registered before any catch-all like the dashboards' /{name}: aiohttp < 3.10 matches in registration order
+        setup_documentation_routes(self.app, Path(self.install_dir) / "_docs")
         self.app.router.add_get("/livez", self.livez)
         self.app.router.add_get("/readyz", self.readyz)
         self.app.router.add_get("/favicon.ico", self.not_found)
@@ -1001,6 +997,9 @@ class HTTP:
 
         # Setup user defined static paths
         for name, static_dir in self.static_dirs.items():
+            if name == "docs" or name.startswith("docs/"):
+                self.logger.warning("The /docs static path is reserved for bundled documentation")
+                continue
             if not os.path.isdir(static_dir):  # check if the folder exists
                 self.logger.warning("The Web directory %s doesn't exist. So static route not set up", static_dir)
 
@@ -1057,10 +1056,13 @@ class HTTP:
         if await self.is_authorized(request):
             try:
                 await authorize(
-                    self.AD.auth, request.get(AUTH_CONTEXT_KEY), ADMINISTRATOR,
+                    self.AD.auth,
+                    request.get(AUTH_CONTEXT_KEY),
+                    ADMINISTRATOR,
                     operation="http.health_details",
                     source=request_security(request).client if request.get(MANAGED_AUTH_KEY, False) is True else request.remote,
-                    audit=False, legacy_allowed=True,
+                    audit=False,
+                    legacy_allowed=True,
                 )
             except (AuthenticationRequired, AuthorizationDenied):
                 pass
@@ -1181,11 +1183,7 @@ class HTTP:
         return handle
 
     async def deregister_endpoint(self, handle: str, name: str, objectid: str | None = None) -> None:
-        if (
-            name in self.app_endpoints
-            and handle in self.app_endpoints[name]
-            and (objectid is None or self.app_endpoints[name][handle].get("objectid") == objectid)
-        ):
+        if name in self.app_endpoints and handle in self.app_endpoints[name] and (objectid is None or self.app_endpoints[name][handle].get("objectid") == objectid):
             del self.app_endpoints[name][handle]
 
     async def dispatch_app_endpoint(self, endpoint, request):
@@ -1222,10 +1220,7 @@ class HTTP:
 
             if self.app_endpoints.get(name, {}).get(handle) is not endpoint_record or endpoint_record.get("external_policy", ADMINISTRATOR) != policy:
                 raise AuthorizationDenied
-            if (
-                endpoint_record.get("objectid") is not None
-                and self.AD.app_management.get_app_instance(name, endpoint_record["objectid"]) is None
-            ):
+            if endpoint_record.get("objectid") is not None and self.AD.app_management.get_app_instance(name, endpoint_record["objectid"]) is None:
                 return self.get_response(request, 404, "App Not Found")
             if asyncio.iscoroutinefunction(callback):
                 if use_dictionary_unpacking is True:
@@ -1283,11 +1278,7 @@ class HTTP:
         return handle
 
     async def deregister_route(self, handle, name, objectid: str | None = None):
-        if (
-            name in self.app_routes
-            and handle in self.app_routes[name]
-            and (objectid is None or self.app_routes[name][handle].get("objectid") == objectid)
-        ):
+        if name in self.app_routes and handle in self.app_routes[name] and (objectid is None or self.app_routes[name][handle].get("objectid") == objectid):
             del self.app_routes[name][handle]
 
     def set_external_endpoint_policy(
@@ -1311,11 +1302,7 @@ class HTTP:
     def _is_public_app_handler(self, identifier: str | None, *, route: bool) -> bool:
         registry = self.app_routes if route else self.app_endpoints
         key = "route" if route else "endpoint"
-        return any(
-            item[key] == identifier and item.get("external_policy") == PUBLIC
-            for handlers in registry.values()
-            for item in handlers.values()
-        )
+        return any(item[key] == identifier and item.get("external_policy") == PUBLIC for handlers in registry.values() for item in handlers.values())
 
     @route_secure
     async def app_webserver(self, request):
@@ -1349,10 +1336,7 @@ class HTTP:
                 await _authorize_request(self, request, policy, "http.app_route")
                 if self.app_routes.get(name, {}).get(handle) is not route_record or route_record.get("external_policy", ADMINISTRATOR) != policy:
                     raise AuthorizationDenied
-                if (
-                    route_record.get("objectid") is not None
-                    and self.AD.app_management.get_app_instance(name, route_record["objectid"]) is None
-                ):
+                if route_record.get("objectid") is not None and self.AD.app_management.get_app_instance(name, route_record["objectid"]) is None:
                     return self.get_web_response(request, "404", "App Not Found")
             except AuthenticationRequired:
                 return web.Response(status=401, text="Unauthorized")

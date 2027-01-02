@@ -4,6 +4,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+from argparse import Namespace
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -54,7 +55,7 @@ async def server_base(ad: AppDaemon) -> str:
     return f"http://127.0.0.1:{address[1]}"
 
 
-def production_main(tmp_path: Path, logging_obj, loop, *, transport="ws"):
+def production_main(tmp_path: Path, logging_obj, loop, *, transport="ws", auth_mode="managed"):
     app_dir = tmp_path / "apps"
     app_dir.mkdir(exist_ok=True)
     model = MainConfig.model_validate(
@@ -68,12 +69,13 @@ def production_main(tmp_path: Path, logging_obj, loop, *, transport="ws"):
                 "elevation": 0,
                 "time_zone": "America/New_York",
             },
-            "auth": {"mode": "managed"},
+            "auth": {"mode": auth_mode},
             "http": {"url": "http://127.0.0.1:0", "transport": transport},
             "api": {},
         }
     )
     main = object.__new__(ADMain)
+    main.args = Namespace(configfile=None)
     main.loop = loop
     main.model = model
     main._configuration_sources = {}
@@ -497,7 +499,9 @@ def test_managed_production_startup_failures_release_ownership(tmp_path, monkeyp
                 raise RuntimeError("migration unavailable")
 
             monkeypatch.setattr(Storage, "_run_migrations", fail_migration)
-        main = production_main(tmp_path, logging_obj, loop, transport=failure if failure in {"socketio", "sockjs"} else "ws")
+        main = production_main(tmp_path, logging_obj, loop)
+        if failure in {"socketio", "sockjs"}:
+            main.model.http.transport = failure
         with ExitStack() as stack:
             main._cleanup_stack = stack
             expected = AuthConfigurationError if failure == "no_admin" else (ValueError if failure in {"socketio", "sockjs"} else RuntimeError)
@@ -850,8 +854,7 @@ def test_production_managed_connection_limit_and_handshake_timeout(tmp_path, mon
 def test_legacy_production_transport_registration(tmp_path, logging_obj, transport, path):
     loop = asyncio.new_event_loop()
     try:
-        main = production_main(tmp_path, logging_obj, loop, transport=transport)
-        main.model.auth = AuthConfig(mode="legacy")
+        main = production_main(tmp_path, logging_obj, loop, transport=transport, auth_mode="legacy")
         with ExitStack() as stack:
             main._cleanup_stack = stack
             with main.run_context(loop):

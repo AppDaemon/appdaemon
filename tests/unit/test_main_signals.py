@@ -106,7 +106,9 @@ def test_signal_handlers_register_only_supported_signals():
     assert registered.isdisjoint(fatal_signals)
 
 
-def test_initialized_appdaemon_is_stopped_when_http_setup_fails(monkeypatch):
+def test_initialized_appdaemon_is_stopped_when_http_setup_fails(monkeypatch, tmp_path):
+    from appdaemon.models.config.yaml import MainConfig
+
     ad = SimpleNamespace(initialize=AsyncMock(), stop=AsyncMock(), require_runtime_work=MagicMock(), stopping=False, apps_enabled=True, app_management=SimpleNamespace(dependency_manager=None))
     ad.admin_loop = SimpleNamespace(configure_legacy=MagicMock())
     monkeypatch.setattr(main_module, "AppDaemon", lambda *args, **kwargs: ad)
@@ -116,17 +118,14 @@ def test_initialized_appdaemon_is_stopped_when_http_setup_fails(monkeypatch):
     main.logger = MagicMock()
     main._cleanup_stack = MagicMock()
     main.dep_manager = object()
-    main.model = SimpleNamespace(
-        appdaemon=SimpleNamespace(_yaml_secret_context=None),
-        extensions=None,
-        storage=None,
-        auth=None,
-        hadashboard=None,
-        old_admin=None,
-        admin=None,
-        api=object(),
-        http=object(),
-    )
+    main.args = SimpleNamespace(configfile=None)
+    main.model = MainConfig.model_validate({
+        "appdaemon": {
+            "latitude": 0, "longitude": 0, "elevation": 0, "time_zone": "UTC",
+            "config_dir": tmp_path, "config_file": tmp_path / "appdaemon.yaml",
+        },
+        "api": {}, "http": {},
+    })
     loop = asyncio.new_event_loop()
     main.loop = loop
     try:

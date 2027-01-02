@@ -47,6 +47,7 @@ from .exceptions import (
 from .presentation import console, print_json, safe_text, write_diagnostic
 from .profiles import ProfileStore
 from .auth_management import register as register_auth_management
+from .config_management import register as register_config_management
 
 GLOBAL_VALUE_OPTIONS = {
     "--profile",
@@ -163,6 +164,7 @@ app.add_typer(profile_app)
 app.add_typer(state_app)
 app.add_typer(auth_app)
 register_auth_management(auth_app)
+register_config_management(app)
 
 
 def _show_version(value: bool) -> None:

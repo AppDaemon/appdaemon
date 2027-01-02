@@ -947,9 +947,16 @@ class ExtensionManager:
             "local",
             "list",
             "admin",
+            "docs",
         }
         owner_root = self._path_segments(owned_namespace)
         if owner_root and owner_root[0] in reserved:
+            if owner_root[0] == "docs":
+                self.logger.error(
+                    "Extension %s cannot use /docs: this namespace is reserved for Core documentation; "
+                    "change the extension web path",
+                    record.id,
+                )
             raise ValueError(
                 f"Extension {record.id} owns reserved AppDaemon namespace {owned_namespace}"
             )

@@ -264,7 +264,11 @@ async def test_token_never_accepts_legacy_handshake_or_falls_back():
         await socket.prepare(request)
         async for message in socket:
             data = message.json()
-            assert data["data"] == {"client_name": "appdaemon-stream-client", "token": "test-token"}
+            assert data["data"] == {
+                "client_name": "appdaemon-stream-client",
+                "token": "test-token",
+                "features": ["config_management_v1"],
+            }
             await handshake(socket, data)
         return socket
 

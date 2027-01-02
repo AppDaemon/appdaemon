@@ -4,6 +4,42 @@
 
 **Features**
 
+- **Breaking runtime reload behavior:** changes to `appdaemon.module_debug` now
+  require a process restart. Runtime reload cannot reliably undo previously set
+  process-global Python logger levels. Restart AppDaemon externally after
+  saving a change to apply it (ADM-08A2).
+- **Breaking static path reservation:** `/docs` now serves public, read-only
+  bundled documentation. Rename any custom `http.static_dirs` entry rooted at
+  `docs` and relocate any extension web namespace rooted at `/docs` before
+  upgrading; such extension routes conflict with the bundled documentation
+  (DOC-02).
+- Added optional `http.ssl_enabled`: omitted/null retains certificate-based TLS
+  activation, true requires a valid PEM certificate/key pair, and false retains
+  certificate settings while disabling incoming TLS. Admin confirms downgrades
+  and requires external restart/reconnection for listener changes.
+- Reorganized configuration Connectivity, HTTPS and Authentication sections, with
+  reusable accessible contextual help and clearer themed subsection headings.
+- **Breaking managed configuration contract:** unconsumed
+  `appdaemon.api_port`, `api_key`, `use_stream`, `invalid_config_warnings` and
+  deprecated `threads` are no longer editable through Admin, `adctl` or managed
+  configuration APIs. Existing manual values remain accepted and preserved;
+  edit those values in the configuration file if needed (ADM-08A2).
+- Added authoritative primitive-array and time-zone metadata for the configuration
+  editor. Admin edits ordered entries, preserves literal source values and accepted
+  time-zone aliases, and identifies implicit defaults without persisting them.
+  A dedicated HTTPS tab distinguishes listener certificates from legacy outgoing
+  verification preferences; certificate management remains separate.
+- **Breaking managed configuration contract:** `storage.url`,
+  `appdaemon.missing_app_warnings`, and the unconsumed legacy
+  `appdaemon.api_ssl_certificate`/`api_ssl_key` fields are no longer mutable through
+  Admin, `adctl`, or the configuration management API. Existing manual configuration
+  remains supported and preserved; edit these settings in the configuration
+  file if needed. Database behavior and location are unchanged (ADM-08A2).
+- Added administrator-authorized Core configuration metadata, inspection,
+  validation and revision-aware saving through Admin and `adctl`, with write-only
+  credentials, preserved unknown YAML fields, and explicit nondestructive TOML
+  conversion. Admin provides directly editable, themed settings sections and
+  explicit change review. Saving does not apply changes or reload AppDaemon.
 - Added Authentication Framework
 - Added Extension Framework
 - Added versioning to the admin stream
@@ -35,6 +71,19 @@
 
 **Fixes**
 
+- Compare absent and empty default storage sections consistently; manually changed
+  custom connections still require application.
+- Configuration component controls use key presence, preserve existing nested
+  settings on redundant enablement, and reject edits that remove the last HTTP
+  consumer or conflict with component settings edits.
+- Distinguish mandatory user settings from injected runtime configuration fields
+  in Core configuration metadata.
+- Capture active Core configuration before plugin constructors normalize runtime
+  values, avoiding false pending plugin differences from MQTT TLS initialization.
+  Detect changes to MQTT credential bytes without exposing their values.
+- Compare saved Core configuration using its actual startup configuration
+  directory, avoiding false pending-change warnings with an explicitly selected
+  configuration file outside that directory.
 - Preserve inherited main-configuration YAML secrets during application dependency
   discovery and live configuration scans, avoiding repeated read failures for apps
   without their own secrets file.
@@ -73,6 +122,10 @@
 
 **Breaking Changes**
 
+- The managed configuration mutation API no longer offers or accepts changes to
+  the obsolete `appdaemon.use_dictionary_unpacking` option, which has no runtime
+  consumer. Existing manual configuration remains valid and is preserved;
+  remove the obsolete option from automation using the managed API (ADM-08A2).
 - Managed authentication principals now use user UUIDs, and management
   mutations target UUIDs instead of mutable names. Clients must detect the
   ``auth_management_uuid_v1`` stream feature before using this contract.
@@ -86,7 +139,7 @@
   YAML suffixes or duplicate app definitions in selected files are rejected.
   Correct duplicate definitions before upgrading, and remove obsolete
   same-stem TOML files if YAML is authoritative. A failed live configuration
-  update leaves the last valid app configuration active.
+  update leaves the last valid app configuration active (ADM-08A2).
 - Restarting an application now retires its previous execution and constructs a
   fresh Python object. Instance variables are not carried across an app restart;
   persist values that must survive by using AppDaemon state or another durable

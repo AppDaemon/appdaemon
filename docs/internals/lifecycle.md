@@ -4,7 +4,7 @@
 
 ## Contexts
 
-AppDaemon makes heavy use of {ref}`context managers <python:context-managers>` to ensure safe and efficient startup and shutdown. Each context guarantees certain things happen as it enters and exits. The logic for the AppDaemon lifecycle consists of the following contexts, all of which get added to an {py:class}`~contextlib.ExitStack`.
+AppDaemon makes heavy use of [context managers](https://docs.python.org/3/reference/datamodel.html#context-managers) to ensure safe and efficient startup and shutdown. Each context guarantees certain things happen as it enters and exits. The logic for the AppDaemon lifecycle consists of the following contexts, all of which get added to an {py:class}`~contextlib.ExitStack`.
 
 * Backstop logic to catch any exceptions and log them more prettily.
 * Creates a PID file for the duration of the context, if necessary/applicable.

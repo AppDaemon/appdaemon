@@ -53,6 +53,7 @@ async def managed_server(tmp_path, *, legacy=False, config=None, logger=None, **
     http = ManagedHTTPAuth(ad.auth, allow_legacy_password=legacy)
     app.router.add_get("/api/appdaemon/auth/csrf", http.csrf)
     app.router.add_post("/api/appdaemon/auth/login", http.login)
+    app.router.add_post("/api/appdaemon/auth/logout", http.logout)
     stream = ManagedADStream(ad, app, "ws", allow_legacy_password=legacy, **stream_options)
     try:
         async with TestClient(TestServer(app)) as client:
@@ -81,6 +82,104 @@ async def http_login(client):
 async def message(socket, kind, data=None, request_id="1"):
     await socket.send_json({"request_type": kind, "request_id": request_id, "data": data or {}})
     return await socket.receive_json(timeout=5)
+
+
+async def test_configuration_management_authorization_negotiation_and_save(tmp_path):
+    from appdaemon.configuration import ConfigurationManagement
+    from appdaemon.models.config.yaml import MainConfig
+
+    path = tmp_path / "appdaemon.yaml"
+    path.write_text("appdaemon: {latitude: 0, longitude: 0, elevation: 0, time_zone: UTC}\nhttp: {password: private-config-fixture}\n")
+    async with managed_server(tmp_path, legacy=True) as (auth, stream, client):
+        ad = stream.AD
+        ad.configuration_management = ConfigurationManagement(MainConfig.from_config_file(path), explicit_selection=False)
+        ad.runtime_supervisor = None
+        ad.shutdown_state = "running"
+        administrator = await auth.create_user("configuration-admin", "Administrator", password="Admin-ADM08-Password")
+        administrators = await auth.get_group("Administrators")
+        await auth.add_user_to_group(administrator.id, administrators["id"])
+        _, cookie = await auth.login("configuration-admin", "Admin-ADM08-Password")
+        headers = {"Origin": origin(client), "Cookie": f"{SESSION_COOKIE}={cookie}"}
+        async with client.ws_connect("/stream", headers=headers) as socket:
+            hello = await message(socket, "hello", {"client_name": "configuration", "features": ["config_management_v1"]})
+            assert "config_management_v1" in hello["data"]["features"]
+            inspected = await message(socket, "config_manage", {"action": "inspect"})
+            assert inspected["response_success"]
+            assert "private-config-fixture" not in json.dumps(inspected)
+            revision = inspected["data"]["revision"]
+            request = {"expected_revision": revision, "edits": [{"path": ["http", "password"], "action": "set", "value": "replacement-config-private"}]}
+            validated = await message(socket, "config_manage", {"action": "validate", **request})
+            assert validated["data"]["valid"]
+            assert "replacement-config-private" not in json.dumps(validated)
+            assert "private-config-fixture" in path.read_text()
+            saved = await message(socket, "config_manage", {"action": "save", **request})
+            assert saved["data"]["saved"] and saved["data"]["pending"]
+            assert "replacement-config-private" not in json.dumps(saved)
+            assert "replacement-config-private" in path.read_text()
+            ad.stop.assert_not_called()
+            denied = await message(socket, "config_manage", {"action": "save", **request})
+            assert denied["error_code"] == "conflict"
+        async with client.ws_connect("/stream", headers=headers) as socket:
+            hello = await message(socket, "hello", {"client_name": "unnegotiated"})
+            assert "config_management_v1" not in hello["data"]["features"]
+            assert (await message(socket, "config_manage", {"action": "inspect"}))["error_code"] == "unsupported"
+
+        reader = await auth.create_user("configuration-reader", "Reader")
+        _, credential = await auth.create_access_token(reader.id, "reader", capabilities=set())
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "reader", "token": credential, "features": ["config_management_v1"]})
+            assert "config_management_v1" not in hello["data"]["features"]
+            for action in ("inspect", "metadata", "validate", "save", "convert"):
+                denied = await message(socket, "config_manage", {"action": action})
+                assert denied["error_code"] == "forbidden"
+        async with client.ws_connect("/stream") as socket:
+            hello = await message(socket, "hello", {"client_name": "legacy", "password": "legacy-secret", "features": ["config_management_v1"]})
+            assert "config_management_v1" not in hello["data"]["features"]
+            assert (await message(socket, "config_manage", {"action": "inspect"}))["error_code"] == "forbidden"
+
+
+async def test_adctl_configuration_workflow_through_real_managed_stream(tmp_path, monkeypatch):
+    from appdaemon.adctl import cli
+    from appdaemon.configuration import ConfigurationManagement
+    from appdaemon.models.config.yaml import MainConfig
+    from typer.testing import CliRunner
+
+    path = tmp_path / "appdaemon.yaml"
+    original = "appdaemon: {latitude: 0, longitude: 0, elevation: 0, time_zone: UTC}\n"
+    path.write_text(original)
+    async with managed_server(tmp_path) as (auth, stream, client):
+        stream.AD.configuration_management = ConfigurationManagement(MainConfig.from_config_file(path), explicit_selection=False)
+        stream.AD.runtime_supervisor = None
+        stream.AD.shutdown_state = "running"
+        administrator = await auth.create_user("cli-admin", "Administrator", password="Admin-ADM08-CLI-Password")
+        administrators = await auth.get_group("Administrators")
+        await auth.add_user_to_group(administrator.id, administrators["id"])
+        monkeypatch.setattr(cli.typer, "prompt", lambda *args, **kwargs: "cli-admin")
+        monkeypatch.setattr(cli, "secure_password_prompt", lambda *args, **kwargs: "Admin-ADM08-CLI-Password")
+        runner = CliRunner()
+        options = [
+            "--url", str(client.make_url("/")), "--interactive", "--json",
+            "--client-config-dir", str(tmp_path / "cli-profile"),
+        ]
+
+        async def command(*args):
+            result = await asyncio.to_thread(runner.invoke, cli.app, [*options, "config", *args])
+            assert result.exit_code == 0, result.output
+            return json.loads(result.stdout)
+
+        metadata = await command("metadata")
+        assert metadata["version"] == 1
+        snapshot = await command("show")
+        edits = tmp_path / "edits.json"
+        edits.write_text(json.dumps([{"path": ["appdaemon", "latitude"], "action": "set", "value": 5}]))
+        assert (await command("validate", str(edits), "--revision", snapshot["revision"]))["valid"]
+        assert path.read_text() == original
+        saved = await command("save", str(edits), "--revision", snapshot["revision"])
+        assert saved["pending"] and saved["saved"]
+        active = await command("show", "--active")
+        assert active["values"]["appdaemon.latitude"] == 0
+        assert saved["values"]["appdaemon.latitude"] == 5
+        stream.AD.stop.assert_not_called()
 
 
 async def test_extension_stream_inspection_and_enablement_authorization(tmp_path):

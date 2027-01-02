@@ -6,6 +6,10 @@
 Welcome to AppDaemon's documentation!
 =====================================
 
+.. only:: distribution_docs
+
+   `Bundled documentation asset licenses <_licenses/NOTICES.txt>`_
+
 Generated |today|
 
 AppDaemon is a loosely coupled, multi-threaded, sandboxed python

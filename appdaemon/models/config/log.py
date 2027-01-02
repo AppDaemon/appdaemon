@@ -1,9 +1,11 @@
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Literal
 
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
 from .common import LogPath, LogLevel, ParsedTimedelta
+
+RUNTIME_FILTER_TIMEOUT = 0.1
 
 SYSTEM_LOG_NAME_MAP = {
     "main_log": 'AppDaemon',
@@ -15,6 +17,8 @@ SYSTEM_LOG_NAME_MAP = {
 
 
 class AppDaemonLogConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     filename: LogPath = "STDOUT"
     name: str | None = None
     level: LogLevel = 'INFO'
@@ -32,9 +36,10 @@ class AppDaemonLogConfig(BaseModel):
 class AppDaemonFullLogConfig(RootModel):
     root: dict[str, AppDaemonLogConfig] = Field(default_factory=dict)
 
-    def model_post_init(self, context: Any) -> None:
-        if len(self.root) > 0:
-            for log_name, log_config in self.root.items():
-                log_config.name = log_config.name or SYSTEM_LOG_NAME_MAP.get(log_name, None)
+    @model_validator(mode="after")
+    def validate_log_names(self) -> "AppDaemonFullLogConfig":
+        for log_name, log_config in self.root.items():
+            log_config.name = log_config.name or SYSTEM_LOG_NAME_MAP.get(log_name)
             if log_config.name is None:
-                raise NameError(f"Log name must be specified for user logs: {log_name}")
+                raise ValueError(f"Log name must be specified for custom logs: {log_name}")
+        return self

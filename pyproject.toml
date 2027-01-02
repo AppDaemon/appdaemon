@@ -85,18 +85,48 @@ doc = [
     "pytest-asyncio>=1.0.0",
 ]
 
+doc-build = [
+    "myst-parser>=4.0.0",
+    "sphinx>=8.2",
+    "sphinx-rtd-theme>=3.0.2",
+    "sphinx-copybutton>=0.5.2",
+    "pytest>=8.3.2",
+    "pytest-asyncio>=1.0.0",
+    "uv-build==0.9.26",
+]
+
 # Define the main CLI script
 [project.scripts]
 appdaemon = "appdaemon.__main__:main"
 adctl = "appdaemon.adctl.__main__:main"
 
 [build-system]
-requires = ["uv_build>=0.9.26,<0.15.0"]
-build-backend = "uv_build"
+requires = ["uv_build==0.9.26"]
+build-backend = "build_backend"
+backend-path = ["."]
 
 [tool.uv.build-backend]
 module-name = "appdaemon"
 module-root = ""
+source-include = [
+    "build_backend.py",
+    "docs/*.rst",
+    "docs/*.md",
+    "docs/conf.py",
+    "docs/sources.txt",
+    "docs/internals/*.rst",
+    "docs/internals/*.md",
+    "docs/_templates/*.html",
+    "docs/css/*.css",
+    "docs/images/*.png",
+    "docs/third_party_licenses/*.txt",
+    "tests/__init__.py",
+    "tests/conftest.py",
+    "tests/functional/__init__.py",
+    "tests/functional/test_startup.py",
+    "tests/functional/test_event.py",
+    "tests/functional/test_state.py",
+]
 
 # https://docs.pytest.org/en/stable/explanation/goodpractices.html
 [tool.pytest.ini_options]

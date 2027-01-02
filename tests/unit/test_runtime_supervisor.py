@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from appdaemon.models.config.log import AppDaemonLogConfig
 from appdaemon.models.config.yaml import MainConfig
 from appdaemon.runtime import ShutdownResult
 from appdaemon.runtime_journal import RuntimeOperationJournal
@@ -324,6 +325,25 @@ async def test_tracking_is_bounded_and_preflight_diagnostics_are_sanitized(tmp_p
     for _ in range(70):
         assert supervisor.request_reload(expected_runtime=object()).status == "stale"
     assert len(supervisor.operations) == 64
+    assert (await supervisor.stop()).safe
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["logs", "module_debug"])
+async def test_reload_rejects_changed_process_logging_without_retiring_runtime(tmp_path, setting):
+    supervisor = supervisor_fixture(tmp_path)
+    old = await supervisor.start()
+    candidate = supervisor.initial.model.model_copy(deep=True)
+    if setting == "logs":
+        candidate.logs.root["main_log"] = AppDaemonLogConfig(level="WARNING")
+    else:
+        candidate.appdaemon.module_debug.root = {"synthetic": "DEBUG"}
+    supervisor.prepare = lambda: PreparedConfiguration(candidate, {})
+
+    result = await supervisor.wait(supervisor.request_reload())
+
+    assert result.status == "rejected"
+    assert supervisor.active is old and not old.stopping
     assert (await supervisor.stop()).safe
 
 

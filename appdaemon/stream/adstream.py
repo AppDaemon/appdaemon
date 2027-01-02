@@ -45,6 +45,7 @@ STREAM_POLICIES = {
     "get_auth_context": AUTHENTICATED,
     "get_ui_contributions": AUTHENTICATED,
     "auth_manage": ADMINISTRATOR,
+    "config_manage": ADMINISTRATOR,
     "get_services": ADMINISTRATOR,
     "list_dashes": ADMINISTRATOR,
     "get_logs": LOGS_READ,
@@ -306,7 +307,7 @@ class RequestHandler:
     def _response_request(msg):
         if msg.get("request_type") == "call_service" and isinstance(msg.get("data"), dict) and msg["data"].get("admin_v1") is True:
             return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
-        if msg.get("request_type") not in ("hello", "get_auth_context", "auth_manage", "admin_extension_enablement"):
+        if msg.get("request_type") not in ("hello", "get_auth_context", "auth_manage", "config_manage", "admin_extension_enablement"):
             return msg
         return {key: msg[key] for key in ("request_type", "request_id") if key in msg}
 
@@ -374,7 +375,7 @@ class RequestHandler:
                 source=self.source,
                 audit=msg["request_type"] != "auth_manage",
                 legacy_allowed=msg["request_type"] in STREAM_POLICIES and msg["request_type"] not in {
-                    "auth_manage", "admin_mutation_targets", "admin_set_state", "admin_remove_state", "admin_fire_event",
+                    "auth_manage", "config_manage", "admin_mutation_targets", "admin_set_state", "admin_remove_state", "admin_fire_event",
                     "admin_event_targets", "admin_runtime_inspection", "admin_scheduler_clock", "admin_invoke_scheduler", "admin_invoke_callback",
                     "admin_app_inventory", "admin_app_configuration", "admin_plugin_inventory",
                     "admin_app_lifecycle", "admin_app_lifecycle_status", "admin_app_lifecycle_impact",
@@ -420,6 +421,9 @@ class RequestHandler:
         except RequestHandlerException as e:
             return await self._response_error(msg, str(e))
         except Exception as e:
+            if msg["request_type"] == "config_manage":
+                self.logger.error("Configuration management failed (%s)", type(e).__name__)
+                return await self._response_error(msg, "Configuration management failed", error_code="unavailable")
             if msg["request_type"] == "hello":
                 self.logger.error("Unexpected stream authentication error: %s", type(e).__name__)
                 return await self._response_error(msg, "Unknown authentication error")
@@ -444,6 +448,26 @@ class RequestHandler:
 
     async def auth_manage(self, data, request_id):
         return await execute_auth_management(self.AD.auth, self.auth_context, data, source=self.source)
+
+    async def config_manage(self, data, request_id):
+        from appdaemon.configuration import ConfigurationError
+        from appdaemon.authorization import authorize_runtime
+        manager = self.AD.configuration_management
+        if not getattr(self, "_configuration_negotiated", False) or manager is None:
+            raise MutationError("unsupported", "Negotiated configuration management is unavailable")
+
+        def current():
+            supervisor = self.AD.runtime_supervisor
+            return (
+                self.AD.shutdown_state == "running"
+                and (supervisor is None or self.AD is supervisor.active)
+                and authorize_runtime(self.AD.auth, self.auth_context, ADMINISTRATOR)
+            )
+
+        try:
+            return await self.AD.run_in_executor(lambda: manager.execute(data, current=current))
+        except ConfigurationError as error:
+            raise MutationError(error.code, str(error)) from None
 
     async def admin_runtime_inspection(self, data, request_id):
         if data != {}:

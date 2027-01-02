@@ -35,6 +35,7 @@ T = TypeVar("T")
 _shutdown_cleanup: ContextVar["AppDaemon | None"] = ContextVar("runtime_shutdown_cleanup", default=None)
 
 if TYPE_CHECKING:
+    from .configuration import ConfigurationManagement
     from .http import HTTP
     from .logging import Logging
     from .models.config.misc import StorageConfig
@@ -114,6 +115,7 @@ class AppDaemon:
     admin_loop: "AdminLoop"
     http: "HTTP | None" = None
     runtime_supervisor: "RuntimeSupervisor | None" = None
+    configuration_management: "ConfigurationManagement | None" = None
     _runtime_generation: str | None = None
     global_lock: RLock
 

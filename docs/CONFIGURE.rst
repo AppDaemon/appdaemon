@@ -11,8 +11,9 @@ Appdaemon Configuration File Format
 The AppDaemon configuration file is usually a ``YAML`` file. Since AppDaemon 4.3.0,
 the main and app configuration files can also use ``TOML``. Existing TOML
 installations remain supported, and YAML and TOML can be mixed. TOML
-configuration is not available for HADashboard. Secrets files must use the
-extension expected by the configuration file that references them.
+configuration is not available for HADashboard. Secrets files normally use the
+extension expected by the configuration file that references them. YAML may
+explicitly select an existing TOML secrets file during nondestructive migration.
 
 YAML is preferred when both formats define the same file. For app configuration,
 ``.yaml`` and ``.yml`` are supported; a YAML file shadows the same-stem TOML
@@ -35,6 +36,196 @@ directory, the YAML file is used and the TOML file is shadowed.
 Offline ``adctl`` configuration reads use the same YAML-before-TOML order.
 
 A useful online resource for converting from YAML to TOML and back can be found at `transform tools <https://transform.tools/yaml-to-toml>`_.
+
+.. _managed-configuration-editor:
+
+Managing saved Core configuration
+---------------------------------
+
+In managed authentication mode, an interactive administrator can use
+**Configuration → AppDaemon** in Admin, or the online ``adctl config`` commands,
+to inspect saved configuration, edit supported Core fields, validate a candidate
+and explicitly save it. The negotiated ``config_management_v1`` Stream capability
+uses the same Core-owned metadata and document manager for both clients. Legacy
+credentials and non-administrator clients cannot inspect or mutate configuration.
+
+The saved revision covers the selected file and consumed include and secret
+sources. An external modification requires reloading the configuration before
+saving. Fields are derived from the existing Pydantic runtime models; startup-
+injected fields and unsupported structured values are not editable. Plugins
+and unknown fields are preserved server-side and are not replaced by this editor.
+Fields inside included documents and shared aliases may require external editing.
+YAML comments, existing secret/environment references and file permissions are
+preserved where supported by the round-trip editor.
+Configuration inspection also reports the current configuration file, its
+configuration directory and startup file. With automatic discovery it identifies
+other existing standard configuration filenames in that directory; explicitly
+selected installations do not infer competing files.
+
+**General Settings** is the first tab. Latitude, longitude, elevation and time zone
+are mandatory persistent settings and remain visible. Runtime-injected ``config_dir``,
+``config_file``, ``write_toml`` and ``ext``, HADashboard startup flags and the obsolete
+``use_dictionary_unpacking`` option are not mutable through this API. Manual configuration
+and unknown keys remain valid and preserved. Persistent ``timewarp``, ``starttime`` and
+``endtime`` remain editable; supplied command-line values override them at startup.
+
+The ``admin`` control is labeled **Enable AUI**, distinct from the modern Admin extension.
+**Enable HADashboard** appears only in the **HADashboard** tab; **Enable API** appears
+under **Connectivity → API** and retains the existing ``api`` key.
+The ``admin``, ``old_admin``, ``api`` and ``hadashboard`` component checkboxes represent
+top-level key presence. Enabling an absent component creates ``{}``; disabling removes
+its key, including nested settings. Present null sections also enable components.
+Redundant enablement preserves existing sections and references exactly. Boolean YAML
+values are not the component contract. Core rejects simultaneous disable/child edits
+and removal of the last HTTP consumer when ``http`` is configured, because that would
+also disable the management listener. Intentional listener shutdown requires external
+configuration management. Extension-based Admin remains configured separately.
+
+Existing credentials are never returned. Omit an edit to keep a credential,
+replace it explicitly, clear an optional field, or provide a ``!secret`` or
+``!env_var`` reference. Unknown fields remain private rather than being assumed
+safe for display. Validation diagnostics identify field paths and error codes
+without echoing input values.
+
+**Saving does not apply configuration.** Admin distinguishes unsaved edits, saved
+configuration, and the immutable configuration snapshot of the running generation.
+The existing Reload AppDaemon operation and acknowledgement contracts are unchanged.
+Admin disables automatic reload for saved listener/TLS changes: the connected client
+cannot reliably follow a new origin, protocol or certificate trust requirement.
+Arrange an external stop/start and reconnect with the correct address and trust
+settings. Inactive certificate-path changes do not block reload when TLS remains off.
+Automatic application and selective lifecycle changes are not part of this editor.
+
+Logging handlers are initialized at process startup. When the saved ``logs`` model
+differs from the process-start configuration, runtime reload is rejected during
+preflight and the running configuration remains unchanged. Apply those changes
+with an externally managed process restart; saving does not restart AppDaemon.
+Changes to ``appdaemon.module_debug`` also require a process restart: module
+logger levels are process-global, and reload cannot reliably remove previous
+overrides. Other global options are consumed by the new runtime where applicable;
+the global level sets child logger levels and does not replace per-log handler
+configuration.
+
+The Logging editor previews a synthetic record using Core's text or JSON formatter.
+Text formats use brace-style fields and ``strftime`` dates. JSON output uses its
+own ISO timestamp and ignores both text and date formats. The bounded preview
+rejects attribute/index traversal and excessive widths; such expressions are not
+executed. Protected or unresolved settings cannot be previewed.
+
+Duplicating a saved log preserves its unknown attributes and secret/environment
+references, but does not copy log files. Shared file destinations can conflict.
+Reset removes supported log overrides while retaining the logger name, protected
+references and values, and unknown attributes. For a system log, Core can restore
+its implicit definition by removing
+the explicit mapping only when no names, unknown attributes, comments, references,
+anchors, aliases, merges or other preserved content would be lost. Otherwise the
+mapping remains explicit and implicit routing may not be restored; inspect the
+configuration before changing it externally.
+The size editor preserves unchanged byte values, including when duplicating a log.
+Values above JavaScript's safe integer limit cannot be displayed or edited exactly
+in the browser; inspect or edit the YAML directly for such values.
+Custom-log removal is staged, not applied immediately. Core checks configured
+app and plugin ``log`` references before removal and again during validation and
+save; it blocks removal when references are found or the check cannot complete.
+References in Python code or plugin-specific configuration cannot generally be
+discovered. These checks and changes across separate configuration files are not a
+single filesystem transaction. No references or historical log files are removed
+automatically.
+
+Optional unconfigured inputs remain empty, with clearly identified default or effective
+value hints. Checkboxes, selections and arrays distinguish implicit values from source
+values without creating edits. Explicit empty and null values remain distinct;
+included/referenced parents are identified as inherited and remain read-only.
+App-directory editing uses the literal source value, with ``apps`` shown only as a default
+hint when absent, not the runtime-resolved absolute path. Resolved saved and active paths remain available
+in contextual details. Array controls edit individual ordered entries from literal source
+values; runtime-added exclusions are not written back. Authoritative ``constraints.items``
+metadata describes supported primitive element types and enums. Complex object, nested
+and nullable-element arrays are not edited here; existing protected entries and whole-list
+references are retained unless explicitly replaced.
+
+``admin_delay`` controls periodic callback/queue statistics and runtime activity publication,
+not app execution. Time Travel settings appear in a separate final subsection.
+``check_app_updates_profile`` collects cumulative cProfile statistics for app update checks;
+the report is logged when the real-time utility loop exceeds ``max_utility_skew``.
+``missing_app_warnings`` is a compatibility option with no current Core consumer; its
+compatibility accessor reads ``invalid_config_warnings`` instead. Neither option controls
+the current missing-module or invalid-app diagnostics. ``missing_app_warnings`` is not
+managed-editable; existing manual values and runtime compatibility remain unchanged.
+The equally unconsumed ``invalid_config_warnings`` and ``use_stream`` options and
+deprecated ``threads`` are also excluded from managed editing; use ``total_threads``
+for callback worker capacity. Existing manual values are preserved.
+
+The searchable time-zone control uses the installed Core ``pytz.all_timezones`` database,
+matching Core's ``pytz.timezone`` validator. Accepted aliases and original source spelling
+are preserved until explicitly changed; the browser locale does not select a time zone.
+
+**Connectivity** groups Server, API and Stream settings. Listener URL remains a complete
+source URL under Server: current Core reads the host and explicit port, uses port 80
+when omitted regardless of scheme, and does not implement URL path/query routing prefixes.
+Separate host/port controls would obscure these existing semantics. Enable API governs
+only built-in REST routes for service, event, state and log access; stream API operations,
+managed login and application-owned routes/endpoints are independent. The ``api`` mapping
+has no schema-defined editable child options; existing manual children remain preserved.
+Unconsumed ``appdaemon.api_port``/``api_key`` and legacy API SSL aliases are excluded from
+managed editing, not silently translated into a new REST contract.
+
+The **HTTPS** tab displays **Enable HTTPS**, ``http.ssl_certificate`` and ``http.ssl_key``
+directly. The checkbox maps to optional ``http.ssl_enabled``:
+
+- Omitted or null retains existing activation when both certificate and key are present.
+- Explicit true requires matching readable PEM certificate and private-key files.
+- Explicit false disables incoming TLS without removing settings, references or files.
+
+An HTTPS URL alone does not activate TLS. The certificate PEM may include intermediate
+certificates; there is no separate chain setting. Explicit enablement checks PEM loading
+and pairing, not expiry, hostname or browser trust; password-protected private keys are
+not supported for explicit enablement. Downgrades require Admin confirmation, including
+reference changes resolved to false by Core. Reset/null can restore certificate-based
+activation and must be reviewed accordingly. Safe effective/active TLS booleans describe
+observable transport state without returning referenced values or certificate contents.
+Reverse-proxy TLS termination does not require incoming AppDaemon TLS.
+Certificate uploads, inspection, generation and rotation remain ADM-45 work.
+Outgoing ``appdaemon.cert_verify`` stays independently editable and is a legacy
+application/third-party compatibility preference: current Core HASS and MQTT clients
+use their own plugin TLS settings, not this global flag.
+
+**Authentication** displays access/compatibility, sessions and password policy directly.
+All fields have an accessible information action and contextual menu help; longer
+explanations and documentation links stay out of compact forms. Implicit ordinary
+defaults are not repeated beside an existing default placeholder.
+
+``storage.url`` remains a supported, documented advanced persistent setting used by Core
+and offline ``adctl`` for operational SQLite storage, but is excluded from all managed
+mutations and from Admin editing. Edit it externally for provisioning, preserving the
+existing connection syntax and default ``<config_dir>/.storage/appdaemon.db`` location.
+Changing databases does not migrate users, tokens, sessions, preferences or other operational
+data and may prevent continued managed access. No storage behavior is changed by the editor.
+
+Core compares validated saved values with the running snapshot, accounting for
+URL normalization, defaults and the actual startup configuration directory.
+The snapshot is captured before plugin constructors normalize runtime values,
+so MQTT's conversion of a TLS setting into an SSL constant is not a saved change.
+Normalized saved values and the names of semantically changed fields are
+available as optional ``effective_values`` and ``changed_fields`` inspection
+properties. Credential values remain withheld from both saved and active views.
+
+TOML remains supported for runtime loading and inspection. Editing through Admin
+requires an explicit conversion to YAML. Conversion retains the original TOML,
+preserves references, validates equivalent configuration semantics and refuses
+to replace an existing YAML target. A generated YAML document can explicitly
+reference the original TOML secrets file; credential values are not copied.
+Automatic discovery prefers YAML at the next startup. With ``--configfile``,
+the startup selection remains unchanged: the operator must select the generated
+YAML explicitly. Conversion does not activate it or rewrite startup arguments.
+
+Saving atomically replaces the selected YAML file and creates a restricted
+``0600`` recovery copy beside it. These copies contain sensitive configuration,
+are not returned through the management protocol, and should be managed with
+the same care as the original configuration. Configuration revision checks do
+not coordinate arbitrary external writers through a shared filesystem lock;
+do not run concurrent editors deliberately. Environment references are resolved
+by the Core loader during validation, not by either client.
 
 Configuring AppDaemon
 =====================
@@ -155,8 +346,11 @@ and has no particular significance, it's just a different name, but if you use n
 storage
 ========
 
-AppDaemon 5 includes database-backed core storage for future authentication, managed configuration,
-audit and extension-managed persistence features. Existing YAML and TOML configuration remains in use.
+AppDaemon 5 includes database-backed core storage for managed authentication, user preferences
+and extension-managed persistence. Users, capability groups, access tokens and sessions use this
+database; offline ``adctl auth`` operations use the same configured connection.
+Configuration remains in YAML or TOML. Namespace persistence and the runtime operation journal are
+separate mechanisms and are not moved by changing this database connection.
 No storage configuration is required. By default, AppDaemon creates ``<config_dir>/.storage/appdaemon.db``
 and uses SQLAlchemy with the ``aiosqlite`` SQLite driver.
 
@@ -166,6 +360,24 @@ An optional top-level ``storage`` section can override the database URL:
 
     storage:
       url: sqlite+aiosqlite:///appdaemon.db
+
+The exact key is ``storage.url``. This is a supported advanced persistent/manual provisioning
+setting, not an internal runtime-derived value or a general-purpose storage backend.
+It is not exposed in Admin and Core rejects managed set, clear and reference edits,
+including through ``adctl config``. Existing manual values and nested storage settings
+remain supported and preserved.
+Optional ``fields_status.using_default`` reports safe default/custom provenance, including
+explicit null defaults, without returning a connection value.
+Connection values remain withheld from inspection, including secret or environment references, because
+configuration and deployment paths may be sensitive. Resolved values are never exposed.
+
+Changing this setting selects a different database; it does not copy or migrate existing users,
+tokens, sessions, preferences or extension data. Existing authentication may become unavailable.
+A new empty database may lack an enabled administrator and prevent managed startup/readiness.
+Prepare and verify the database offline before switching; an externally edited setting is not applied until
+the existing runtime reload or process restart mechanism succeeds.
+Configuration model validation does not connect to or migrate a database; runtime startup or
+reload confirms database readiness.
 
 Relative SQLite paths are resolved under ``<config_dir>/.storage``. Absolute paths are supported.
 AppDaemon currently supports SQLite only; PostgreSQL and other engines are not enabled.
@@ -207,6 +419,25 @@ Online user and capability group administration uses the managed Stream API
 and requires an interactive administrator session. ``auth.manage`` on a
 scoped token does not grant administrator access. See :doc:`REST_STREAM_API`
 and :doc:`ADCTL` for operations and authentication.
+
+.. _authentication-modes:
+
+Authentication modes
+--------------------
+
+``legacy`` (the default) and its alias ``legacy_shared`` use the shared HTTP
+password and browser cookie. Without an HTTP password, legacy access is
+anonymous. ``managed`` and its alias ``managed_legacy`` use managed users,
+sessions and authorization. The aliases do not change defaults or enable
+compatibility. New installations should use managed mode.
+
+Before migrating an existing installation, stop AppDaemon, bootstrap and verify
+an interactive administrator using offline ``adctl auth`` commands, and select
+the ``ws`` stream transport. Then explicitly configure ``auth.mode: managed``.
+For temporary legacy client compatibility, explicitly set
+``auth.allow_legacy_password: true`` and configure ``http.password``; neither
+managed mode nor its alias enables this flag automatically. See :doc:`ADCTL`
+for bootstrap and recovery.
 
 Legacy HTTP and stream authentication is validated by ``AuthManager`` using
 the existing ``http.password`` setting and bcrypt browser cookies. Passwordless
@@ -412,7 +643,7 @@ clients need no Origin. SockJS and Socket.IO remain legacy-only. Stream and
 HTTP authentication share the bounded rate limiter, with stream handshakes
 counting toward its source and concurrency limits. An unknown peer address
 can make several clients share a source limit.
-Managed routing explicitly allows bundled login assets; user-defined static
+Managed routing explicitly allows bundled login assets and public documentation; user-defined static
 directories and other unclassified routes require administrator authorization.
 Existing bundled clients remain legacy clients. See :doc:`REST_STREAM_API` for
 the protocol and authorization matrix.
@@ -438,6 +669,13 @@ an update. Limits apply only to managed WebSockets. The existing per-connection
 limit of 128 pending event deliveries also closes slow consumers. Inbound
 WebSocket frames use aiohttp's 4 MiB default, and the managed login body has
 an 8 KiB limit.
+
+Connections include clients still waiting for authentication hello. Each browser
+tab, AUI/HADashboard page or external client can consume a connection; subscriptions
+inside one connection do not count separately. The hello timeout starts when the
+WebSocket handler is created and ends on successful authentication, not idle-session
+expiry. The outbound byte limit is per serialized UTF-8 message, not aggregate queue
+capacity. Admin shows its MiB equivalent without changing canonical integer bytes.
 
 These are not a strict total-memory bound: event payloads can already be large
 before they are queued, and serialization allocates memory before the outbound
@@ -835,7 +1073,7 @@ The directives are as follows:
 - ``date_format`` (optional) - Format string to specify how the date is rendered in standard `datetime strftime() format <https://docs.python.org/3.6/library/datetime.html#strftime-strptime-behavior>`__
 - ``output_format`` (optional) - ``text`` (the default) writes each line using ``format``. ``json`` writes one JSON object per line instead, for log collectors that parse structured logs; ``format`` and ``date_format`` don't apply to it. See below for the fields.
 - ``filter_threshold`` (optional) - number of repetitions of a log line allowed before filtering starts (default is 1). Setting ``filter_threshold`` to zero will turn off log filtering entirely - since AppDaemon relies on this mechanism internally to prevent certain types of log loops, this is not recommended.
-- ``filter_timeout`` (optional) - timeout for log filtering. Duplicate log entries that are output less frequently than this value will not have filtering applied (default is 0.9 seconds)
+- ``filter_timeout`` (optional) - timeout for log filtering. Duplicate log entries that are output less frequently than this value will not have filtering applied (runtime default is 0.1 seconds)
 - ``filter_repeat_delay`` (optional) - when filtering, repeating messages will be printed out periodically every ``filter_repeat_delay`` seconds (default is 5 seconds)
 - ``level_prefix`` (optional) - set to ``syslog`` to start each line with its syslog priority: ``<2>`` for CRITICAL, ``<3>`` ERROR, ``<4>`` WARNING, ``<6>`` INFO and ``<7>`` DEBUG (custom levels use the nearest standard level below them).
   This lets systemd-journald (``SyslogLevelPrefix=``, on by default for a service's output) and similar collectors record the real level of each line. journald starts a new entry at each newline or NUL character, and after ``LineMax`` bytes, so each of those parts is prefixed: every line of a traceback carries the level, and a line longer than journald's default ``LineMax`` (48K) is broken there.
@@ -964,14 +1202,17 @@ To configure the HASS plugin, in addition to the required parameters above, you 
 -  ``token`` (required) - set the long-lived token for access to your hass instance (see later for a description of how to create a long-lived access token)
 -  ``cert_verify`` (optional) - flag for cert verification for HASS -
    set to ``False`` to disable verification on self-signed certs, or certs for which the address used doesn't match the cert address (e.g., using an internal IP address)
--  ``api_port`` (optional) - Port the AppDaemon RESTFul API will listen
-   on. If not specified, the RESTFul API will be turned off.
 -  ``retry_secs`` (optional) - If specified, AD will wait for this many seconds in between retries to connect to HASS (default 5 seconds)
 -  ``plugin_startup_conditions`` - see `HASS Plugin Startup Conditions <#startup-conditions>`__
 -  ``q_timeout`` (optional, 30 seconds) - amount of time to wait for a response from Home Assistant before returning an error
 -  ``suppress_log_messages`` - (optional, false) - if set to true, all ``call_service()`` related log messages will be suppressed by default. Will be overridden by the ``suppress_log_messages`` argument in ``call_service()``
 
 For example:
+
+Built-in REST enablement uses top-level ``api: {}`` and the shared ``http.url``,
+not a HASS plugin port or key setting. Authentication is shared HTTP authentication.
+Old ``appdaemon.api_port``/``api_key``/API SSL aliases are accepted for manual
+compatibility but have no current REST consumer.
 
 .. code:: yaml
 
@@ -989,12 +1230,8 @@ An example of the HASS plugin configured with YAML could look like the following
       log_generations: 3
       log_size: 1000000
     appdaemon:
-      threads: 10
+      total_threads: 10
       time_zone: <time zone>
-      api_port: 5000
-      api_key: !secret api_key
-      api_ssl_certificate: <path/to/root/CA/cert>
-      api_ssl_key: <path/to/root/CA/key>
       plugins:
         HASS:
           type: hass
@@ -1002,6 +1239,9 @@ An example of the HASS plugin configured with YAML could look like the following
           token: <token>
           cert_verify: True
           namespace: default
+    http:
+      url: http://127.0.0.1:5050
+    api: {}
 
 Or in TOML:
 
@@ -1017,12 +1257,8 @@ Or in TOML:
   log_size = 1_000_000
 
   [appdaemon]
-  threads = 10
+  total_threads = 10
   time_zone = "<time zone>"
-  api_port = 5_000
-  api_key = "api_key"
-  api_ssl_certificate = "<path/to/root/CA/cert>"
-  api_ssl_key = "<path/to/root/CA/key>"
 
   [appdaemon.plugins.HASS]
   type = "hass"
@@ -1030,6 +1266,11 @@ Or in TOML:
   token = "<token>"
   cert_verify = true
   namespace = "default"
+
+  [http]
+  url = "http://127.0.0.1:5050"
+
+  [api]
 
 
 Authentication
@@ -1289,6 +1530,19 @@ Configuring the HTTP Component
 
 The HTTP component provides a unified front end to `AppDaemon's Admin Interface`, `HADashboard`, and the `AppDaemon API`. It requires some initial configuration, but the dashboard and admin interface can be separately enabled or disabled. This component also creates a folder in the configuration directory called ``www``, if it doesn't exist. To serve custom static content like images, videos or html pages, simply drop the content into the www folder and it becomes available via the browser or dashboard. Content stored in this folder can be accessed using ``http://AD_IP:Port/local/<content to be accessed>``. Where `AD_IP:Port` is the url as defined below using the http component.
 
+Wheels include local documentation at ``/docs/`` and ``/docs/index.html``,
+independent of Admin. It is **public and read-only** in every authentication
+mode, including managed mode: anyone able to reach the HTTP listener may read
+it without credentials. Never put private files in the packaged documentation
+directory. A successful GET or HEAD of the index returns HTML and the
+``X-AppDaemon-Documentation-Version`` header containing the packaged version.
+If the documentation is not installed (for example an editable checkout), the
+index returns 404. ``/docs`` and its descendants are reserved and cannot be
+configured as custom static directories. Reverse proxies must forward the root
+``/docs/`` path unchanged.
+Documentation assets are local; links to external sites are optional and require
+network access when followed.
+
 It has it's own top-level section in AppDaemon.yaml, and one mandatory argument, ``url``:
 
 .. code:: yaml
@@ -1323,15 +1577,36 @@ pointing to your certificate and keyfile:
     http:
         url: http://192.168.1.20:5050
         password: some_password
+        ssl_enabled: true
         ssl_certificate: /etc/letsencrypt/live/somehost/fullchain.pem
         ssl_key: /etc/letsencrypt/live/somehost/privkey.pem
 
-AppDaemon uses websockets as the default protocol for streaming events from AppDaemon to the dashboard and admin interface so the dashboard can respond to events in real-time. Some older devices, e.g., original iPad models, do not support websockets. In this case, you may use the alternative socket.io protocol which has better support for older devices. To do this, set the ``transport`` parameter to ``socketio``. The default is ``ws`` which means the websockets protocol will be used:
+``ssl_enabled`` is optional: omission/null retains certificate-pair activation;
+false preserves certificate settings while serving HTTP. URL scheme is independent.
+For external reverse-proxy HTTPS, AppDaemon can keep incoming TLS off.
+
+WebSocket (``ws``) remains the default transport. Managed and managed_legacy
+authentication select ManagedADStream and require WebSocket. Legacy modes select
+ADStream with ``ws``, ``socketio`` or ``sockjs``. These are alternative implementations,
+not parallel managed/legacy endpoints. Compatibility password clients may share the
+managed WebSocket endpoint when permitted. AppDaemon stream protocol versioning is
+independent of transport.
+
+AUI and HADashboard's bundled JavaScript uses the configured transport; modern Admin,
+current TypeScript/Python clients and adctl use WebSocket. Socket.IO uses the engine
+endpoint ``/socket.io`` and ``/stream`` namespace; SockJS uses the ``/stream`` prefix.
+Both remain supported in legacy authentication modes, including older-device clients:
 
 .. code:: yaml
 
     http:
         transport: socketio
+
+STR-01 recommendation: inventory built-in and external users first; announce a
+deprecation while retaining options/defaults and ``python-socketio``/``sockjs`` plus
+vendored browser clients; migrate built-in examples/clients to WebSocket with protocol
+and authentication parity tests; remove transports/assets/dependencies only in a
+separately approved release. No transport migration or removal is performed here.
 
 Additionally, arbitrary headers can be supplied in all server responses from AppDaemon with this configuration:
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+import tomli
 
 from .snapshot import read_bytes
 
@@ -121,10 +122,11 @@ def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str
     secrets = context._secrets if context is not None else None
     try:
         if secrets_file.exists():
-            secrets = yaml.safe_load(read_bytes(secrets_file).decode("utf-8"))
+            secret_data = read_bytes(secrets_file).decode("utf-8")
+            secrets = tomli.loads(secret_data) if secrets_file.suffix.lower() == ".toml" else yaml.safe_load(secret_data)
             if secrets is not None and not isinstance(secrets, dict):
                 raise ValueError("Secrets file must contain a mapping")
-    except (OSError, UnicodeError, yaml.YAMLError) as error:
+    except (OSError, UnicodeError, yaml.YAMLError, tomli.TOMLDecodeError) as error:
         logger.error("Failed to load secrets file (%s)", type(error).__name__)
         raise ValueError("Unable to load secrets file") from None
 

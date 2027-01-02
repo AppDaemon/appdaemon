@@ -16,6 +16,7 @@ from typing import Any
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from pydantic import ValidationError
 
 from appdaemon.models.config.app import AllAppConfig
 from appdaemon.models.config.yaml import MainConfig
@@ -26,6 +27,10 @@ from appdaemon.utils.file.yaml import YamlSecretContext, yaml_secret_context
 
 class YamlDocumentError(Exception):
     """A safe, non-sensitive failure while editing a YAML configuration document."""
+
+    def __init__(self, message: str, *, errors: list[dict[str, Any]] | None = None):
+        super().__init__(message)
+        self.errors = errors or []
 
 
 @dataclass(frozen=True)
@@ -43,8 +48,10 @@ class YamlDocumentManager:
         self,
         *,
         secret_context: YamlSecretContext | None = None,
+        config_dir: Path | None = None,
     ):
         self._secret_context = secret_context
+        self._config_dir = config_dir
         self._revision_key = secrets.token_bytes(32)
 
     def open(self, path: Path, *, app_config: bool = False) -> YamlDocument:
@@ -68,6 +75,54 @@ class YamlDocumentManager:
         except OSError:
             raise YamlDocumentError("Configuration revision changed during validation") from None
         return YamlDocument(path, self._revision(path, content, sources), content, app_config, source_snapshot=sources)
+
+    def open_toml(self, path: Path) -> YamlDocument:
+        """Inspect a legacy source without changing its representation."""
+        path = Path(path).absolute()
+        if path.is_symlink() or path.suffix.lower() != ".toml" or not path.is_file():
+            raise YamlDocumentError("A regular TOML configuration file is required")
+        try:
+            content = path.read_bytes()
+            sources = self._validate(path, content, False)
+            if sources_changed(sources):
+                raise YamlDocumentError("Configuration sources changed during validation")
+        except OSError:
+            raise YamlDocumentError("TOML document could not be read") from None
+        return YamlDocument(path, self._revision(path, content, sources), content, source_snapshot=sources)
+
+    def create_yaml(self, source: YamlDocument, content: bytes) -> YamlDocument:
+        """Create a YAML counterpart atomically without replacing any existing file."""
+        target = source.path.with_suffix(".yaml")
+        if target.exists() or target.is_symlink():
+            raise YamlDocumentError("The YAML conversion target already exists")
+        self._parse(content)
+        sources = self._validate(target, content, False)
+        self._check_current_file(source)
+        if sources_changed(source.source_snapshot):
+            raise YamlDocumentError("Configuration sources changed; reload before converting")
+        descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+        temporary = Path(name)
+        created = False
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                os.fchmod(stream.fileno(), stat.S_IMODE(source.path.stat().st_mode))
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._check_current_file(source)
+            if sources_changed({path: data for path, data in sources.items() if path != target}):
+                raise YamlDocumentError("Configuration sources changed during validation")
+            os.link(temporary, target)
+            created = True
+            self._sync_directory(target.parent)
+        except FileExistsError:
+            raise YamlDocumentError("The YAML conversion target already exists") from None
+        except OSError:
+            message = "YAML was created but durability could not be confirmed" if created else "Unable to create YAML configuration"
+            raise YamlDocumentError(message) from None
+        finally:
+            temporary.unlink()
+        return self.open(target)
 
     def set_value(
         self,
@@ -97,9 +152,21 @@ class YamlDocumentManager:
         expected_revision: str,
         delete: bool = False,
     ) -> YamlDocument:
+        prepared = self.prepare(
+            document, [(path, value, delete)], expected_revision=expected_revision,
+        )
+        return self.save_prepared(document, prepared)
+
+    def prepare(
+        self,
+        document: YamlDocument,
+        edits: Sequence[tuple[Sequence[str | int], Any, bool]],
+        *,
+        expected_revision: str,
+    ) -> YamlDocument:
+        """Validate a complete edit batch without writing or applying it."""
         if (
-            not path
-            or not hmac.compare_digest(document.revision, expected_revision)
+            not hmac.compare_digest(document.revision, expected_revision)
             or not hmac.compare_digest(
                 self._revision(document.path, document.content, document.source_snapshot),
                 document.revision,
@@ -114,46 +181,61 @@ class YamlDocumentManager:
         data = self._parse(document.content)
         if not isinstance(data, CommentedMap):
             raise YamlDocumentError("YAML configuration must be a mapping")
-        parent = self._resolve_parent(data, path)
-        if self._shared_aliases(data, parent):
-            raise YamlDocumentError("Editing a shared YAML alias is not supported")
-
-        key = path[-1]
-        try:
-            if isinstance(parent, (CommentedMap, dict)):
-                if delete:
-                    del parent[key]
-                else:
-                    parent[key] = deepcopy(value)
-            elif isinstance(parent, (CommentedSeq, list)) and isinstance(key, int):
-                if delete:
-                    del parent[key]
-                else:
-                    parent[key] = deepcopy(value)
-            else:
+        for path, value, delete in edits:
+            if not path:
                 raise YamlDocumentError("The requested YAML field does not exist")
-        except (KeyError, IndexError, TypeError):
-            raise YamlDocumentError("The requested YAML field does not exist") from None
+            current = data
+            for key in path[:-1]:
+                if self._shared_aliases(data, current):
+                    raise YamlDocumentError("Editing a shared YAML alias is not supported")
+                if isinstance(current, CommentedMap) and (key not in current or current[key] is None) and not delete:
+                    current[key] = CommentedMap()
+                try:
+                    current = current[key]
+                except (KeyError, IndexError, TypeError):
+                    raise YamlDocumentError("The requested YAML field does not exist") from None
+            parent = current
+            if self._shared_aliases(data, parent):
+                raise YamlDocumentError("Editing a shared YAML alias is not supported")
+            key = path[-1]
+            try:
+                if delete:
+                    del parent[key]
+                else:
+                    parent[key] = deepcopy(value)
+            except (KeyError, IndexError, TypeError):
+                raise YamlDocumentError("The requested YAML field does not exist") from None
 
         content = self._serialize(data)
         sources = self._validate(document.path, content, document.app_config)
         if sources_changed({source: data for source, data in sources.items() if source != document.path.resolve()}):
             raise YamlDocumentError("Configuration sources changed during validation")
+        return YamlDocument(
+            document.path, document.revision, content, document.app_config,
+            source_snapshot=sources,
+        )
+
+    def save_prepared(self, document: YamlDocument, prepared: YamlDocument) -> YamlDocument:
+        """Commit one validated edit batch, retaining a restricted recovery copy."""
+        if document.path != prepared.path or document.revision != prepared.revision:
+            raise YamlDocumentError("Configuration revision is stale")
         self._check_current_file(document)
+        if sources_changed({source: data for source, data in document.source_snapshot.items() if source != document.path}):
+            raise YamlDocumentError("Configuration sources changed; reload before editing")
         recovery_path = self._write_recovery(document.path, document.content)
         self._atomic_replace(
             document.path,
-            content,
+            prepared.content,
             expected_content=document.content,
-            source_snapshot=sources,
+            source_snapshot=prepared.source_snapshot,
         )
         return YamlDocument(
             document.path,
-            self._revision(document.path, content, sources),
-            content,
+            self._revision(document.path, prepared.content, prepared.source_snapshot),
+            prepared.content,
             document.app_config,
             recovery_path,
-            sources,
+            prepared.source_snapshot,
         )
 
     def _parse(self, content: bytes) -> Any:
@@ -196,6 +278,12 @@ class YamlDocumentManager:
                     AllAppConfig.model_validate(config or {})
                 else:
                     MainConfig.model_validate(self._normalize_main_config(config, path))
+        except ValidationError as error:
+            errors = [
+                {"path": list(item["loc"]), "code": item["type"], "message": "Invalid configuration value"}
+                for item in error.errors(include_input=False, include_context=False, include_url=False)
+            ]
+            raise YamlDocumentError("Configuration validation failed", errors=errors) from None
         except Exception:
             raise YamlDocumentError("Configuration validation failed") from None
         return sources
@@ -210,7 +298,7 @@ class YamlDocumentManager:
             raise ValueError("Main configuration requires an appdaemon mapping")
         config["appdaemon"].update(
             {
-                "config_dir": path.parent,
+                "config_dir": self._config_dir if self._config_dir is not None else path.parent,
                 "config_file": path,
                 "write_toml": False,
             }
@@ -220,7 +308,7 @@ class YamlDocumentManager:
         if isinstance(config.get("hadashboard"), dict):
             config["hadashboard"].update(
                 {
-                    "config_dir": path.parent,
+                    "config_dir": self._config_dir if self._config_dir is not None else path.parent,
                     "config_file": path,
                     "dashboard": True,
                     "profile_dashboard": False,

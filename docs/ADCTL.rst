@@ -26,6 +26,40 @@ specified with ``--namespace`` or as a namespace/entity pair:
    adctl state get --namespace default sensor.temperature
    adctl state get default/sensor.temperature
 
+Online configuration management
+-------------------------------
+
+Configuration commands always connect to a server advertising
+``config_management_v1`` and use the normal authentication settings. The
+server enforces authorization; there is no offline configuration bypass.
+
+.. code-block:: console
+
+   adctl --interactive config metadata --json
+   adctl --interactive config show --json
+   adctl --interactive config show --active --json
+   adctl --interactive config validate edits.json --revision REVISION --json
+   adctl --interactive config save edits.json --revision REVISION --json
+   adctl --interactive config convert --revision REVISION --json
+
+``show`` reports saved values and both saved and active revisions; ``--active``
+selects active values in its ``values`` field. ``metadata`` returns the
+server's field definitions. Validation and saving accept a JSON edits array,
+or an object containing only an ``edits`` array, not a YAML or TOML document.
+For example:
+
+.. code-block:: json
+
+   {"edits": [{"path": ["appdaemon", "time_zone"], "action": "set", "value": "UTC"}]}
+
+Use ``-`` instead of a filename to read JSON from standard input. Each
+``validate``, ``save`` and ``convert`` requires the expected saved revision
+from ``show``; stale revisions are rejected by the server. Protect edit files
+and input streams that contain sensitive values. Validation reports field
+errors and exits nonzero when invalid. Saving or converting changes the saved
+configuration only; it does not apply changes or restart AppDaemon. Inspect
+the result to determine whether changes are pending.
+
 Online authentication management
 --------------------------------
 
@@ -158,8 +192,8 @@ initializes and migrates the configured database, validates the configuration
 and proxy networks, and verifies an enabled administrator with a password.
 It can create or migrate database files but never changes configuration files,
 their permissions, secret references or legacy passwords. Validation does not
-activate managed authentication. No configuration rewriting or atomic replacement
-is implemented. With AppDaemon stopped, back up the selected file, run
+activate managed authentication. These offline authentication commands do not
+rewrite configuration files. With AppDaemon stopped, back up the selected file, run
 ``auth bootstrap`` and ``auth validate``, and manually add
 ``mode: managed`` under the existing YAML ``auth`` section, or
 ``mode = "managed"`` under the TOML ``[auth]`` table. Preserve other values and
@@ -386,6 +420,7 @@ Offline mode
 
 ``--offline`` supports the local client version, profiles and authentication
 provisioning and recovery. It does not provide offline state operations.
+Configuration management is online only.
 
 Current commands
 ----------------
@@ -394,6 +429,12 @@ Current commands
 * ``adctl status`` — Stream API connection status
 * ``adctl state list`` — state entities in a namespace (default: ``default``)
 * ``adctl state get ENTITY`` — one state entity; missing entities exit with 6
+* ``adctl config metadata|show|validate|save|convert`` — online configuration
+  inspection and revision-checked edits. Core excludes ``storage.url``,
+  ``appdaemon.missing_app_warnings`` and the unconsumed legacy
+  ``appdaemon.api_ssl_certificate``/``api_ssl_key`` fields from all managed
+  mutations. Existing manual provisioning remains supported and preserved;
+  inspection does not expose connection credentials.
 * ``adctl auth whoami`` — current online identity and advisory capabilities;
   supports ``--json``. Older servers may not support identity discovery.
 * ``adctl auth status|password-policy|bootstrap|validate|reset-password`` — offline

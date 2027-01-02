@@ -222,7 +222,8 @@ def parse_config(args: argparse.Namespace, *, fatal: bool = True) -> MainConfig:
         sys.exit(1)
 
     context = YamlSecretContext(config_file)
-    with yaml_secret_context(context):
+    from .utils.file.snapshot import capture_sources
+    with capture_sources() as sources, yaml_secret_context(context):
         config = read_config_file(config_file)
     assert isinstance(config, dict), "Configuration file must be a dictionary"
 
@@ -267,6 +268,8 @@ def parse_config(args: argparse.Namespace, *, fatal: bool = True) -> MainConfig:
 
     model = MainConfig.model_validate(config)
     model.appdaemon._yaml_secret_context = context
+    model._source_snapshot = dict(sources)
+    model._startup_normalized = True
 
     if ad_kwargs["loglevel"] == "DEBUG":
         # need to dump as python types or serializing the timezone object will fail
@@ -535,12 +538,19 @@ class ADMain:
         return self.supervisor
 
     async def _initialize_runtime(self, model: MainConfig) -> AppDaemon:
+        from .configuration import ConfigurationManagement
         from .runtime import RuntimeConstructionError
 
         first_runtime = not hasattr(self, "AD")
         if not first_runtime:
             self._log_startup(model)
             del self.AD
+        configuration_management = ConfigurationManagement(
+            model, explicit_selection=self.args.configfile is not None,
+            logging_active=self.model,
+            module_debug_overrides=dict(getattr(self.args, "moduledebug", None) or []),
+            loglevel_override=getattr(self.args, "debug", None),
+        )
         try:
             self.AD = AppDaemon(
                 self.logging, self.loop, model.appdaemon, ExitStack(),
@@ -549,6 +559,7 @@ class ADMain:
         except RuntimeConstructionError as error:
             self.AD = error.runtime
             raise
+        self.AD.configuration_management = configuration_management
         self.AD.admin_loop.configure_legacy(model.admin, model.old_admin)
         await self.AD.initialize()
         if self.AD.apps_enabled:

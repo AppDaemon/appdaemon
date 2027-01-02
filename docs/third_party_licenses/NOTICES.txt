@@ -1,0 +1,29 @@
+Bundled documentation assets
+============================
+
+The generated documentation includes assets from Sphinx (BSD-2-Clause),
+Read the Docs Sphinx Theme (MIT), sphinx-copybutton (MIT), Pygments
+(BSD-2-Clause), Docutils, and Snowball (BSD-3-Clause). Their original
+distribution notices are included in the corresponding subdirectories.
+
+The theme includes the following fonts:
+
+* Lato: Copyright (c) 2011-2015 by tyPoland Lukasz Dziedzic
+  (http://www.typoland.com/) with Reserved Font Name "Lato".
+  Licensed under the SIL Open Font License, Version 1.1 (OFL-1.1.txt).
+* Font Awesome: Copyright Dave Gandy 2016. All rights reserved.
+  The font is licensed under the SIL Open Font License, Version 1.1
+  (OFL-1.1.txt); Font Awesome CSS is licensed under MIT (MIT.txt).
+* Roboto Slab: Font data copyright Google 2013. Licensed under the
+  Apache License, Version 2.0 (Apache-2.0.md).
+
+Other bundled JavaScript includes jQuery, copyright OpenJS Foundation and
+other contributors, and clipboard.js, copyright Zeno Rocha. Both are
+licensed under the MIT license (MIT.txt). Their original file headers remain
+in the distributed JavaScript.
+
+The existing tablefix.css and layout-template adaptation originate from the
+OpenShot documentation (https://github.com/OpenShot/openshot-qt/pull/1272).
+The upstream repository was distributed under GPL version 3; that license
+is included at docutils/licenses/licenses/gpl-3-0.txt. The unmodified source
+stylesheet is included in the AppDaemon source distribution.

@@ -217,7 +217,7 @@ class StreamClient:
             raise ConnectionError("AppDaemon Stream connection is closed")
 
         self._reader_task = asyncio.create_task(self._read_messages(), name="appdaemon-stream-reader")
-        hello_data = {"client_name": self.client_name}
+        hello_data: dict[str, Any] = {"client_name": self.client_name, "features": ["config_management_v1"]}
         if self.token is not None:
             hello_data["token"] = self.token
         elif self.password is not None:
@@ -296,6 +296,21 @@ class StreamClient:
             raise self._reader_error or ConnectionError("AppDaemon Stream connection is closed")
         self.auth_context = context
         return context
+
+    async def config_manage(
+        self,
+        action: str,
+        *,
+        expected_revision: str | None = None,
+        edits: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        """Perform a configuration management operation on a capable server."""
+        data: dict[str, Any] = {"action": action}
+        if expected_revision is not None:
+            data["expected_revision"] = expected_revision
+        if edits is not None:
+            data["edits"] = edits
+        return await self.request("config_manage", data)
 
     async def close(self) -> None:
         self._closing = True
@@ -490,6 +505,8 @@ class StreamClient:
             raise self._reader_error
         if not self._connected and request_type != "hello":
             raise ConnectionError("AppDaemon Stream handshake is incomplete")
+        if request_type == "config_manage" and "config_management_v1" not in self.features:
+            raise UnsupportedOperationError(request_type)
         if data is not None and not isinstance(data, dict):
             raise InvalidArgumentError("Request data must be an object")
         request_timeout = self.timeout if timeout is None else timeout

@@ -8,6 +8,9 @@ on:
     paths:
       - '.github/workflows/python.yml'
       - '**/*.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'docs/**'
 
 # Cancel a currently running workflow from the same PR, branch, or tag when a new workflow is triggered:
 # Taken from https://stackoverflow.com/a/72408109
@@ -99,8 +102,17 @@ jobs:
       - name: Cache indicator
         if: steps.setup-uv.outputs.cache-hit == 'true'
         run: echo "uv cache was restored"
+      - name: Export locked build constraints
+        run: |
+          mkdir -p build
+          uv export --locked --no-default-groups --group doc-build --no-emit-project --no-hashes --no-annotate --no-header --output-file build/doc-build-constraints.txt
       - name: Build Python package
-        run: uv build --wheel --refresh
+        run: SOURCE_DATE_EPOCH=0 uv build --wheel --build-constraints build/doc-build-constraints.txt
+      - name: Verify documentation distributions
+        run: |
+          uv sync --locked --no-install-project --no-editable --no-dev --group test
+          uv pip install dist/*.whl
+          uv run --locked --no-sync pytest tests/packaging/test_documentation_build.py
       - name: Upload Python package
         uses: actions/upload-artifact@v7
         with:
