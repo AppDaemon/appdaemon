@@ -55,7 +55,8 @@ class Scheduler:
 
     name: str = "_scheduler"
     active_event: asyncio.Event
-    loop_task: asyncio.Task[None]
+    loop_task: asyncio.Task[None] | None = None
+    """The task for the :meth:`~.scheduler.Scheduler.loop` method, or ``None`` if the scheduler hasn't been started"""
 
     def __init__(self, ad: "AppDaemon"):
         self.AD = ad
@@ -109,8 +110,9 @@ class Scheduler:
 
     def stop(self) -> None:
         """Stops the scheduler by cancelling the task for :py:meth:`~appdaemon.scheduler.Scheduler.loop`"""
-        self.loop_task.cancel()
-        self.logger.debug("Scheduler loop task was cancelled")
+        if self.loop_task is not None:
+            self.loop_task.cancel()
+            self.logger.debug("Scheduler loop task was cancelled")
 
     @property
     def active(self) -> bool:
