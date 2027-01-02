@@ -26,7 +26,7 @@ from . import exceptions as ade
 from .dependency import DependencyResolutionFail, find_all_dependents, get_full_module_name
 from .dependency_manager import DependencyManager
 from .models.config import AllAppConfig, AppConfig, GlobalModule
-from .models.config.app import SequenceConfig
+from .models.config.sequence import Sequence, SequenceConfig
 from .models.internal.app_management import LoadingActions, ManagedObject, UpdateActions, UpdateMode
 from .models.internal.file_check import FileCheck
 from .utils.file import read_config_file, recursive_get_files, write_config_file
@@ -105,6 +105,8 @@ class AppManagement:
         self.deferred_app_starts: set[str] = set()
         self.cancelled_app_start_seeds: set[str] = set()
         self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
+        # Files that couldn't be used the last time config files were read
+        self.rejected_config_files: set[Path] = set()
 
         # Add Path for adbase
         sys.path.insert(0, os.path.dirname(__file__))
@@ -170,11 +172,12 @@ class AppManagement:
         )
 
     @property
-    def sequence_config(self) -> SequenceConfig | None:
+    def sequence_config(self) -> SequenceConfig:
+        """The configured sequences, which is empty if there aren't any"""
         match self.app_config.root.get("sequence"):
             case SequenceConfig() as seq_cfg:
                 return seq_cfg
-        raise KeyError("No sequence configuration found")
+        return SequenceConfig(root={})
 
     @property
     def valid_apps(self) -> set[str]:
@@ -824,6 +827,7 @@ class AppManagement:
 
     async def read_all(self, config_files: Iterable[Path] | None) -> AllAppConfig:
         config_files = config_files if config_files is not None else self.dependency_manager.app_config_files
+        self.rejected_config_files = set()
 
         async def config_model_factory() -> AsyncGenerator[AllAppConfig, None]:
             """Creates a generator that sets the config_path of app configs"""
@@ -838,6 +842,7 @@ class AppManagement:
 
                 new_cfg = await safe_read(self, path)
                 if new_cfg is None:
+                    self.rejected_config_files.add(path)
                     continue
 
                 for name, cfg in new_cfg.root.items():
@@ -859,19 +864,15 @@ class AppManagement:
             if overlap := set(k.lower() for k in d2 if k in d1):
                 # There's a special case for the sequences in order to merge them if they're defined in multiple files
                 if "sequence" in overlap:
-                    d1["sequence"].update(d2.pop("sequence"))
+                    d1["sequence"].root.update(d2.pop("sequence").root)
                 else:
                     self.logger.warning(f"Apps re-defined: {overlap}")
 
             return d1.update(d2) or d1
 
-        models = [
-            m.model_dump(by_alias=True, exclude_unset=True)
-            async for m in config_model_factory()
-            if m is not None
-        ]  # fmt: skip
-        combined_configs = reduce(update, models, {})
-        return AllAppConfig.model_validate(combined_configs)
+        models = [m.root async for m in config_model_factory()]
+        # Each file has already been validated, so the combined config doesn't need to be validated again
+        return AllAppConfig.model_construct(reduce(update, models, {}))
 
     async def check_app_config_files(self, update_actions: UpdateActions) -> dict[str, set[str]] | None:
         """Updates self.mtimes_config and self.app_config"""
@@ -914,10 +915,6 @@ class AppManagement:
 
             current_apps = self.valid_apps
             for name, cfg in freshly_read_cfg.app_definitions():
-                if isinstance(cfg, SequenceConfig):
-                    self._compare_sequences(update_actions, cfg, files_to_read)
-                    continue
-
                 if name in self.non_apps:
                     continue
 
@@ -972,6 +969,12 @@ class AppManagement:
                     stopped_apps.discard(name)
                 self.logger.info("App config deleted: %s", name)
 
+            freshly_read_cfg.root["sequence"] = await self._merge_sequences(
+                update_actions,
+                freshly_read_cfg,
+                # Sequences from a rejected file are kept until the file is fixed
+                files_to_check - self.rejected_config_files,
+            )
             self.app_config.root.update(freshly_read_cfg.root)
             self.dependency_manager.app_deps.refresh_dep_graph()
 
@@ -1148,6 +1151,8 @@ class AppManagement:
                     if not hasattr(self, "dependency_manager"):
                         # The dependency manager could have already been initialized in a test environment
                         await self._init_dep_manager()
+                    # The sequence entities need to exist before any apps start
+                    await self._handle_sequence_change(update_actions, mode)
                     return
                 case UpdateMode.RELOAD_APPS:
                     all_apps = self.get_managed_app_names(include_globals=False, running=True)
@@ -1753,42 +1758,59 @@ class AppManagement:
 
                 await safe_import(self)
 
-    def _compare_sequences(self, update_actions: UpdateActions, cfg: SequenceConfig, changed_files: Iterable[Path]):
-        """Adds apps to the update actions based on sequence changes, if need be"""
-        # Need to handle new, changed, and deleted sequences
-        existing_sequences = set(self.sequence_config.root.keys())
-        new_sequences = set(n for n in cfg.root if n not in existing_sequences)
-        update_actions.sequences.init |= new_sequences
-        for seq in new_sequences:
-            self.logger.info(f"New sequence config: {seq}")
+    @executor_decorator
+    def _find_sequences(self, names: set[str], files: Iterable[Path]) -> dict[str, Sequence]:
+        """Finds sequences by name, ignoring everything else in the files"""
+        found = {}
+        for file in sorted(files):
+            try:
+                config = SequenceConfig.model_validate(read_config_file(file, app_config=True).get("sequence", {}))
+            except Exception:
+                continue  # This was already logged when the file last changed
+            found |= {name: seq for name, seq in config.root.items() if name in names}
+        return found
 
-        # Find the apps that were previously defined by these files
-        prev_apps = set(
-            k for k, v in self.sequence_config.root.items()
-            if v.config_path in changed_files
-        )  # fmt: skip
-        for app in prev_apps:
-            if app not in cfg.root:
-                update_actions.sequences.term.add(app)
-                self.logger.info(f"Sequence config deleted: {app}")
+    async def _merge_sequences(self, update_actions: UpdateActions, new_cfg: AllAppConfig, changed_files: set[Path]) -> SequenceConfig:
+        """Merges the sequences from the changed files with the ones from the other files, and adds any changes to the update actions"""
 
-        overlaped_sequences = set(cfg.root.keys()) & existing_sequences
-        for seq_name in overlaped_sequences:
-            current_seq = self.sequence_config.root[seq_name]
-            new_seq = cfg.root[seq_name]
-            if not deep_compare(new_seq.model_dump(), current_seq.model_dump()):
+        def get_sequences(cfg: AllAppConfig) -> dict[str, Sequence]:
+            return cfg.root["sequence"].root if "sequence" in cfg.root else {}
+
+        current = get_sequences(self.app_config)
+        merged = {name: seq for name, seq in current.items() if seq.config_path not in changed_files}
+        merged |= get_sequences(new_cfg)
+
+        if removed := current.keys() - merged.keys():
+            # Another file could also define a sequence that was removed from a changed one
+            other_files = self.config_filecheck.mtimes.keys() - changed_files
+            merged |= await self._find_sequences(removed, other_files)
+
+        for seq_name in merged.keys() - current.keys():
+            self.logger.info(f"New sequence config: {seq_name}")
+            update_actions.sequences.init.add(seq_name)
+
+        for seq_name in current.keys() - merged.keys():
+            self.logger.info(f"Sequence config deleted: {seq_name}")
+            update_actions.sequences.term.add(seq_name)
+
+        for seq_name in merged.keys() & current.keys():
+            # Moving a sequence to another file doesn't change it
+            new_seq, old_seq = (seqs[seq_name].model_dump(exclude={"config_path"}) for seqs in (merged, current))
+            if not deep_compare(new_seq, old_seq):
                 self.logger.info(f"Sequence config modified: {seq_name}")
                 update_actions.sequences.reload.add(seq_name)
                 seq_eid = self.AD.sequences.normalized(seq_name)
                 update_actions.apps.reload |= self.dependency_manager.app_deps.get_dependents(seq_eid)
                 update_actions.apps.reload.remove(seq_eid)
 
+        return SequenceConfig(root=merged)
+
     async def _handle_sequence_change(self, update_actions: UpdateActions, update_mode: UpdateMode):
         # Ensure sequences are cancelled if need be
         await self.AD.sequences.remove_sequences(update_actions.sequences.term_set)
 
         # Update the sequence steps in the internal sequence entity
-        if update_actions.sequences.changes or update_mode == UpdateMode.INIT:
+        if update_actions.sequences.changes or (update_mode == UpdateMode.INIT and "sequence" in self.app_config.root):
             await self.AD.sequences.update_sequence_entities(self.sequence_config)
 
     async def create_app(self, app: str, **app_config) -> None:

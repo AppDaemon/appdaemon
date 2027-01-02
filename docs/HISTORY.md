@@ -13,6 +13,11 @@
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
+- Fix Pydantic warnings when app config changes, and sequences with service calls being rejected when they are added or changed while AppDaemon is running #2781
+- Fix sequence steps with `sleep: 0` being rejected #2786
+- Fix adding the first `sequence` while AppDaemon is running #2780
+- Fix changes to one sequence file affecting sequences in other files, and sequences not being removed with their file. Sequences in a file with an error keep working until it's fixed, and moving one to another file doesn't stop it #2784
+- Fix sequences having no entity in the `rules` namespace until they were run #2785
 
 **Breaking Changes**
 

@@ -65,7 +65,9 @@ def read_config_file(
 
         if app_config and full_cfg is not None:
             for key, cfg in full_cfg.items():
-                if key == "sequence":
+                if key == "sequence" and cfg is None:
+                    full_cfg[key] = {}
+                elif key == "sequence":
                     for seq_cfg in cfg.values():
                         seq_cfg["config_path"] = file
                 elif cfg is not None and isinstance(cfg, dict):
