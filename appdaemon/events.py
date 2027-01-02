@@ -208,12 +208,13 @@ class Events:
                 # This is the case for the admin namespace, and any other namespaces that do not have a plugin.
                 return await self.AD.events.process_event(namespace, {"event_type": event, "data": kwargs})
 
-    async def process_event(self, namespace: str, data: dict[str, Any]):
+    async def process_event(self, namespace: str, data: dict[str, Any], *, update_state: bool = True):
         """Processes an event that has been received either locally or from a plugin.
 
         Args:
             namespace (str): Namespace the event was fired in.
             data: Data associated with the event.
+            update_state: Whether to save the new state from a ``state_changed`` event. Not needed if it's already saved.
 
         Returns:
             None.
@@ -244,7 +245,8 @@ class Events:
 
                     entity_id = data["data"]["entity_id"]
 
-                    self.AD.state.set_state_simple(namespace, entity_id, data["data"]["new_state"])
+                    if update_state:
+                        self.AD.state.set_state_simple(namespace, entity_id, data["data"]["new_state"])
 
                     if self.AD.apps_enabled and namespace != "admin":
                         await self.AD.state.process_state_callbacks(namespace, data)

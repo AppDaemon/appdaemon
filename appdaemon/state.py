@@ -883,7 +883,9 @@ class State:
             # Schedule this rather than awaiting to avoid locking ourselves out
             #
             # await self.AD.events.process_event(namespace, data)
-            self.AD.loop.create_task(self.AD.events.process_event(namespace, data))
+            #
+            # The state is already saved. Saving it again later could bring back an entity that has been removed by then.
+            self.AD.loop.create_task(self.AD.events.process_event(namespace, data, update_state=False))
 
         self._record_state_revision(namespace, entity)
         return new_state
