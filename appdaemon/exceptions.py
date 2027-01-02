@@ -200,8 +200,8 @@ def validation_lines(root: BaseException, exc: ValidationError, indent: str = " 
 
 
 def unexpected_block(logger: Logger, exception: Exception):
-    lines = [f"Unexpected error: {exception}", *traceback.format_exc().splitlines()]
-    ErrorBlock(lines=lines, starts=[0, len(lines) - 1]).log(logger)
+    lines = [f"Unexpected error: {type(exception).__name__}: {exception}", *traceback.format_exc().splitlines()]
+    ErrorBlock(lines=lines, starts=[0]).log(logger)
 
 
 def get_cause_lines(chain: Iterable[Exception]) -> dict[Exception, list[traceback.FrameSummary]]:

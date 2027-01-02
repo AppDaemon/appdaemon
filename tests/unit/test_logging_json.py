@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from appdaemon import exceptions as ade
+from appdaemon.__main__ import PRE_LOGGING
 from appdaemon.logging import AppNameFormatter, JSONFormatter, Logging, LogSubscriptionHandler
 from appdaemon.models.config.log import AppDaemonLogConfig
 from pydantic import ValidationError
@@ -219,13 +220,23 @@ def test_log_subscription_receives_the_full_app_error(formatter: logging.Formatt
 def test_unexpected_error_names_its_type(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
     logs = make_logging({"error_log": {"filename": "STDOUT", "output_format": "json"}})
     try:
-        {}["state"]
-    except KeyError as e:
+        raise ValueError("first line\nsecond line")
+    except ValueError as e:
         ade.unexpected_block(logs.get_error(), e)
 
     (entry,) = json_lines(capsys.readouterr().out)
-    assert "KeyError: 'state'" in entry["message"]
+    assert entry["message"] == "Unexpected error: ValueError: first line"
     assert "Traceback" in entry["exception"]
+    assert "second line" in entry["exception"]
+
+
+def test_startup_error_has_its_details() -> None:
+    config = PRE_LOGGING["formatters"]["full"]
+    formatter = AppNameFormatter(config["fmt"], config["datefmt"], config["style"])
+    assert config["()"] is AppNameFormatter
+    record = logging.LogRecord("AppDaemon", logging.ERROR, __file__, 1, "summary", None, None)
+    record.error_block = ade.ErrorBlock("Failed to configure AppDaemon", ["ValueError: bad", "  details"])
+    assert "  details" in formatter.format(record)
 
 
 def test_logger_name_can_end_with_a_dot() -> None:

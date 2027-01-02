@@ -4,7 +4,7 @@
 
 **Features**
 
-- An error in an app is now one entry in JSON logs, and one message with the full error for `listen_log()`. Text logs look the same, but an error that is repeated right away can now be replaced by "Previous message repeated", like other messages
+- An error in an app, such as a failed callback, is now one entry in JSON logs, and one message with the full error for `listen_log()`. Text logs look the same. Log handlers that apps add themselves get a one-line summary, with the details in `record.error_block`
 
 **Fixes**
 
