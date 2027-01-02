@@ -16,10 +16,15 @@
 - Fix apps starting before the Home Assistant states were loaded or the HASS startup conditions were met
 - Fix apps starting early when one plugin reconnects while AppDaemon is still waiting for another
 - Fix the `AttributeError` when AppDaemon stops while it is still waiting for plugins
+- Fix HASS startup conditions that were already met being waited for again if the first start failed after that
+- Reconnect to Home Assistant if subscribing to its events fails
+- Close the Home Assistant connection when AppDaemon stops while the HASS plugin is reconnecting
 
 **Breaking Changes**
 
 **Changes in Behavior**
+
+- `appdaemon_startup_conditions` now really hold up the apps, so a condition that is never met stops them from starting. Apps also wait if Home Assistant's states can't be loaded
 
 ## 4.6.0 - Fix Issues Backlog (2026-12-20)
 

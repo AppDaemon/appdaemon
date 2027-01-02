@@ -10,6 +10,7 @@ import pytest
 from aiohttp import ClientResponseError
 from appdaemon.adapi import ADAPI
 from appdaemon.models.config.plugin import HASSConfig
+from appdaemon.plugin_management import PluginBase, PluginManagement
 from appdaemon.plugins.hass.exceptions import HassConnectionError
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.state import State
@@ -81,6 +82,34 @@ async def test_none_complete_state_closes_websocket_without_starting_plugin():
     plugin.notify_plugin_started.assert_not_awaited()
     plugin.ready_event.set.assert_not_called()
     plugin.ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active", "connected", "stopped"),
+    [(True, False, True), (False, True, True), (False, False, False)],
+)
+async def test_stop_skips_plugins_that_are_down(active: bool, connected: bool, stopped: bool):
+    """Stopping MQTT during an outage would block the event loop until its connection attempt times out."""
+
+    class StubPlugin(PluginBase):
+        get_updates = get_complete_state = None
+        stop = AsyncMock()
+
+    plugin = object.__new__(StubPlugin)
+    plugin.name = "stub"
+    plugin.connect_event = asyncio.Event()
+    if connected:
+        plugin.connect_event.set()
+    manager = object.__new__(PluginManagement)
+    manager.AD = MagicMock()
+    manager.AD.callbacks.clear_callbacks = AsyncMock()
+    manager.logger = MagicMock()
+    manager.plugin_objs = {"default": {"object": plugin, "active": active, "name": "stub"}}
+
+    await manager.stop()
+
+    assert plugin.stop.await_count == stopped
 
 
 @pytest.mark.asyncio

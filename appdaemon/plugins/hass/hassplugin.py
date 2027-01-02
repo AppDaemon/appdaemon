@@ -28,7 +28,7 @@ from appdaemon.utils.misc import deep_compare
 from appdaemon.utils.parse import parse_timedelta
 from appdaemon.utils.str import format_timedelta, time_str
 
-from .exceptions import HAEventsSubError, HassConnectionError
+from .exceptions import HassConnectionError
 from .utils import ServiceCallStatus, hass_check
 
 
@@ -244,10 +244,10 @@ class HassPlugin(PluginBase):
                     "Subscribed to Home Assistant events from the websocket in %s",
                     format_timedelta(ad_duration),
                 )
-            case {"success": False, "error": {"code": code, "message": msg}}:
-                raise HAEventsSubError(code, msg)
             case _:
-                raise HAEventsSubError(-1, f"Unknown response from subscribe_events: {res}")
+                self.logger.warning("Failed to subscribe to Home Assistant events; reconnecting: %s", res)
+                await self.ws.close()
+                return
 
         self._create_maintenance_task(self.looped_coro(self.get_hass_config, self.config.config_sleep_time.total_seconds()), name="get_hass_config loop")
         self._create_maintenance_task(self.looped_coro(self.get_hass_services, self.config.services_sleep_time.total_seconds()), name="get_hass_services loop")
@@ -539,47 +539,47 @@ class HassPlugin(PluginBase):
         if conditions is None:
             return
 
-        self.startup_conditions = []
+        # A condition only has to be met once, so keep the ones that were met before a failed first start
+        self.startup_conditions = [c for c in self.startup_conditions if self.first_time and c.conditions_met]
+        already_met = [c.conditions for c in self.startup_conditions]
 
         if event := conditions.event:
-            self.logger.info(f"Adding startup event condition: {event}")
             event_cond_data = event.model_dump(exclude_unset=True)
-            self.startup_conditions.append(StartupWaitCondition(event_cond_data))
+            if event_cond_data not in already_met:
+                self.logger.info(f"Adding startup event condition: {event}")
+                self.startup_conditions.append(StartupWaitCondition(event_cond_data))
 
         if cond := conditions.state:
-            current_state = await self.check_for_entity(cond.entity, local=False)
-            if cond.value is None:
-                match current_state:
-                    case dict():
-                        self.logger.info(f"Startup state condition already met: {cond.entity} exists")
-                    case False:
-                        # Wait for entity to exist
-                        self.startup_conditions.append(
-                            StartupWaitCondition(
-                                {"event_type": "state_changed", "data": {"entity_id": cond.entity}},
-                            )
-                        )
-            else:
-                data = cond.model_dump(exclude_unset=True)
-                if isinstance(current_state, dict) and deep_compare(data["value"], current_state):
+            data = cond.model_dump(exclude_unset=True)
+            state_cond_data = {"event_type": "state_changed", "data": {"entity_id": cond.entity}}
+            if cond.value is not None:
+                state_cond_data["data"]["new_state"] = data["value"]
+
+            if state_cond_data not in already_met:
+                state_condition = StartupWaitCondition(state_cond_data)
+                current_state = await self.check_for_entity(cond.entity, local=False)
+                if cond.value is None:
+                    met = current_state is not False  # only wait if the entity doesn't exist
+                else:
+                    met = isinstance(current_state, dict) and deep_compare(data["value"], current_state)
+
+                if met:
                     self.logger.info(f"Startup state condition already met: {data}")
+                    state_condition.event.set()
                 else:
                     self.logger.info(f"Adding startup state condition: {data}")
-                    self.startup_conditions.append(
-                        StartupWaitCondition(
-                            {"event_type": "state_changed", "data": {"entity_id": cond.entity, "new_state": data["value"]}},
-                        )
-                    )
+                self.startup_conditions.append(state_condition)
+
+        if (delay := conditions.delay) and {"delay": delay} not in already_met:
+            self.logger.info(f"Adding a {delay:.0f}s delay to the {self.name} startup")
+            delay_condition = StartupWaitCondition({"delay": delay})
+            self.startup_conditions.append(delay_condition)
+            self.AD.loop.call_later(delay, delay_condition.event.set)
 
         tasks: list[asyncio.Task[Literal[True] | None]] = [
             self._create_maintenance_task(cond.event.wait(), name=f"startup condition: {cond}")
             for cond in self.startup_conditions
         ]  # fmt: skip
-
-        if delay := conditions.delay:
-            self.logger.info(f"Adding a {delay:.0f}s delay to the {self.name} startup")
-            task = self._create_maintenance_task(self.AD.utility.sleep(delay, timeout_ok=True), name="startup delay")
-            tasks.append(task)
 
         self.logger.info(f"Waiting for {len(tasks)} startup condition tasks after {self.time_str()}")
         if tasks:
