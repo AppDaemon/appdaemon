@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, RootModel, Tag, field_validator
+from pydantic import BaseModel, Discriminator, Field, RootModel, Tag, ValidationError, field_validator
 from pydantic_core import PydanticUndefinedType
 
 from appdaemon import exceptions as ade
@@ -88,6 +88,38 @@ AppOrGlobal = Annotated[
 ]
 
 
+def invalid_reason(name: str, cfg: Any) -> str:
+    """Describes why a definition isn't valid, without including any of its values because they can be secrets."""
+    match name:
+        case "global_modules":
+            model = GlobalModules
+        case "sequence":
+            model = SequenceConfig
+        case _ if not isinstance(cfg, dict):
+            return "it's empty" if cfg is None else "it isn't a dictionary"
+        case _:
+            model = GlobalModule if discriminate_app(cfg) == "global" else AppConfig
+            cfg = {**cfg, "name": name}
+
+    try:
+        model.model_validate(cfg)
+    except ValidationError as e:
+        return ade.describe_validation_errors(e)
+    except Exception as e:
+        return type(e).__name__
+    return "unknown reason"
+
+
+def summarize_skipped(skipped: dict[str, list[str]], max_names: int = 5) -> str:
+    """Lists the names for each reason, shortened because files with other data can have many keys."""
+
+    def name_list(names: list[str]) -> str:
+        res = ", ".join(f"'{name}'" for name in names[:max_names])
+        return f"{res} and {extra} more" if (extra := len(names) - max_names) > 0 else res
+
+    return "; ".join(f"{name_list(names)} ({reason})" for reason, names in skipped.items())
+
+
 class AllAppConfig(RootModel):
     root: dict[
         str | Literal["global_modules", "sequence"],
@@ -100,6 +132,9 @@ class AllAppConfig(RootModel):
         values = deepcopy(values)
         if not isinstance(values, PydanticUndefinedType):
             for app_name, cfg in values.items():
+                if app_name not in ("global_modules", "sequence") and not isinstance(cfg, dict):
+                    raise ade.BadAppConfig(app_name, cfg, invalid_reason(app_name, cfg))
+
                 try:
                     match app_name:
                         case "global_modules":
@@ -109,8 +144,8 @@ class AllAppConfig(RootModel):
                         case _:
                             cfg["name"] = app_name
                             values[app_name] = cfg
-                except Exception:
-                    raise ade.BadAppConfig(app_name, cfg)
+                except Exception as exc:
+                    raise ade.BadAppConfig(app_name, cfg) from exc
             return values
 
     def __getitem__(self, key: str):
@@ -134,11 +169,13 @@ class AllAppConfig(RootModel):
 
         cfg = {}
         for p in paths:
+            skipped: dict[str, list[str]] = {}
             try:
                 for new, new_cfg in read_config_file(p, app_config=True).items():
                     try:
                         cls.model_validate({new: new_cfg})
                     except Exception:
+                        skipped.setdefault(invalid_reason(new, new_cfg), []).append(new)
                         continue
 
                     if new in cfg:
@@ -153,6 +190,9 @@ class AllAppConfig(RootModel):
                                 cfg[new].update(new_cfg)
                     else:
                         cfg[new] = new_cfg
+
+                if skipped:
+                    logging.getLogger("AppDaemon").warning(f"Skipped invalid config in {p}: {summarize_skipped(skipped)}")
             except ade.ConfigReadFailure as e:
                 logging.getLogger("AppDaemon").warning(f"Failed to read file: {e}")
                 continue

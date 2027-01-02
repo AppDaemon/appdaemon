@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, BeforeValidator, Discriminator, Field, RootModel, Tag, WrapSerializer, model_validator
+from pydantic_core import PydanticCustomError
 
 from ... import exceptions as ade
 from .common import ParsedTimedelta
@@ -39,7 +40,10 @@ class ServiceCallStep(SequenceStep, extra="allow"):
     @classmethod
     def split_domain(cls, data: dict):
         if isinstance(data, dict) and not data.get("domain"):
-            data["domain"], data["service"] = data["service"].split("/", 2)
+            service = str(data["service"])
+            if service.count("/") != 1:
+                raise PydanticCustomError("service_format", "'{service}' should be in the form 'domain/service'", {"service": service})
+            data["domain"], data["service"] = service.split("/")
         return data
 
 
@@ -55,7 +59,8 @@ def service_call_validator(v: dict[str, dict[str, Any]]):
         v[service]["service"] = service
         return v[service]
     except Exception:
-        raise ade.BadSequenceStepDefinition(v)
+        # Pydantic adds the sequence and step number to this type of error
+        raise PydanticCustomError("sequence_step", "{reason}", {"reason": str(ade.BadSequenceStepDefinition(v))}) from None
 
 
 def service_call_serializer(value: Any, handler, info):

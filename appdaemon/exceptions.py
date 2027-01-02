@@ -5,11 +5,12 @@ Custom exceptions used by AppDaemon and helper functions to format them in the l
 import asyncio
 import functools
 import inspect
+import linecache
 import logging
 import sys
 import traceback
 from abc import ABC
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -82,6 +83,8 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
             case UnknownTimeZoneError() if exc == chain[0]:
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 logger.error(f"{indent}  The specified time zone is not recognized. Check your 'time_zone' setting.")
+            case ValidationError() if i > 0 and isinstance(chain[i - 1], BadAppConfig):
+                continue  # BadAppConfig has already listed these errors
             case ValidationError():
                 validation_block(chain[0], exc, logger, indent)
             case AppDaemonException():
@@ -112,18 +115,25 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
                     if file_path.is_relative_to(app_dir.parent):
                         file = file_path.relative_to(app_dir.parent)
                         logger.error(f"{indent}  line {frame.lineno} in {file.name}")
-                        logger.error(f"{indent}  {frame._line.rstrip()}")
-                        error_len = frame.end_colno - frame.colno
-                        logger.error(f"{indent}  {' ' * (frame.colno - 1)}{'^' * error_len}")
+                        if source := linecache.getline(frame.filename, frame.lineno or 0).rstrip():
+                            logger.error(f"{indent}  {source}")
+                            if frame.colno is not None and frame.end_lineno == frame.lineno:
+                                # Column numbers are UTF-8 byte offsets in the loaded code. If the file has changed
+                                # since, they can be past the end of the line or inside a character.
+                                start, end = (len(source.encode()[:col].decode(errors="replace")) for col in (frame.colno, frame.end_colno))
+                                if end > start:
+                                    logger.error(f"{indent}  {' ' * start}{'^' * (end - start)}")
             case SyntaxError():
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
-                logger.error(f"{indent}  {exc.text.rstrip()}")
+                # Some errors, like a null byte in the file, have no source line
+                if exc.text and exc.offset:
+                    logger.error(f"{indent}  {exc.text.rstrip()}")
 
-                if exc.end_offset == 0:
-                    error_len = len(exc.text) - exc.offset
-                else:
-                    error_len = exc.end_offset - exc.offset
-                logger.error(f"{indent}  {' ' * (exc.offset - 1)}{'^' * error_len}")
+                    if exc.end_offset in (None, 0, -1):
+                        error_len = len(exc.text) - exc.offset
+                    else:
+                        error_len = exc.end_offset - exc.offset
+                    logger.error(f"{indent}  {' ' * (exc.offset - 1)}{'^' * error_len}")
             case _:
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 if tb := traceback.extract_tb(exc.__traceback__):
@@ -137,6 +147,19 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
     logger.error("=" * width)
 
 
+def describe_validation_error(error: Mapping[str, Any]) -> str:
+    """Say where a validation error is and what's wrong, without the value because it can be a secret."""
+    # Messages with these in their context can contain the value
+    generic = error.get("ctx", {}).keys() & {"error", "tag", "discriminator"}
+    msg = "Invalid value" if generic else error["msg"]
+    loc = ".".join(map(str, error["loc"]))
+    return f"{loc}: {msg}" if loc else msg
+
+
+def describe_validation_errors(exc: ValidationError, separator: str = ", ") -> str:
+    return separator.join(map(describe_validation_error, exc.errors()))
+
+
 def validation_block(root: BaseException, exc: ValidationError, logger: Logger, indent: str = "    ") -> None:
     """Generate a user-friendly block of text for a ValidationError."""
     for error in exc.errors():
@@ -144,11 +167,14 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
             case {"msg": str(msg), "type": str(type_), "loc": loc}:
                 match root:
                     case BadAppConfigFile():
-                        app_name, *_, field = loc
-                        if type_ == "missing" and field in ("module", "class"):
-                            logger.error(f"{indent}App config error in '{app_name}', missing field '{field}'")
-                        # There's a bunch of other types of validation errors that could come up here, but
-                        # most of them are just confusing to the user, so we skip them.
+                        match loc:
+                            case (app_name, *_, "module" | "class" as field) if type_ == "missing":
+                                logger.error(f"{indent}App config error in '{app_name}', missing field '{field}'")
+                            case (app_name, str(branch), _, *field) if branch.startswith("tagged-union"):
+                                reason = describe_validation_error({**error, "loc": field})
+                                logger.error(f"{indent}App config error in '{app_name}', {reason}")
+                        # The other errors come from trying the config as a sequence or global_modules, which would
+                        # only confuse the user, so we skip them.
                     case _:
                         # This is an error with appdaemon config, not app config
                         field_name = '.'.join(map(str, loc))
@@ -163,7 +189,8 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
                             case "value_error":
                                 logger.error(f"{indent}{msg}")
                             case "url_parsing" | "url_scheme":
-                                logger.error(f"{indent}Invalid URL for {field_name}: {input_}")
+                                # Leave out the URL because it can contain a password
+                                logger.error(f"{indent}Invalid URL for {field_name}: {msg}")
                             case _:
                                 logger.error(f"{indent}'{type_}' error from {loc}")
             case _:
@@ -344,11 +371,14 @@ class EventCallbackFail(AppCallbackFail):
     event: str | None = None
 
     def __str__(self):
-        res = super().__str__(f"Scheduled callback failed for app '{self.app_name}'")
+        if self.event is None:
+            res = super().__str__(f"Event callback failed for app '{self.app_name}'")
+        else:
+            res = super().__str__(f"Event callback failed for '{self.event}' from '{self.app_name}'")
 
         if isinstance(self.__cause__, TypeError):
             res += f"\n{self.__cause__}"
-            res += "\nState callbacks should have the following signature:"
+            res += "\nEvent callbacks should have the following signature:"
             res += "\n  my_callback(self, event_name, data, **kwargs):"
             res += "\nSee https://appdaemon.readthedocs.io/en/latest/APPGUIDE.html#event-callbacks for more information"
         return res
@@ -367,9 +397,16 @@ class CallbackException(AppDaemonException):
 class BadAppConfig(AppDaemonException):
     app_name: Path
     cfg: Any
+    reason: str | None = None
 
     def __str__(self):
-        return f"The key/value pair of {self.app_name}={self.cfg} is not valid"
+        # The config can contain secrets, so only say where the problem is
+        res = f"The config for '{self.app_name}' is not valid"
+        if self.reason:
+            res += f": {self.reason}"
+        if isinstance(self.__cause__, ValidationError):
+            res += "\n" + describe_validation_errors(self.__cause__, "\n")
+        return res
 
 
 @dataclass
@@ -630,13 +667,25 @@ class BadSequenceStepDefinition(AppDaemonException):
     step: Any
 
     def __str__(self):
-        return f"Bad sequence step definition: {self.step}"
+        # The arguments can contain secrets, so only include the names
+        names = ", ".join(f"'{key}'" for key in self.step) if isinstance(self.step, dict) else ""
+        res = "Bad sequence step definition"
+        if names:
+            res += f" for {names}"
+        return f"{res}: expected a service name with a dictionary of arguments"
 
 
 @dataclass
 class SequenceStepExecutionFail(AppDaemonException):
     n: int
     step: Any
+
+    def __str__(self):
+        # The arguments can contain secrets, so only include the service
+        res = f"Failed to execute sequence step {self.n}"
+        if service := getattr(self.step, "service", None):
+            res += f": {self.step.domain}/{service}"
+        return res
 
 
 @dataclass
