@@ -78,7 +78,7 @@ class Sequences:
                 # Entities will get created if they don't exist
                 await self.set_state(
                     entity_id=self.normalized(seq_name),
-                    state="idle",
+                    state="active" if await self.sequence_running(seq_name) else "idle",
                     friendly_name=cfg.name or seq_name,
                     loop=cfg.loop,
                     steps=cfg.steps,
@@ -165,7 +165,9 @@ class Sequences:
                 if not loop:
                     break
         finally:
-            await self.set_state(entity_id, "idle")
+            # The entity is already gone if the sequence was removed while it was running
+            if self.sequence_exists(entity_id):
+                await self.set_state(entity_id, "idle")
 
     async def _exec_step(self, step: SequenceStep, default_namespace: str, calling_app: str):
         match step:
