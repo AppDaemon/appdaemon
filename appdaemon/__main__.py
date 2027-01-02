@@ -233,7 +233,7 @@ def parse_config(args: argparse.Namespace) -> MainConfig:
 
     # Conditionally assign time-related parameters
     for attr in ("timewarp", "starttime", "endtime"):
-        if value := getattr(args, attr):
+        if (value := getattr(args, attr)) is not None:
             ad_kwargs[attr] = value
 
     # Set log level with fallback
