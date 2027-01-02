@@ -59,7 +59,8 @@ def service_call_validator(v: dict[str, dict[str, Any]]):
         v[service]["service"] = service
         return v[service]
     except Exception:
-        raise ade.BadSequenceStepDefinition(v)
+        # Pydantic adds the sequence and step number to this type of error
+        raise PydanticCustomError("sequence_step", "{reason}", {"reason": str(ade.BadSequenceStepDefinition(v))}) from None
 
 
 def service_call_serializer(value: Any, handler, info):

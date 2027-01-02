@@ -105,8 +105,6 @@ def invalid_reason(name: str, cfg: Any) -> str:
         model.model_validate(cfg)
     except ValidationError as e:
         return ade.describe_validation_errors(e)
-    except ade.BadSequenceStepDefinition:
-        return "a sequence step isn't valid"
     except Exception as e:
         return type(e).__name__
     return "unknown reason"

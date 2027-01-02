@@ -83,6 +83,8 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
             case UnknownTimeZoneError() if exc == chain[0]:
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 logger.error(f"{indent}  The specified time zone is not recognized. Check your 'time_zone' setting.")
+            case ValidationError() if i > 0 and isinstance(chain[i - 1], BadAppConfig):
+                continue  # BadAppConfig has already listed these errors
             case ValidationError():
                 validation_block(chain[0], exc, logger, indent)
             case AppDaemonException():

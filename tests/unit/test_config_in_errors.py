@@ -8,10 +8,10 @@ from appdaemon import exceptions as ade
 from appdaemon.app_management import AppManagement
 from appdaemon.models.config.app import AllAppConfig, AppConfig
 from appdaemon.models.config.http import HTTPConfig
-from appdaemon.models.config.sequence import Sequence
+from appdaemon.models.config.sequence import Sequence, SequenceConfig
 from appdaemon.sequences import Sequences
 from appdaemon.utils.functools import warning_decorator
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 
 pytestmark = [pytest.mark.ci, pytest.mark.unit]
 
@@ -71,12 +71,12 @@ async def test_invalid_inline_sequence_is_logged_without_values(caplog):
 
 
 @pytest.mark.asyncio
-async def test_bad_inline_step_is_logged_without_values(tmp_path: Path, caplog):
+async def test_bad_inline_step_is_logged_without_values(caplog):
     sequences = object.__new__(Sequences)
-    with ade.exception_context(logging.getLogger("Error"), tmp_path):
-        await sequences.run_sequence("app", "default", [{"lock/unlock": "my-secret"}])
+    sequences.logger = logging.getLogger("test.sequences")
+    await sequences.run_sequence("app", "default", [{"lock/unlock": "my-secret"}])
 
-    assert "Failed to execute sequence" in caplog.text
+    assert "Error creating inline sequence" in caplog.text
     assert "step definition for 'lock/unlock'" in caplog.text
     assert "my-secret" not in caplog.text
 
@@ -138,3 +138,36 @@ def test_invalid_url_is_logged_without_password(tmp_path: Path, caplog, url: str
     assert "Invalid URL for url" in caplog.text
     assert reason in caplog.text
     assert "my-secret" not in caplog.text
+
+
+def test_bad_sequence_step_says_where_it_is() -> None:
+    with pytest.raises(ValidationError) as exc:
+        SequenceConfig.model_validate({"good": {"steps": [{"sleep": 1}]}, "bad": {"steps": [{"sleep": 1}, {"light/toggle": None}]}})
+
+    assert ade.describe_validation_errors(exc.value) == (
+        "bad.steps.1.service_call: Bad sequence step definition for 'light/toggle': expected a service name with a dictionary of arguments"
+    )
+
+
+def test_errors_are_only_listed_once(caplog: pytest.LogCaptureFixture) -> None:
+    step = {"light/toggle": {"loop_step": {"times": "my-secret", "interval": 1}}}
+    with pytest.raises(ade.BadAppConfig) as exc:
+        AllAppConfig.model_validate({"sequence": {"hall": {"steps": [step]}}})
+
+    ade.user_exception_block(logging.getLogger("Error"), exc.value, Path("/apps"))
+    assert caplog.text.count("loop_step.times") == 1
+    assert "my-secret" not in caplog.text
+
+
+def test_custom_validator_messages_are_hidden() -> None:
+    class Model(BaseModel):
+        token: str
+
+        @field_validator("token")
+        @classmethod
+        def check(cls, value: str) -> str:
+            raise ValueError(f"bad {value}")
+
+    with pytest.raises(ValidationError) as exc:
+        Model(token="my-secret")
+    assert ade.describe_validation_errors(exc.value) == "token: Invalid value"
