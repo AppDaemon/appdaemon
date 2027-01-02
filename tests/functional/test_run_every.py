@@ -117,6 +117,9 @@ async def test_run_every(
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name, "_scheduler"]) as (ad, caplog):
         await asyncio.sleep(run_time.total_seconds())
+        # The times below are only approximate, so check the exact interval here
+        (timer,) = ad.sched.schedule[app_name].values()
+        assert timer["interval"] == interval
 
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
@@ -154,7 +157,7 @@ async def test_now_immediate(
     assert results.num_calls > 0
     match start:
         case "now":
-            assert (results.start_delay - interval) <= TOLERANCE
+            assert abs(results.start_delay - interval) <= TOLERANCE
         case "immediate":
             assert results.start_delay <= TOLERANCE
 
