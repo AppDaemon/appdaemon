@@ -113,12 +113,14 @@ def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | N
                     if file_path.is_relative_to(app_dir.parent):
                         file = file_path.relative_to(app_dir.parent)
                         logger.error(f"{indent}  line {frame.lineno} in {file.name}")
-                        if source := linecache.getline(frame.filename, frame.lineno).rstrip():
+                        if source := linecache.getline(frame.filename, frame.lineno or 0).rstrip():
                             logger.error(f"{indent}  {source}")
                             if frame.colno is not None and frame.end_lineno == frame.lineno:
-                                # Column numbers are UTF-8 byte offsets
-                                start, end = (len(source.encode()[:col].decode()) for col in (frame.colno, frame.end_colno))
-                                logger.error(f"{indent}  {' ' * start}{'^' * (end - start)}")
+                                # Column numbers are UTF-8 byte offsets in the loaded code. If the file has changed
+                                # since, they can be past the end of the line or inside a character.
+                                start, end = (len(source.encode()[:col].decode(errors="replace")) for col in (frame.colno, frame.end_colno))
+                                if end > start:
+                                    logger.error(f"{indent}  {' ' * start}{'^' * (end - start)}")
             case SyntaxError():
                 logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
                 # Some errors, like a null byte in the file, have no source line

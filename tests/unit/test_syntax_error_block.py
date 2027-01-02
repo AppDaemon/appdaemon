@@ -18,6 +18,11 @@ pytestmark = [
             id="no source line",
         ),
         pytest.param(
+            SyntaxError("invalid syntax", ("bad.py", 1, None, "x = (1\n")),
+            ["SyntaxError: invalid syntax (bad.py, line 1)"],
+            id="no offset",
+        ),
+        pytest.param(
             SyntaxError("invalid syntax", ("bad.py", 1, 7, "def f(:\n", 1, 8)),
             ["SyntaxError: invalid syntax (bad.py, line 1)", "  def f(:", "        ^"],
             id="ordinary",
