@@ -4,6 +4,8 @@
 
 **Features**
 
+- An error in an app, such as a failed callback, is now one entry in JSON logs, and one message with the full error for `listen_log()`. Text logs look the same. Log handlers that apps add themselves get a one-line summary, with the details in `record.error_block`
+
 **Fixes**
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery

@@ -29,7 +29,7 @@ from .appdaemon import AppDaemon
 from .dependency_manager import DependencyManager
 from .exceptions import NoADConfig
 from .http import HTTP
-from .logging import Logging, configure_utf8_streams
+from .logging import AppNameFormatter, Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
 from .utils.misc import deprecation_warnings
@@ -60,7 +60,8 @@ PRE_LOGGING = {
             "style": "{",
         },
         "full": {
-            "format": "{asctime}.{msecs:03.0f} {levelname} AppDaemon: {message}",
+            "()": AppNameFormatter,
+            "fmt": "{asctime}.{msecs:03.0f} {levelname} AppDaemon: {message}",
             "style": "{",
             "datefmt": "%Y-%m-%d %H:%M:%S",
         },

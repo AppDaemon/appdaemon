@@ -15,7 +15,9 @@ pytestmark = [pytest.mark.ci, pytest.mark.unit]
 
 
 def warnings_and_errors(caplog):
-    return "\n".join(record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING)
+    records = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    details = [line for record in records if (block := getattr(record, "error_block", None)) for line in block.lines]
+    return "\n".join([record.getMessage() for record in records] + details)
 
 
 def hass_plugin():

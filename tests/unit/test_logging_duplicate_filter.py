@@ -1,6 +1,7 @@
 from collections.abc import Callable
 
 import pytest
+from appdaemon.exceptions import ErrorBlock
 from appdaemon.logging import Logging
 
 pytestmark = [
@@ -76,3 +77,22 @@ def test_logger_has_one_duplicate_filter(make_logging: Callable[[dict], Logging]
     logger = logs.config["main_log"]["logger"]
 
     assert sum(type(f).__name__ == "DuplicateFilter" for f in logger.filters) == 1
+
+
+def test_different_errors_with_the_same_summary_are_logged(make_logging: Callable[[dict], Logging], capsys: pytest.CaptureFixture[str]) -> None:
+    logs = make_logging({"error_log": {"filename": "STDOUT", "format": "{message}", "filter_threshold": 1, "filter_timeout": 60}})
+    logger = logs.get_error()
+
+    for room in ("kitchen", "bathroom", "bathroom"):
+        ErrorBlock("Failed", ["KeyError: 'state'", f"  reading {room}"], [0]).log(logger)
+    logger.error("next line")
+
+    lines = [line.strip() for line in _lines(capsys.readouterr().out) if "=" not in line]
+    assert lines == [
+        "KeyError: 'state'",
+        "reading kitchen",
+        "KeyError: 'state'",
+        "reading bathroom",
+        "Previous message repeated 1 times",
+        "next line",
+    ]

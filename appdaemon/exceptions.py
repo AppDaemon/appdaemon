@@ -9,9 +9,9 @@ import logging
 import sys
 import traceback
 from abc import ABC
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from logging import Logger
 from pathlib import Path
@@ -56,89 +56,118 @@ def exception_handler(appdaemon: "AppDaemon", loop: asyncio.AbstractEventLoop, c
             logging.getLogger("Error").error(f"Unhandled exception in event loop: {context}")
 
 
+@dataclass
+class ErrorBlock:
+    """Description of an error, logged as a single message. The formatters decide how to show it."""
+
+    header: str | None = None
+    lines: list[str] = field(default_factory=list)
+    starts: list[int] = field(default_factory=list)
+    """Index of the first line for each exception in the chain"""
+
+    WIDTH = 75
+
+    @property
+    def summary(self) -> str:
+        """The header, and the first line of the first and last exceptions."""
+        first_lines = [self.lines[i].strip().partition("\n")[0] for i in sorted(set(self.starts)) if i < len(self.lines)]
+        parts = [self.header, *first_lines[:1], *first_lines[1:][-1:]]
+        return ": ".join(part for part in parts if part) or "Unknown error"
+
+    @property
+    def text(self) -> str:
+        """The whole error, for apps that listen to the log."""
+        return "\n".join([self.header, *self.lines] if self.header else self.lines) or self.summary
+
+    def bordered_lines(self) -> list[str]:
+        border = "=" * self.WIDTH
+        top = f"{'=' * 5}  {self.header}  {'=' * (self.WIDTH - 9 - len(self.header))}" if self.header is not None else border
+        return [top, *self.lines, border]
+
+    def log(self, logger: Logger) -> None:
+        logger.error("%s", self.summary, extra={"error_block": self})
+
+
 def user_exception_block(logger: Logger, exception: Exception, app_dir: Path | None = None, header: str | None = None):
-    """Generate a user-friendly block of text for an exception.
+    """Log a user-friendly description of an exception.
 
     Gets the whole chain of exception causes to decide what to do.
     """
-    width = 75
-    spacing = 4
-    inset = 5
-    if header is not None:
-        header = f"{'=' * inset}  {header}  {'=' * (width - spacing - inset - len(header))}"
-    else:
-        header = "=" * width
-    logger.error(header)
+    block = ErrorBlock(header)
+    try:
+        add_error_lines(block, logger, exception, app_dir)
+    finally:
+        block.log(logger)  # Even if only part of the error could be described
 
+
+def add_error_lines(block: ErrorBlock, logger: Logger, exception: Exception, app_dir: Path | None) -> None:
+    lines = block.lines
     chain = get_exception_cause_chain(exception)
 
     for i, exc in enumerate(chain):
         indent = " " * i * 2
+        block.starts.append(len(lines))
 
         match exc:
             case AssertionError():
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
                 continue
             case UnknownTimeZoneError() if exc == chain[0]:
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
-                logger.error(f"{indent}  The specified time zone is not recognized. Check your 'time_zone' setting.")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}  The specified time zone is not recognized. Check your 'time_zone' setting.")
             case ValidationError():
-                validation_block(chain[0], exc, logger, indent)
+                lines.extend(validation_lines(chain[0], exc, indent))
             case AppDaemonException():
                 assert app_dir is not None, "app_dir is required to format exception block"
                 if isinstance(exc, AppCallbackFail):
                     logger.debug("Callback arguments: args=%s kwargs=%s", exc.funcref.args, exc.funcref.keywords)
                 for i, line in enumerate(str(exc).splitlines()):
                     if i == 0:
-                        logger.error(f"{indent}{exc.__class__.__name__}: {line}")
+                        lines.append(f"{indent}{exc.__class__.__name__}: {line}")
                     else:
-                        logger.error(f"{indent}  {line}")
+                        lines.append(f"{indent}  {line}")
 
                 if user_line := get_user_line(exc, app_dir):
                     for line, filename, func_name in list(user_line)[::-1]:
-                        logger.error(f"{indent}{filename} line {line} in {func_name}")
+                        lines.append(f"{indent}{filename} line {line} in {func_name}")
             case ClientConnectorError() | ConnectionTimeoutError():
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
                 break
             case OSError() if str(exc).endswith("address already in use"):
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
             case NameError() | ImportError():
                 assert app_dir is not None, "app_dir is required to format exception block"
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
                 if tb := traceback.extract_tb(exc.__traceback__):
                     frame = tb[-1]
                     file_path = Path(frame.filename)
                     # Only show file details if it's in the user's app directory
                     if file_path.is_relative_to(app_dir.parent):
                         file = file_path.relative_to(app_dir.parent)
-                        logger.error(f"{indent}  line {frame.lineno} in {file.name}")
-                        logger.error(f"{indent}  {frame._line.rstrip()}")
+                        lines.append(f"{indent}  line {frame.lineno} in {file.name}")
+                        lines.append(f"{indent}  {frame._line.rstrip()}")
                         error_len = frame.end_colno - frame.colno
-                        logger.error(f"{indent}  {' ' * (frame.colno - 1)}{'^' * error_len}")
+                        lines.append(f"{indent}  {' ' * (frame.colno - 1)}{'^' * error_len}")
             case SyntaxError():
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
-                logger.error(f"{indent}  {exc.text.rstrip()}")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}  {exc.text.rstrip()}")
 
                 if exc.end_offset == 0:
                     error_len = len(exc.text) - exc.offset
                 else:
                     error_len = exc.end_offset - exc.offset
-                logger.error(f"{indent}  {' ' * (exc.offset - 1)}{'^' * error_len}")
+                lines.append(f"{indent}  {' ' * (exc.offset - 1)}{'^' * error_len}")
             case _:
-                logger.error(f"{indent}{exc.__class__.__name__}: {exc}")
+                lines.append(f"{indent}{exc.__class__.__name__}: {exc}")
                 if tb := traceback.extract_tb(exc.__traceback__):
                     # filtered = (fs for fs in tb if 'appdaemon' in fs.filename)
                     # filtered = tb
                     # ss = traceback.StackSummary.from_list(filtered)
-                    lines = (line for fl in tb.format() for line in fl.splitlines())
-                    for line in lines:
-                        logger.error(f"{indent}{line}")
-
-    logger.error("=" * width)
+                    lines.extend(f"{indent}{line}" for fl in tb.format() for line in fl.splitlines())
 
 
-def validation_block(root: BaseException, exc: ValidationError, logger: Logger, indent: str = "    ") -> None:
-    """Generate a user-friendly block of text for a ValidationError."""
+def validation_lines(root: BaseException, exc: ValidationError, indent: str = "    ") -> Iterator[str]:
+    """Generate user-friendly lines of text for a ValidationError."""
     for error in exc.errors():
         match error:
             case {"msg": str(msg), "type": str(type_), "loc": loc}:
@@ -146,7 +175,7 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
                     case BadAppConfigFile():
                         app_name, *_, field = loc
                         if type_ == "missing" and field in ("module", "class"):
-                            logger.error(f"{indent}App config error in '{app_name}', missing field '{field}'")
+                            yield f"{indent}App config error in '{app_name}', missing field '{field}'"
                         # There's a bunch of other types of validation errors that could come up here, but
                         # most of them are just confusing to the user, so we skip them.
                     case _:
@@ -155,28 +184,24 @@ def validation_block(root: BaseException, exc: ValidationError, logger: Logger, 
                         input_ = error.get("input")
                         match type_:
                             case "missing":
-                                logger.error(f"{indent}Missing required field: {field_name}")
+                                yield f"{indent}Missing required field: {field_name}"
                             case "extra_forbidden":
-                                logger.error(f"{indent}Unknown field: {field_name}")
+                                yield f"{indent}Unknown field: {field_name}"
                             case "float_parsing" | "int_parsing":
-                                logger.error(f"{indent}Invalid value for {field_name}: {input_}")
+                                yield f"{indent}Invalid value for {field_name}: {input_}"
                             case "value_error":
-                                logger.error(f"{indent}{msg}")
+                                yield f"{indent}{msg}"
                             case "url_parsing" | "url_scheme":
-                                logger.error(f"{indent}Invalid URL for {field_name}: {input_}")
+                                yield f"{indent}Invalid URL for {field_name}: {input_}"
                             case _:
-                                logger.error(f"{indent}'{type_}' error from {loc}")
+                                yield f"{indent}'{type_}' error from {loc}"
             case _:
-                logger.error(f"{indent}{error}")
+                yield f"{indent}{error}"
 
 
 def unexpected_block(logger: Logger, exception: Exception):
-    logger.error("=" * 75)
-    logger.error(f"Unexpected error: {exception}")
-    formatted = traceback.format_exc()
-    for line in formatted.splitlines():
-        logger.error(line)
-    logger.error("=" * 75)
+    lines = [f"Unexpected error: {type(exception).__name__}: {exception}", *traceback.format_exc().splitlines()]
+    ErrorBlock(lines=lines, starts=[0]).log(logger)
 
 
 def get_cause_lines(chain: Iterable[Exception]) -> dict[Exception, list[traceback.FrameSummary]]:

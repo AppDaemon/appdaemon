@@ -457,6 +457,7 @@ With ``output_format: json``, each line is a JSON object like this:
 
 ``timestamp`` is ISO 8601 with a UTC offset and, like ``{asctime}``, follows AppDaemon's time zone and time travel. ``app`` is the same value as ``{appname}``.
 When an exception is logged, its traceback is added as ``exception``, and a requested stack trace as ``stack_info``, so a record never spans more than one line.
+An error in an app, such as a failed callback, is also one record, with a short ``message`` and the details in ``exception``. Text logs show it over several lines.
 Logs that alias ``main_log`` by default (``access_log`` and ``diag_log``) use its output format unless they are configured themselves, and the ``formatted_message`` passed to log callbacks is the JSON line.
 
 -  ``total_threads`` (optional) - the number of dedicated worker threads to create for

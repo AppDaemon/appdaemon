@@ -6,11 +6,13 @@ import sys
 import traceback
 import uuid
 from collections import OrderedDict
+from copy import copy
 from logging import Logger, LogRecord, StreamHandler
 from logging.handlers import RotatingFileHandler
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from .appdaemon import AppDaemon
+from .exceptions import ErrorBlock
 from .utils.functools import _sanitize_kwargs
 from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import Singleton, callback_kwargs_metadata
@@ -56,7 +58,8 @@ class DuplicateFilter(logging.Filter):
             return True
         if self.threshold == 0:
             return True
-        current_log = (record.module, record.levelno, record.msg, record.args)
+        # Two different errors can have the same message, so compare their details too
+        current_log = (record.module, record.levelno, record.msg, record.args, getattr(record, "error_block", None))
         if current_log != self.last_log:
             if self.filtering is True:
                 # After a periodic notice, current_count holds only the repeats since that notice
@@ -171,7 +174,7 @@ class AppNameFormatter(logging.Formatter):
             if "." in record.name:
                 loggers = record.name.split(".")
                 name = loggers[len(loggers) - 1]
-                if name[0] == "_":
+                if name.startswith("_"):
                     # It's a module
                     appname = "AppDaemon"
                     modulename = "AD:" + name[1:]
@@ -183,10 +186,21 @@ class AppNameFormatter(logging.Formatter):
             record.modulename = modulename
             record.appname = appname
             result = super().format(record)
+            if block := getattr(record, "error_block", None):
+                result = self.format_error_block(record, block)
         except Exception:
             raise
 
         return result
+
+    def format_error_block(self, record: LogRecord, block: ErrorBlock) -> str:
+        """Formats each line of an error like a message of its own."""
+        formatted = []
+        for line in block.bordered_lines():
+            line_record = copy(record)
+            line_record.msg, line_record.args = line, None
+            formatted.append(logging.Formatter.format(self, line_record))
+        return "\n".join(formatted)
 
 
 class JSONFormatter(AppNameFormatter):
@@ -209,7 +223,9 @@ class JSONFormatter(AppNameFormatter):
             "logger": record.name,
             "message": record.message,
         }
-        if record.exc_text:
+        if block := getattr(record, "error_block", None):
+            entry["exception"] = "\n".join(block.lines)
+        elif record.exc_text:
             entry["exception"] = record.exc_text
         if record.stack_info:
             entry["stack_info"] = self.formatStack(record.stack_info)
@@ -256,6 +272,7 @@ class LogSubscriptionHandler(StreamHandler):
                     logger.warning("message: %s, args: %s", record.msg, record.args)
                     return
                 record.ts = datetime.datetime.fromtimestamp(record.created)
+                block = getattr(record, "error_block", None)
                 self.AD.thread_async.call_async_no_wait(
                     self.AD.events.process_event,
                     "admin",
@@ -264,7 +281,7 @@ class LogSubscriptionHandler(StreamHandler):
                         "data": {
                             "level": record.levelname,
                             "app_name": record.appname,
-                            "message": record.message,
+                            "message": block.text if block else record.message,
                             "type": "log",
                             "log_type": self.type,
                             "asctime": record.asctime,

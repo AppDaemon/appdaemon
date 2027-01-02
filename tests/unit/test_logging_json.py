@@ -3,12 +3,16 @@ import logging
 import re
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
 import pytest
-from appdaemon.logging import JSONFormatter, Logging, LogSubscriptionHandler
+from appdaemon import exceptions as ade
+from appdaemon.__main__ import PRE_LOGGING
+from appdaemon.logging import AppNameFormatter, JSONFormatter, Logging, LogSubscriptionHandler
 from appdaemon.models.config.log import AppDaemonLogConfig
 from pydantic import ValidationError
 
@@ -66,6 +70,54 @@ def test_exception_is_kept_on_one_line(make_logging: MakeLogging, capsys: pytest
     assert record["message"] == "failed"
     assert record["exception"].startswith("Traceback")
     assert "ZeroDivisionError" in record["exception"]
+
+
+def failed_callback() -> ade.StateCallbackFail:
+    try:
+        try:
+            raise ValueError("broken app")
+        except ValueError as cause:
+            raise ade.StateCallbackFail("my_app", partial(print), "light.hall") from cause
+    except ade.StateCallbackFail as error:
+        return error
+
+
+def test_app_error_is_one_json_entry(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    json_log = make_logging(JSON_MAIN_LOG)
+    ade.user_exception_block(json_log.get_logger().getChild("my_app"), failed_callback(), Path.cwd(), "on_motion")
+
+    (record,) = json_lines(capsys.readouterr().out)
+
+    assert record["app"] == "my_app"
+    assert record["message"].startswith("on_motion: StateCallbackFail: ")
+    assert record["message"].endswith(": ValueError: broken app")
+    lines = record["exception"].splitlines()
+    assert lines[0].startswith("StateCallbackFail: ")
+    assert "  ValueError: broken app" in lines
+    assert "====" not in record["exception"]
+
+
+def test_app_error_has_the_prefix_on_every_line_of_text(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = make_logging({"main_log": {"format": "{levelname} {appname}: {message}"}})
+    ade.user_exception_block(logs.get_logger().getChild("my_app"), failed_callback(), Path.cwd(), "on_motion")
+
+    lines = capsys.readouterr().out.splitlines()
+
+    assert all(line.startswith("ERROR my_app: ") for line in lines)
+    assert lines[0] == f"ERROR my_app: =====  on_motion  {'=' * 57}"
+    assert "ERROR my_app:   ValueError: broken app" in lines
+    assert lines[-1] == f"ERROR my_app: {'=' * 75}"
+
+
+def test_error_is_logged_when_it_cannot_be_fully_described(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    json_log = make_logging(JSON_MAIN_LOG)
+    error = ValueError("outer")
+    error.__cause__ = failed_callback()
+    with pytest.raises(AssertionError):
+        ade.user_exception_block(json_log.get_logger(), error, None)
+
+    (record,) = json_lines(capsys.readouterr().out)
+    assert record["message"] == "ValueError: outer"
 
 
 def test_stack_info_is_included(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
@@ -144,6 +196,52 @@ def test_log_subscription_receives_json_line() -> None:
     assert data["message"] == "hello world"
     assert data["asctime"]
     assert json.loads(data["formatted_message"])["message"] == "hello world"
+
+
+@pytest.mark.parametrize("formatter", [AppNameFormatter("{message}", style="{"), JSONFormatter(now=datetime.now)], ids=["text", "json"])
+def test_log_subscription_receives_the_full_app_error(formatter: logging.Formatter) -> None:
+    ad = MagicMock()
+    handler = LogSubscriptionHandler(ad, "error_log")
+    handler.setFormatter(formatter)
+    logger = logging.getLogger("Error.my_app")
+    logger.addHandler(handler)
+    try:
+        ade.user_exception_block(logger, failed_callback(), Path(__file__).parent, "State callback for my_app")
+    finally:
+        logger.removeHandler(handler)
+
+    ad.thread_async.call_async_no_wait.assert_called_once()
+    message = ad.thread_async.call_async_no_wait.call_args.args[2]["data"]["message"]
+    assert message.startswith("State callback for my_app\n")
+    assert "ValueError: broken app" in message
+    assert Path(__file__).name in message
+
+
+def test_unexpected_error_names_its_type(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = make_logging({"error_log": {"filename": "STDOUT", "output_format": "json"}})
+    try:
+        raise ValueError("first line\nsecond line")
+    except ValueError as e:
+        ade.unexpected_block(logs.get_error(), e)
+
+    (entry,) = json_lines(capsys.readouterr().out)
+    assert entry["message"] == "Unexpected error: ValueError: first line"
+    assert "Traceback" in entry["exception"]
+    assert "second line" in entry["exception"]
+
+
+def test_startup_error_has_its_details() -> None:
+    config = PRE_LOGGING["formatters"]["full"]
+    formatter = AppNameFormatter(config["fmt"], config["datefmt"], config["style"])
+    assert config["()"] is AppNameFormatter
+    record = logging.LogRecord("AppDaemon", logging.ERROR, __file__, 1, "summary", None, None)
+    record.error_block = ade.ErrorBlock("Failed to configure AppDaemon", ["ValueError: bad", "  details"])
+    assert "  details" in formatter.format(record)
+
+
+def test_logger_name_can_end_with_a_dot() -> None:
+    record = logging.LogRecord("weird.", logging.INFO, __file__, 1, "hello", None, None)
+    assert AppNameFormatter("{message}", style="{").format(record) == "hello"
 
 
 def test_unknown_output_format_is_rejected(make_logging: MakeLogging) -> None:
