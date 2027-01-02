@@ -33,7 +33,7 @@ class Sequences:
         self.error = ad.logging.get_error()
 
     @property
-    def config(self) -> SequenceConfig | None:
+    def config(self) -> SequenceConfig:
         return self.AD.app_management.sequence_config
 
     @staticmethod

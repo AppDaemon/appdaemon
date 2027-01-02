@@ -15,6 +15,7 @@
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Fix Pydantic warnings when app config changes, and sequences with service calls being rejected when they are added or changed while AppDaemon is running #2781
 - Fix sequence steps with `sleep: 0` being rejected #2786
+- Fix adding the first `sequence` while AppDaemon is running #2780
 
 **Breaking Changes**
 

@@ -170,11 +170,12 @@ class AppManagement:
         )
 
     @property
-    def sequence_config(self) -> SequenceConfig | None:
+    def sequence_config(self) -> SequenceConfig:
+        """The configured sequences, which is empty if there aren't any"""
         match self.app_config.root.get("sequence"):
             case SequenceConfig() as seq_cfg:
                 return seq_cfg
-        raise KeyError("No sequence configuration found")
+        return SequenceConfig(root={})
 
     @property
     def valid_apps(self) -> set[str]:
