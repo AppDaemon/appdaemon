@@ -4,6 +4,8 @@
 
 **Features**
 
+- An error in an app is now one entry in JSON logs, and one message for `listen_log()`. Text logs are unchanged
+
 **Fixes**
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery

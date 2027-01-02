@@ -119,8 +119,8 @@ async def test_pin_thread_raises_exception(pin_app: bool | None, configured_appd
     async with configured_appdaemon(app_cfgs=app_cfgs, extra_ad_cfg=extra_ad_cfg) as (ad, caplog):
         await asyncio.sleep(run_time)
         if pin_app is not False:
-            err = [r for r in caplog.records if r.levelname == "ERROR"]
-            assert err[2].msg.strip() == f"NegativePinThread: Pin threads can't be negative: {pin_thread}"
+            (err,) = (r for r in caplog.records if r.levelname == "ERROR")
+            assert err.getMessage().endswith(f"NegativePinThread: Pin threads can't be negative: {pin_thread}")
 
 
 @pytest.mark.asyncio(loop_scope="session")
