@@ -1,27 +1,13 @@
 
-import re
 from datetime import datetime, timedelta, tzinfo
 from time import perf_counter
 from typing import Literal
-from urllib.parse import unquote
 
 import dateutil
 
 from appdaemon.types import TimeDeltaLike
 
 from .parse import parse_timedelta
-
-
-_URL_PARAM = re.compile(r"(?<=[?&])([^=?&#\s]+)=[^&#\s]*")
-
-
-def redact_credentials(text: str) -> str:
-    """Hides the values of the URL parameters that AppDaemon accepts as credentials."""
-
-    def redact(param: re.Match) -> str:
-        return f"{param[1]}=REDACTED" if unquote(param[1]) in ("api_password", "token") else param[0]
-
-    return _URL_PARAM.sub(redact, text)
 
 
 def time_str(start: float, now: float | None = None) -> str:

@@ -15,7 +15,6 @@ from urllib.parse import urlparse
 import bcrypt
 import feedparser
 from aiohttp import web
-from aiohttp.web_log import AccessLogger
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from . import exceptions as ade
@@ -26,7 +25,6 @@ from .models.config import MainConfig
 from .stream.adstream import ADStream
 from .utils.file import find_path
 from .utils.functools import convert_json, has_expanded_kwargs
-from .utils.str import redact_credentials
 from .utils.threading import run_in_executor
 
 if TYPE_CHECKING:
@@ -61,14 +59,6 @@ def secure(myfunc):
         return await self.forcelogon(request)
 
     return wrapper
-
-
-class RedactingAccessLogger(AccessLogger):
-    """Logs requests without the credentials in their URLs."""
-
-    def _format_line(self, request, response, time):
-        line = super()._format_line(request, response, time)
-        return [(key, redact_credentials(value) if isinstance(value, str) else value) for key, value in line]
 
 
 def route_secure(myfunc):
@@ -389,7 +379,7 @@ class HTTP:
 
     async def start_server(self) -> None:
         self.logger.debug("Starting webserver on %s:%s", self.host, self.port)
-        self.runner = web.AppRunner(self.app, access_log=self.access, access_log_class=RedactingAccessLogger)
+        self.runner = web.AppRunner(self.app, access_log=self.access, logger=self.logger)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, self.host, int(self.port), ssl_context=self.context)
         try:
@@ -439,7 +429,6 @@ class HTTP:
                 else:
                     response = await self._list_dash(request)
 
-                self.logger.debug("hashed=%s", hashed)
                 # Set cookie to last for 1 year
                 response.set_cookie("adcreds", hashed.decode("utf-8"), max_age=31536000)
 

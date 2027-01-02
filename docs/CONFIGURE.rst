@@ -459,6 +459,8 @@ With ``output_format: json``, each line is a JSON object like this:
 When an exception is logged, its traceback is added as ``exception``, and a requested stack trace as ``stack_info``, so a record never spans more than one line.
 Logs that alias ``main_log`` by default (``access_log`` and ``diag_log``) use its output format unless they are configured themselves, and the ``formatted_message`` passed to log callbacks is the JSON line.
 
+Secrets are replaced by ``REDACTED`` in every log, including messages from apps. This covers the passwords and tokens in ``appdaemon.yaml``, and values labeled as a secret, such as ``password=...`` or ``?token=...``. Secrets in ``appdaemon.yaml`` that are shorter than 8 characters are only replaced where they are labeled. Other secrets can't be recognized, so avoid logging them.
+
 -  ``total_threads`` (optional) - the number of dedicated worker threads to create for
    running the apps. Normally, AppDaemon will create enough threads to provide one per app, or default to 10 if app pinning is turned off. Setting this to a value will turn off automatic thread management.
 -  ``pin_apps`` (optional) - When true (the default) Apps will be pinned to a particular thread which avoids complications around re-entrant code and locking of instance variables

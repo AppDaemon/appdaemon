@@ -15,6 +15,7 @@ from .utils.functools import _sanitize_kwargs
 from .utils.log_context import log_event_app, log_event_processing
 from .utils.misc import Singleton, callback_kwargs_metadata
 from .utils.misc import deepcopy as ad_deepcopy
+from .utils.redact import redact
 from .utils.threading import run_in_executor
 
 if TYPE_CHECKING:
@@ -148,7 +149,27 @@ class SyslogLevelPrefixFormatter(logging.Formatter):
             start = end
 
 
-class AppNameFormatter(logging.Formatter):
+class RedactingFormatter(logging.Formatter):
+    """Hides secrets in messages and tracebacks."""
+
+    def format(self, record):
+        if record.exc_text:
+            # Already set by another formatter, which might not have hidden anything
+            record.exc_text = redact(record.exc_text)
+        return super().format(record)
+
+    def formatMessage(self, record):
+        record.message = redact(record.message)
+        return super().formatMessage(record)
+
+    def formatException(self, ei):
+        return redact(super().formatException(ei))
+
+    def formatStack(self, stack_info):
+        return redact(super().formatStack(stack_info))
+
+
+class AppNameFormatter(RedactingFormatter):
     """Logger formatter to add 'appname' as an interpolatable field."""
 
     def __init__(self, fmt=None, datefmt=None, style=None):

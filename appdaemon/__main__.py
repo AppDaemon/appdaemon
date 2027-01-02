@@ -33,6 +33,7 @@ from .logging import Logging, configure_utf8_streams
 from .models.config.yaml import MainConfig
 from .utils.file import read_config_file
 from .utils.misc import deprecation_warnings
+from .utils.redact import hide_secrets_of
 from .utils.str import format_timedelta
 from .version import __version__, __version_comments__
 
@@ -56,10 +57,12 @@ PRE_LOGGING = {
     "disable_existing_loggers": False,
     "formatters": {
         "bare": {
+            "class": "appdaemon.logging.RedactingFormatter",
             "format": "{levelname}: {message}",
             "style": "{",
         },
         "full": {
+            "class": "appdaemon.logging.RedactingFormatter",
             "format": "{asctime}.{msecs:03.0f} {levelname} AppDaemon: {message}",
             "style": "{",
             "datefmt": "%Y-%m-%d %H:%M:%S",
@@ -213,6 +216,7 @@ def parse_config(args: argparse.Namespace) -> MainConfig:
 
     config = read_config_file(config_file)
     assert isinstance(config, dict), "Configuration file must be a dictionary"
+    hide_secrets_of(config)  # Errors in the configuration include its values
 
     # Only process sections that actually have None values
     for key, value in config.items():
@@ -254,6 +258,7 @@ def parse_config(args: argparse.Namespace) -> MainConfig:
         hadashboard["profile_dashboard"] = args.profiledash
 
     model = MainConfig.model_validate(config)
+    hide_secrets_of(model)  # Includes defaults, such as the token from the environment
 
     if ad_kwargs["loglevel"] == "DEBUG":
         # need to dump as python types or serializing the timezone object will fail
