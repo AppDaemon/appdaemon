@@ -10,6 +10,7 @@ from logging import Logger, LogRecord, StreamHandler
 from logging.handlers import RotatingFileHandler
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
+from . import tracing
 from .appdaemon import AppDaemon
 from .utils.functools import _sanitize_kwargs
 from .utils.log_context import log_event_app, log_event_processing
@@ -208,6 +209,7 @@ class JSONFormatter(AppNameFormatter):
             "app": record.appname,
             "logger": record.name,
             "message": record.message,
+            **tracing.log_fields(),
         }
         if record.exc_text:
             entry["exception"] = record.exc_text
@@ -462,6 +464,14 @@ class Logging(metaclass=Singleton):
                 ml = kwargs["maxlines"]
 
             return await self.get_admin_logs(ml)
+
+    def add_handler(self, handler: logging.Handler) -> None:
+        """Adds a handler to every log, including custom ones, and replaces any earlier one of the same type."""
+        handler.setFormatter(AppNameFormatter(fmt="{message}", style="{"))
+        for logger in {log["logger"] for log in self.config.values()}:
+            for old in [h for h in logger.handlers if type(h) is type(handler)]:
+                logger.removeHandler(old)
+            logger.addHandler(handler)
 
     def dump_log_config(self):
         for log in self.config:

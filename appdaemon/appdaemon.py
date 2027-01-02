@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any
 
+from . import tracing
 from .admin_loop import AdminLoop
 from .app_management import AppManagement
 from .callbacks import Callbacks
@@ -134,6 +135,12 @@ class AppDaemon:
         self.state = State(self)
         self.thread_async = ThreadAsync(self)
         self.futures = Futures(self)
+
+        # Logging needs the scheduler for its timestamps
+        if tracing.setup(self.config.tracing, self.logger):
+            if handler := tracing.log_handler():
+                self.logging.add_handler(handler)
+            self.logger.info("OpenTelemetry tracing is enabled")
 
         if not self.apps_enabled:
             self.logger.info("Apps are disabled, skipping app management initialization")

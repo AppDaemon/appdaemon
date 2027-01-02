@@ -46,6 +46,16 @@ documentation = "https://appdaemon.readthedocs.io"
 repository = "https://github.com/AppDaemon"
 changelog = "https://github.com/AppDaemon/appdaemon/blob/master/docs/HISTORY.rst"
 
+# Packages for the tracing option
+[project.optional-dependencies]
+otel = [
+    "opentelemetry-exporter-otlp-proto-http>=1.46.0",
+    "opentelemetry-instrumentation-aiohttp-client>=0.67b0",
+    "opentelemetry-instrumentation-aiohttp-server>=0.67b0",
+    "opentelemetry-instrumentation-requests>=0.67b0",
+    "opentelemetry-sdk>=1.46.0",
+]
+
 [dependency-groups]
 dev = [
     "build>=1.2.1",
@@ -56,6 +66,7 @@ dev = [
 ]
 
 test = [
+    "appdaemon[otel]",
     "pytest>=8.3.2",
     "pytest-asyncio>=1.0.0",
 ]

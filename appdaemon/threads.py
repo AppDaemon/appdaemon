@@ -16,6 +16,7 @@ from threading import Thread
 from typing import TYPE_CHECKING, Any
 
 from . import exceptions as ade
+from . import tracing
 from .models.config.app import AppConfig
 from .models.internal.app_management import ManagedObject
 from .utils import parse
@@ -932,6 +933,7 @@ class Threading:
             #
             # And Q
             #
+            tracing.carry_context(myargs)
             if asyncio.iscoroutinefunction(myargs["function"]):
                 future = asyncio.ensure_future(self.async_worker(myargs))
                 self.AD.futures.add_future(name, future)
@@ -1012,6 +1014,7 @@ class Threading:
                     try:
                         await funcref()
                     except Exception as exc:
+                        tracing.record_error(exc)
                         # positional arguments common to all the AppCallbackFail exceptions
                         pos_args = (name, funcref)
                         match args["type"]:
@@ -1026,7 +1029,8 @@ class Threading:
 
                 token = log_event_app.set(name) if log_event_processing.get() else None
                 try:
-                    await safe_callback()
+                    with tracing.callback_span(args, funcref.func):
+                        await safe_callback()
                 finally:
                     if token is not None:
                         log_event_app.reset(token)
@@ -1111,6 +1115,7 @@ class Threading:
                         try:
                             funcref()
                         except Exception as exc:
+                            tracing.record_error(exc)
                             # positional arguments common to all the AppCallbackFail exceptions
                             exc_args = (name, funcref)
                             match args["type"]:
@@ -1125,7 +1130,8 @@ class Threading:
 
                     token = log_event_app.set(name) if log_event_processing.get() else None
                     try:
-                        safe_callback()
+                        with tracing.callback_span(args, funcref.func):
+                            safe_callback()
                     finally:
                         if token is not None:
                             log_event_app.reset(token)

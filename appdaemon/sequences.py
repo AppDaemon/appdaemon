@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from . import exceptions as ade
+from . import tracing
 from .models.config.sequence import Sequence, SequenceConfig, SequenceStep, ServiceCallStep, SleepStep, SubSequenceStep, WaitStateStep
 from .utils.functools import warning_decorator
 
@@ -131,7 +132,14 @@ class Sequences:
         except Exception as e:
             raise ade.SequenceExecutionFail(sequence) from e
 
-        coro = self._exec_seq(calling_app=calling_app, namespace=namespace, entity_id=seq_eid, steps=cfg.steps, loop=cfg.loop)
+        coro = self._exec_seq(
+            calling_app=calling_app,
+            namespace=namespace,
+            entity_id=seq_eid,
+            steps=cfg.steps,
+            loop=cfg.loop,
+            trace_name="inline sequence" if ephemeral_entity else seq_eid,
+        )
         task = asyncio.create_task(coro, name=seq_eid)
         self.AD.futures.add_future(calling_app, task)
 
@@ -153,15 +161,24 @@ class Sequences:
                     self.AD.futures.cancel_future(future)
 
     @warning_decorator(error_text="Unexpected error executing sequence")
-    async def _exec_seq(self, calling_app: str, namespace: str, entity_id: str, steps: list[SequenceStep], loop: bool = False):
+    async def _exec_seq(
+        self,
+        calling_app: str,
+        namespace: str,
+        entity_id: str,
+        steps: list[SequenceStep],
+        loop: bool = False,
+        trace_name: str = "sequence",
+    ):
         await self.set_state(entity_id, "active", _silent=True)
         try:
             while not self.AD.stopping:
-                for i, step in enumerate(steps):
-                    try:
-                        await self._exec_step(step, namespace, calling_app)
-                    except ade.AppDaemonException as exc:
-                        raise ade.SequenceStepExecutionFail(i + 1, step) from exc
+                with tracing.sequence_span(trace_name, calling_app, loop):
+                    for i, step in enumerate(steps):
+                        try:
+                            await self._exec_step(step, namespace, calling_app)
+                        except ade.AppDaemonException as exc:
+                            raise ade.SequenceStepExecutionFail(i + 1, step) from exc
                 if not loop:
                     break
         finally:

@@ -2,7 +2,7 @@ import functools
 from enum import Enum, auto
 from typing import TYPE_CHECKING
 
-from appdaemon import utils
+from appdaemon import tracing, utils
 
 if TYPE_CHECKING:
     from .hassplugin import HassPlugin
@@ -35,7 +35,8 @@ def hass_check(func):
     """Essentially swallows the function call if the Home Assistant plugin isn't connected, in which case the function will return None.
     """
     async def no_func():
-        pass
+        # Runs when it's awaited, which is when the service call's span is open
+        tracing.mark_service_failed("Not connected to Home Assistant")
 
     @functools.wraps(func)
     def func_wrapper(self: "HassPlugin", *args, **kwargs):

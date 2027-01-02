@@ -4,6 +4,8 @@
 
 **Features**
 
+- Added OpenTelemetry tracing of callbacks, service calls, sequences and app startup, turned on with the `tracing` section of the `appdaemon` config. It can send the logs too, and JSON logs include the trace and span IDs
+
 **Fixes**
 
 - Fix spurious eager imports of unrelated and lazily imported modules during app discovery
