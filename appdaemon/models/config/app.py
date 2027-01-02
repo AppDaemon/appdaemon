@@ -138,8 +138,8 @@ class AllAppConfig(RootModel):
                         case _:
                             cfg["name"] = app_name
                             values[app_name] = cfg
-                except Exception:
-                    raise ade.BadAppConfig(app_name, cfg)
+                except Exception as exc:
+                    raise ade.BadAppConfig(app_name, cfg) from exc
             return values
 
     def __getitem__(self, key: str):
