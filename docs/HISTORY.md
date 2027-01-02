@@ -13,6 +13,7 @@
 - Fix `run_at()` and `run_once()` running every day instead of once when used with `sunrise` or `sunset` #2535
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
+- Fix apps hanging after their worker thread dies, for example from calling `sys.exit()`. The thread is now really restarted and runs the callbacks that were waiting, also with time travel or a `thread_duration_warning_threshold` of `0`
 
 **Breaking Changes**
 

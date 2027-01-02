@@ -21,7 +21,7 @@ class OverdueHarness:
         self.now = 0.0
         self.states: dict[str, dict] = {}
 
-        self.ad = MagicMock(thread_duration_warning_threshold=threshold, real_time=real_time, log_thread_actions=False, tz=timezone.utc)
+        self.ad = MagicMock(thread_duration_warning_threshold=threshold, real_time=real_time, log_thread_actions=False, tz=timezone.utc, stopping=False)
         self.ad.app_management.get_app_info.return_value = None
         self.ad.app_management.objects = {}
         self.ad.sched.get_now = AsyncMock(side_effect=lambda: BOOT + timedelta(seconds=self.now))
@@ -174,6 +174,19 @@ async def test_restarted_thread_starts_over(make_harness):
     await harness.start(25)
 
     assert await harness.check(30.1, 35.1) == [35.1]
+
+
+async def test_dead_thread_not_restarted_while_stopping(make_harness):
+    """Worker threads end on purpose during shutdown."""
+    harness = await make_harness()
+    thread = harness.threading.threads["thread-0"]["thread"]
+    harness.set_alive(False)
+    harness.ad.stopping = True
+
+    await harness.check(1)
+
+    assert harness.threading.threads["thread-0"]["thread"] is thread
+    harness.threading.logger.critical.assert_not_called()
 
 
 @pytest.mark.parametrize("kwargs", [{"threshold": 0}, {"real_time": False}], ids=["disabled", "time_travel"])
