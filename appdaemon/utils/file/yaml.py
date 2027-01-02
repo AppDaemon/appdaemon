@@ -43,14 +43,18 @@ _RoundTripDumper.add_representer(_YamlReference, _write_reference)
 
 
 def write_yaml_config(path, **kwargs):
-    with open(path, "w") as stream:
-        yaml.dump(kwargs, stream, Dumper=_RoundTripDumper)
+    # Opening the file empties it, so build the full text first
+    text = yaml.dump(kwargs, Dumper=_RoundTripDumper, allow_unicode=True, sort_keys=False)
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(text)
 
 
 def read_yaml_config(file: Path, *, resolve_references: bool = True) -> dict[str, dict[str, Any]] | None:
     if not resolve_references:
         with file.open("r", encoding="utf-8") as stream:
             config = yaml.load(stream, Loader=_RoundTripLoader)
+        if config is None:
+            return {}
         return config if isinstance(config, dict) else None
 
     #

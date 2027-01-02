@@ -2,7 +2,6 @@ import asyncio
 import contextlib
 import copy
 import cProfile
-import functools
 import importlib
 import inspect
 import io
@@ -13,7 +12,6 @@ import subprocess
 import sys
 import threading
 import traceback
-from collections import OrderedDict
 from collections.abc import AsyncGenerator, Generator, Iterable
 from functools import partial, reduce, wraps
 from logging import Logger
@@ -105,6 +103,8 @@ class AppManagement:
         self.deferred_app_starts: set[str] = set()
         self.cancelled_app_start_seeds: set[str] = set()
         self.pending_app_start_reservations: dict[str, set[asyncio.Event]] = {}
+        # Held while a config file is read or changed, so that changes made at the same time aren't lost
+        self.config_file_lock = threading.Lock()
 
         # Add Path for adbase
         sys.path.insert(0, os.path.dirname(__file__))
@@ -992,10 +992,11 @@ class AppManagement:
     def read_config_file(self, file: Path) -> AllAppConfig:
         """Reads a single YAML or TOML file into a pydantic model. This also sets the ``config_path`` attribute of any AppConfigs.
 
-        This function is primarily used by the create/edit/remove app methods that write yaml files.
+        The result has defaults and resolved secrets, so it must not be written back to a file.
         """
         assert threading.current_thread().name.startswith("ThreadPool")
-        raw_cfg = read_config_file(file, app_config=True)
+        with self.config_file_lock:  # The file is briefly empty while it's being written
+            raw_cfg = read_config_file(file, app_config=True)
         config_model = AllAppConfig.model_validate(raw_cfg)
         return config_model
 
@@ -1812,40 +1813,16 @@ class AppManagement:
                 self.logger.error("Could not create app %s, as module and class is required", app)
                 return
 
-        new_config = OrderedDict()
-
         write_app_file: bool = app_config.pop("write_app_file", True)
         if write_app_file:
             app_directory: Path = self.AD.app_dir / app_config.pop("app_dir", "ad_apps")
             app_file: Path = app_directory / app_config.pop("app_file", f"{app}{self.AD.config.ext}")
-            if app_file.exists() and app_file.is_file():
-                # the file exists so there might be apps there already so read to update
-                # now open the file and edit the yaml
-                new_cfg = await self.read_config_file(app_file)
-                new_config.update(new_cfg.model_dump(mode="python", by_alias=True))
-
-            # now load up the new config
-            new_config.update({app: app_config})
-            new_config.move_to_end(app)
-
-            try:
-                # Make sure the writing doesn't get done in the MainThread
-                await self.AD.loop.run_in_executor(
-                    executor=self.AD.executor,
-                    func=functools.partial(
-                        write_config_file,
-                        app_file,
-                        **new_config
-                    )
-                )
-            except Exception as exc:
-                raise ade.AppConfigWriteFail(app_name=app, path=app_file) from exc
-            else:
-                data = {
-                    "event_type": "app_created",
-                    "data": {"app": app, **app_config},
-                }
-                self.AD.loop.create_task(self.AD.events.process_event("admin", data))
+            await self._write_new_app(app, app_file, app_config)
+            data = {
+                "event_type": "app_created",
+                "data": {"app": app, **app_config},
+            }
+            self.AD.loop.create_task(self.AD.events.process_event("admin", data))
         else:
             # just update the in memory config
             app_config['name'] = app
@@ -1853,6 +1830,20 @@ class AppManagement:
             await self.create_app_object(app)
             await self.start_app(app)
             return
+
+    @executor_decorator
+    def _write_new_app(self, app: str, app_file: Path, app_config: dict[str, Any]) -> None:
+        """Adds an app to the end of a config file, and keeps what's already in the file"""
+        with self.config_file_lock:
+            file_config = read_config_file(app_file, resolve_references=False) if app_file.is_file() else {}
+            if file_config is None:
+                raise ade.ConfigReadFailure(app_file)
+            file_config.pop(app, None)
+            file_config[app] = app_config
+            try:
+                write_config_file(app_file, **file_config)
+            except Exception as exc:
+                raise ade.AppConfigWriteFail(app_name=app, path=app_file) from exc
 
     @executor_decorator
     def edit_app(self, app: str, **kwargs):
@@ -1866,30 +1857,31 @@ class AppManagement:
             self.logger.warning("Unable to find app %s's file. Cannot edit the app", app)
             return False
 
-        # now open the file and edit the yaml
-        file_config = read_config_file(app_file, resolve_references=False)
-        if file_config is None or not isinstance(app_config := file_config.get(app), dict):
-            self.logger.warning("App %s is not defined directly in its config file. Cannot edit the app", app)
-            return False
-        file_config[app] = app_config | kwargs
+        with self.config_file_lock:
+            # now open the file and edit the yaml
+            file_config = read_config_file(app_file, resolve_references=False)
+            if file_config is None or not isinstance(app_config := file_config.get(app), dict):
+                self.logger.warning("App %s is not defined directly in its config file. Cannot edit the app", app)
+                return False
+            file_config[app] = app_config | kwargs
 
-        # now update the file with the new data
-        try:
-            write_config_file(app_file, **file_config)
+            # now update the file with the new data
+            try:
+                write_config_file(app_file, **file_config)
 
-            data = {
-                "event_type": "app_edited",
-                "data": {"app": app, **kwargs},
-            }
-            self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
+                data = {
+                    "event_type": "app_edited",
+                    "data": {"app": app, **kwargs},
+                }
+                self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
-        except Exception:
-            self.error.error("-" * 60)
-            self.error.error("Unexpected error while writing to file: %s", app_file)
-            self.error.error("-" * 60)
-            self.error.error(traceback.format_exc())
-            self.error.error("-" * 60)
-            executed = False
+            except Exception:
+                self.error.error("-" * 60)
+                self.error.error("Unexpected error while writing to file: %s", app_file)
+                self.error.error("-" * 60)
+                self.error.error(traceback.format_exc())
+                self.error.error("-" * 60)
+                executed = False
 
         return executed
 
@@ -1973,36 +1965,37 @@ class AppManagement:
             self.logger.warning("Unable to find app %s's file. Cannot remove the app", app)
             return False
 
-        # now open the file and edit the yaml
-        file_config = read_config_file(app_file, resolve_references=False)
-        if file_config is None or app not in file_config:
-            self.logger.warning("Unable to find app %s in its config file. Cannot remove the app", app)
-            return False
+        with self.config_file_lock:
+            # now open the file and edit the yaml
+            file_config = read_config_file(app_file, resolve_references=False)
+            if file_config is None or app not in file_config:
+                self.logger.warning("Unable to find app %s in its config file. Cannot remove the app", app)
+                return False
 
-        # now now delete the app's config
-        result = file_config.pop(app)
+            # now now delete the app's config
+            result = file_config.pop(app)
 
-        # now update the file with the new data
-        try:
-            if len(file_config) == 0:  # meaning no more apps in file
-                # delete it
-                os.remove(app_file)
+            # now update the file with the new data
+            try:
+                if len(file_config) == 0:  # meaning no more apps in file
+                    # delete it
+                    os.remove(app_file)
 
-            else:
-                write_config_file(app_file, **file_config)
+                else:
+                    write_config_file(app_file, **file_config)
 
-            data = {
-                "event_type": "app_removed",
-                "data": {"app": app},
-            }
-            self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
+                data = {
+                    "event_type": "app_removed",
+                    "data": {"app": app},
+                }
+                self.AD.loop.call_soon_threadsafe(self.AD.loop.create_task, self.AD.events.process_event("admin", data))
 
-        except Exception:
-            self.error.error("-" * 60)
-            self.error.error("Unexpected error while writing to file: %s", app_file)
-            self.error.error("-" * 60)
-            self.error.error(traceback.format_exc())
-            self.error.error("-" * 60)
+            except Exception:
+                self.error.error("-" * 60)
+                self.error.error("Unexpected error while writing to file: %s", app_file)
+                self.error.error("-" * 60)
+                self.error.error(traceback.format_exc())
+                self.error.error("-" * 60)
 
         return result
 
