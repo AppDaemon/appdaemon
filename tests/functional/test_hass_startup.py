@@ -44,6 +44,9 @@ class FakeHomeAssistant:
             task = asyncio.create_task(self.answer(ws, msg.json()))
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
+        # AppDaemon waits for every task in the loop when it stops, so don't leave any behind
+        for task in self.tasks:
+            task.cancel()
         return ws
 
     async def answer(self, ws: web.WebSocketResponse, request: dict) -> None:
