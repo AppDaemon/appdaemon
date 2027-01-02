@@ -14,6 +14,7 @@
 - Fix sunrise and sunset callbacks with a negative offset running immediately if AppDaemon starts between the offset and the sun event
 - Fix leaked `/stream` handler when a WebSocket handshake fails
 - Fix Pydantic warnings when app config changes, and sequences with service calls being rejected when they are added or changed while AppDaemon is running #2781
+- Fix sequence steps with `sleep: 0` being rejected #2786
 
 **Breaking Changes**
 
