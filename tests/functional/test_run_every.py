@@ -116,10 +116,13 @@ async def test_run_every(
         }
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name, "_scheduler"]) as (ad, caplog):
-        await asyncio.sleep(run_time.total_seconds())
-        # The times below are only approximate, so check the exact interval here
+        await ad.utility.app_update_event.wait()
         (timer,) = ad.sched.schedule[app_name].values()
-        assert timer["interval"] == interval
+        first = timer["timestamp"]
+        await asyncio.sleep(run_time.total_seconds())
+        # The times in the log are only approximate, so check the exact scheduled times here
+        assert timer["timestamp"] > first
+        assert (timer["timestamp"] - first) % interval == timedelta(0)
 
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
@@ -151,6 +154,7 @@ async def test_now_immediate(
         }
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name]) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
         await asyncio.sleep(run_time.total_seconds())
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
@@ -202,6 +206,7 @@ async def test_start_time_types(
         }
     }
     async with configured_appdaemon(app_cfgs=app_cfgs, loggers=[app_name]) as (ad, caplog):
+        await ad.utility.app_update_event.wait()
         await asyncio.sleep(run_time.total_seconds())
     results = RunEveryTestResults.from_caplog(caplog, app_name, test_id)
     assert results.app_init, "App never initialized"
