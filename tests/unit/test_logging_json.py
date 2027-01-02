@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from appdaemon import exceptions as ade
-from appdaemon.logging import JSONFormatter, Logging, LogSubscriptionHandler
+from appdaemon.logging import AppNameFormatter, JSONFormatter, Logging, LogSubscriptionHandler
 from appdaemon.models.config.log import AppDaemonLogConfig
 from pydantic import ValidationError
 
@@ -195,6 +195,42 @@ def test_log_subscription_receives_json_line() -> None:
     assert data["message"] == "hello world"
     assert data["asctime"]
     assert json.loads(data["formatted_message"])["message"] == "hello world"
+
+
+@pytest.mark.parametrize("formatter", [AppNameFormatter("{message}", style="{"), JSONFormatter(now=datetime.now)], ids=["text", "json"])
+def test_log_subscription_receives_the_full_app_error(formatter: logging.Formatter) -> None:
+    ad = MagicMock()
+    handler = LogSubscriptionHandler(ad, "error_log")
+    handler.setFormatter(formatter)
+    logger = logging.getLogger("Error.my_app")
+    logger.addHandler(handler)
+    try:
+        ade.user_exception_block(logger, failed_callback(), Path(__file__).parent, "State callback for my_app")
+    finally:
+        logger.removeHandler(handler)
+
+    ad.thread_async.call_async_no_wait.assert_called_once()
+    message = ad.thread_async.call_async_no_wait.call_args.args[2]["data"]["message"]
+    assert message.startswith("State callback for my_app\n")
+    assert "ValueError: broken app" in message
+    assert Path(__file__).name in message
+
+
+def test_unexpected_error_names_its_type(make_logging: MakeLogging, capsys: pytest.CaptureFixture[str]) -> None:
+    logs = make_logging({"error_log": {"filename": "STDOUT", "output_format": "json"}})
+    try:
+        {}["state"]
+    except KeyError as e:
+        ade.unexpected_block(logs.get_error(), e)
+
+    (entry,) = json_lines(capsys.readouterr().out)
+    assert "KeyError: 'state'" in entry["message"]
+    assert "Traceback" in entry["exception"]
+
+
+def test_logger_name_can_end_with_a_dot() -> None:
+    record = logging.LogRecord("weird.", logging.INFO, __file__, 1, "hello", None, None)
+    assert AppNameFormatter("{message}", style="{").format(record) == "hello"
 
 
 def test_unknown_output_format_is_rejected(make_logging: MakeLogging) -> None:

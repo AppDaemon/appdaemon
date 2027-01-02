@@ -58,7 +58,8 @@ class DuplicateFilter(logging.Filter):
             return True
         if self.threshold == 0:
             return True
-        current_log = (record.module, record.levelno, record.msg, record.args)
+        # Two different errors can have the same message, so compare their details too
+        current_log = (record.module, record.levelno, record.msg, record.args, getattr(record, "error_block", None))
         if current_log != self.last_log:
             if self.filtering is True:
                 # After a periodic notice, current_count holds only the repeats since that notice
@@ -173,7 +174,7 @@ class AppNameFormatter(logging.Formatter):
             if "." in record.name:
                 loggers = record.name.split(".")
                 name = loggers[len(loggers) - 1]
-                if name[0] == "_":
+                if name.startswith("_"):
                     # It's a module
                     appname = "AppDaemon"
                     modulename = "AD:" + name[1:]
@@ -271,6 +272,7 @@ class LogSubscriptionHandler(StreamHandler):
                     logger.warning("message: %s, args: %s", record.msg, record.args)
                     return
                 record.ts = datetime.datetime.fromtimestamp(record.created)
+                block = getattr(record, "error_block", None)
                 self.AD.thread_async.call_async_no_wait(
                     self.AD.events.process_event,
                     "admin",
@@ -279,7 +281,7 @@ class LogSubscriptionHandler(StreamHandler):
                         "data": {
                             "level": record.levelname,
                             "app_name": record.appname,
-                            "message": record.message,
+                            "message": block.text if block else record.message,
                             "type": "log",
                             "log_type": self.type,
                             "asctime": record.asctime,

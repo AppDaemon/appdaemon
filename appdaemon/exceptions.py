@@ -74,6 +74,11 @@ class ErrorBlock:
         parts = [self.header, *first_lines[:1], *first_lines[1:][-1:]]
         return ": ".join(part for part in parts if part) or "Unknown error"
 
+    @property
+    def text(self) -> str:
+        """The whole error, for apps that listen to the log."""
+        return "\n".join([self.header, *self.lines] if self.header else self.lines) or self.summary
+
     def bordered_lines(self) -> list[str]:
         border = "=" * self.WIDTH
         top = f"{'=' * 5}  {self.header}  {'=' * (self.WIDTH - 9 - len(self.header))}" if self.header is not None else border
@@ -196,7 +201,7 @@ def validation_lines(root: BaseException, exc: ValidationError, indent: str = " 
 
 def unexpected_block(logger: Logger, exception: Exception):
     lines = [f"Unexpected error: {exception}", *traceback.format_exc().splitlines()]
-    ErrorBlock(lines=lines, starts=[0]).log(logger)
+    ErrorBlock(lines=lines, starts=[0, len(lines) - 1]).log(logger)
 
 
 def get_cause_lines(chain: Iterable[Exception]) -> dict[Exception, list[traceback.FrameSummary]]:
