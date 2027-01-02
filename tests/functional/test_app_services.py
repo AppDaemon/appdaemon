@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from appdaemon.exceptions import InitializationFail
+from appdaemon.exceptions import ConfigReadFailure, InitializationFail
 from appdaemon.http import HTTP
 from appdaemon.models.config import MainConfig
 from appdaemon.models.config.http import HTTPConfig
@@ -314,6 +314,111 @@ async def test_config_services_preserve_references(
         assert remaining.count("!secret") == remaining.count("service_key") == 1
         assert "synthetic-reference-value" not in remaining
         assert read_config_file(config) == {"sibling": loaded["sibling"]}
+
+
+CREATE_YAML = """\
+global_modules:
+- helpers
+sibling:
+  module: hello
+  class: HelloWorld
+  credential: !secret 'service_key'
+  room: Küche
+  mapping:
+    !env_var 'SERVICE_CONFIG_KEY': tagged
+included: !include 'INCLUDED_FILE'
+library:
+  module: helpers
+  global: true
+sequence:
+  hall:
+    name: Hall
+    steps:
+    - sleep: 1
+"""
+CREATE_TOML = """\
+global_modules = [
+    "helpers",
+]
+
+[sibling]
+module = "hello"
+class = "HelloWorld"
+credential = "!secret service_key"
+room = "Küche"
+user = "!env SERVICE_CONFIG_KEY"
+
+[library]
+module = "helpers"
+global = true
+
+[sequence.hall]
+name = "Hall"
+steps = [
+    { sleep = 1 },
+]
+"""
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.parametrize(
+    ("extension", "original", "added"),
+    [
+        ("yaml", CREATE_YAML, f"{CREATED_APP}:\n  module: hello\n  class: HelloWorld\n"),
+        ("toml", CREATE_TOML, f'\n[{CREATED_APP}]\nmodule = "hello"\nclass = "HelloWorld"\n'),
+        ("yaml", "# No apps yet\n", f"{CREATED_APP}:\n  module: hello\n  class: HelloWorld\n"),
+    ],
+    ids=["yaml", "toml", "only_comments"],
+)
+@pytest.mark.asyncio(loop_scope="session")
+async def test_create_keeps_existing_config(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extension: str,
+    original: str,
+    added: str,
+) -> None:
+    async with configured_appdaemon(app_cfgs={}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        monkeypatch.setenv("SERVICE_CONFIG_KEY", "resolved-key")
+        (tmp_path / "secrets.yaml").write_text("service_key: resolved-secret\n")
+        (tmp_path / "secrets.toml").write_text('service_key = "resolved-secret"\n')
+        included = tmp_path / "included.yaml"
+        included.write_text("module: hello\nclass: HelloWorld\n")
+        original = original.replace("INCLUDED_FILE", str(included))
+        config = tmp_path / f"apps.{extension}"
+        config.write_text(original, encoding="utf-8")
+        await call_app_service(
+            ad,
+            "create",
+            CREATED_APP,
+            module="hello",
+            **{"class": "HelloWorld", "app_dir": str(tmp_path), "app_file": config.name},
+        )
+        kept = "" if original.startswith("#") else original
+        assert config.read_text(encoding="utf-8") == kept + added
+
+
+@pytest.mark.ci
+@pytest.mark.functional
+@pytest.mark.asyncio(loop_scope="session")
+async def test_create_does_not_replace_invalid_config(
+    configured_appdaemon: ConfiguredAppDaemonFunc,
+    tmp_path: Path,
+) -> None:
+    async with configured_appdaemon(app_cfgs={}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        config = tmp_path / "apps.yaml"
+        config.write_text("- not\n- a mapping\n")
+        with pytest.raises(ConfigReadFailure):
+            await ad.app_management.create_app(
+                CREATED_APP,
+                module="hello",
+                **{"class": "HelloWorld", "app_dir": str(tmp_path), "app_file": config.name},
+            )
+        assert config.read_text() == "- not\n- a mapping\n"
 
 
 @pytest.mark.ci

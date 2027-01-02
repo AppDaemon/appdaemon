@@ -992,7 +992,7 @@ class AppManagement:
     def read_config_file(self, file: Path) -> AllAppConfig:
         """Reads a single YAML or TOML file into a pydantic model. This also sets the ``config_path`` attribute of any AppConfigs.
 
-        This function is primarily used by the create/edit/remove app methods that write yaml files.
+        The result has defaults and resolved secrets, so it must not be written back to a file.
         """
         assert threading.current_thread().name.startswith("ThreadPool")
         raw_cfg = read_config_file(file, app_config=True)
@@ -1821,8 +1821,10 @@ class AppManagement:
             if app_file.exists() and app_file.is_file():
                 # the file exists so there might be apps there already so read to update
                 # now open the file and edit the yaml
-                new_cfg = await self.read_config_file(app_file)
-                new_config.update(new_cfg.model_dump(mode="python", by_alias=True))
+                file_config = await run_in_executor(self, read_config_file, app_file, resolve_references=False)
+                if file_config is None:
+                    raise ade.ConfigReadFailure(app_file)
+                new_config.update(file_config)
 
             # now load up the new config
             new_config.update({app: app_config})

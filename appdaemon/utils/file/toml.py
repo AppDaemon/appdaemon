@@ -11,8 +11,10 @@ logger = logging.getLogger("AppDaemon._utility.file.toml")
 
 
 def write_toml_config(path, **kwargs):
+    # Opening the file empties it, so build the full text first
+    content = tomli_w.dumps(kwargs).encode()
     with open(path, "wb") as stream:
-        tomli_w.dump(kwargs, stream)
+        stream.write(content)
 
 
 def read_toml_config(path: Path, *, resolve_references: bool = True) -> dict[str, dict[str, Any]]:
