@@ -21,6 +21,7 @@ from .version import __version__
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import ReadableSpan
     from opentelemetry.trace import SpanContext, Tracer
 
     from .models.config.appdaemon import TracingConfig
@@ -60,9 +61,21 @@ def setup(config: TracingConfig | None, logger: logging.Logger) -> bool:
         from opentelemetry import trace
 
         provider = trace.get_tracer_provider()
-        if isinstance(provider, trace.ProxyTracerProvider):
+        is_new = isinstance(provider, trace.ProxyTracerProvider)
+        if is_new:
             provider = _create_provider(config)
-        log_handler = LogHandler(_get_logger_provider(config)) if config.logs else None
+        tracer = provider.get_tracer("appdaemon", __version__)
+        if isinstance(tracer, trace.NoOpTracer):  # OTEL_SDK_DISABLED
+            return False
+
+        log_handler = _create_log_handler(config) if config.logs else None
+        # Done last, so that nothing is sent if any of the above fails
+        if is_new:
+            _instrument(provider)
+            trace.set_tracer_provider(provider)
+            _shut_down_at_exit(provider)
+        else:
+            _redact_urls(provider)
     except ImportError as e:
         logger.error('Tracing is off because a package is missing (%s). Install it with: pip install "appdaemon[otel]"', e.name)
         return False
@@ -70,11 +83,6 @@ def setup(config: TracingConfig | None, logger: logging.Logger) -> bool:
         logger.error("Tracing is off because it couldn't be set up: %s", e)
         return False
 
-    tracer = provider.get_tracer("appdaemon", __version__)
-    if isinstance(tracer, trace.NoOpTracer):  # OTEL_SDK_DISABLED
-        return False
-
-    _redact_urls(provider)
     _tracer, _sampler, _log_handler = tracer, getattr(provider, "sampler", None), log_handler
     return True
 
@@ -110,28 +118,32 @@ def _endpoint(config: TracingConfig, path: str) -> str | None:
 
 
 def _create_provider(config: TracingConfig) -> Any:
-    """Sets up exporting and HTTP instrumentation for the whole process."""
-    from opentelemetry import trace
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
-    from opentelemetry.instrumentation.aiohttp_server import AioHttpServerInstrumentor
-    from opentelemetry.instrumentation.requests import RequestsInstrumentor
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+    class RedactingExporter(OTLPSpanExporter):
+        def export(self, spans):
+            return super().export([_redact_span(span) for span in spans])
+
     provider = TracerProvider(resource=_resource(), shutdown_on_exit=False)
-    _shut_down_at_exit(provider)
-    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=_endpoint(config, "traces"))))
-    trace.set_tracer_provider(provider)
+    provider.add_span_processor(BatchSpanProcessor(RedactingExporter(endpoint=_endpoint(config, "traces"))))
+    return provider
+
+
+def _instrument(provider: Any) -> None:
+    """Traces HTTP requests in the whole process."""
+    from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
+    from opentelemetry.instrumentation.aiohttp_server import AioHttpServerInstrumentor
+    from opentelemetry.instrumentation.requests import RequestsInstrumentor
 
     # Skip frequent health checks and long-lived streams
     os.environ.setdefault("OTEL_PYTHON_AIOHTTP_SERVER_EXCLUDED_URLS", "/livez$,/readyz$,/stream$")
     for instrumentor in (AioHttpServerInstrumentor, AioHttpClientInstrumentor, RequestsInstrumentor):
         instrumentor().instrument(tracer_provider=provider)
-    return provider
 
 
-def _get_logger_provider(config: TracingConfig) -> Any:
+def _create_log_handler(config: TracingConfig) -> LogHandler:
     from opentelemetry import logs
     from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
     from opentelemetry.sdk.logs import LoggerProvider
@@ -140,10 +152,10 @@ def _get_logger_provider(config: TracingConfig) -> Any:
     provider = logs.get_logger_provider()
     if not isinstance(provider, LoggerProvider):  # Nothing else has set one up
         provider = LoggerProvider(resource=_resource(), shutdown_on_exit=False)
-        _shut_down_at_exit(provider)
         provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter(endpoint=_endpoint(config, "logs"))))
         logs.set_logger_provider(provider)
-    return provider
+        _shut_down_at_exit(provider)
+    return LogHandler(provider)
 
 
 class LogHandler(logging.Handler):
@@ -193,8 +205,32 @@ def _redact(text: str) -> str:
     return _SECRET_PARAMS.sub(r"\1=REDACTED", text)
 
 
+def _redact_span(span: ReadableSpan) -> ReadableSpan:
+    """Copy of a span without AppDaemon's credentials, which can also be in the errors of HTTP requests."""
+    from opentelemetry.sdk.trace import Event, ReadableSpan
+    from opentelemetry.trace import Status
+
+    def redact(attributes: Mapping[str, Any] | None) -> dict[str, Any]:
+        return {k: _redact(v) if isinstance(v, str) else v for k, v in (attributes or {}).items()}
+
+    return ReadableSpan(
+        name=span.name,
+        context=span.context,
+        parent=span.parent,
+        resource=span.resource,
+        attributes=redact(span.attributes),
+        events=[Event(event.name, redact(event.attributes), event.timestamp) for event in span.events],
+        links=span.links,
+        kind=span.kind,
+        status=Status(span.status.status_code, _redact(span.status.description)) if span.status.description else span.status,
+        start_time=span.start_time,
+        end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
+    )
+
+
 def _redact_urls(provider: Any) -> None:
-    """Removes AppDaemon's credentials from the URLs in spans."""
+    """Removes AppDaemon's credentials from the URLs in spans, when something else exports them."""
     global _redacted_provider
     if provider is _redacted_provider or not hasattr(provider, "add_span_processor"):
         return

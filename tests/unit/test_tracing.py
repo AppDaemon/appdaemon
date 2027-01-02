@@ -1,10 +1,13 @@
 """Tests for the optional OpenTelemetry tracing."""
 
+import gzip
 import logging
 import os
 import socket
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -13,7 +16,7 @@ from appdaemon.logging import AppNameFormatter
 from appdaemon.models.config.appdaemon import TracingConfig
 from appdaemon.plugins.hass.hassplugin import HassPlugin
 from appdaemon.plugins.hass.trace import context_id_to_trace_id, hass_event_context
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.logs import SeverityNumber
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
@@ -218,22 +221,6 @@ async def test_failed_service_calls_are_marked(spans: InMemorySpanExporter, resu
     assert (span.status.status_code is StatusCode.ERROR) == (reason is not None)
 
 
-async def call_while_disconnected() -> None:
-    plugin = Mock(**{"connect_event.is_set.return_value": False})
-    assert await HassPlugin.call_plugin_service(plugin, "default", "light", "turn_on") is None
-
-
-@pytest.mark.asyncio
-async def test_service_calls_while_disconnected_are_marked(spans: InMemorySpanExporter) -> None:
-    with trace.get_tracer("test").start_as_current_span("callback"):
-        await call_while_disconnected()
-        with tracing.service_span("default", "light", "turn_on"):
-            await call_while_disconnected()
-    service, callback = spans.get_finished_spans()
-    assert service.status.description == "Not connected to Home Assistant"
-    assert callback.status.status_code is StatusCode.UNSET
-
-
 # Sent logs
 
 
@@ -257,6 +244,32 @@ def test_sent_logs_include_the_level_and_exception() -> None:
     assert warning.attributes == {"appdaemon.app": "AppDaemon"}
 
 
+# Context
+
+
+def test_callbacks_clean_up_and_do_not_pass_on_what_describes_them(spans: InMemorySpanExporter) -> None:
+    before = context.get_current()
+    with tracing.initialize_span("my_app"):
+        set_by = tracing.current_span()
+        args = {"name": "my_app", "type": "event"}
+        tracing.carry_context(args)
+        with tracing.callback_span(args, run_callback):
+            assert tracing.task_context() is tracing._OFF  # Not starting an app any more
+
+    timer, triggered = {"name": "timer", "type": "scheduler"}, {"name": "triggered", "type": "event"}
+    with tracing.timer_context(set_by):
+        tracing.carry_context(timer)
+    with pytest.raises(ValueError), tracing.callback_span(timer, run_callback):
+        tracing.carry_context(triggered)
+        raise ValueError
+    assert context.get_current() == before
+    with tracing.callback_span(triggered, run_callback):
+        pass
+    links = {span.name: [link.context for link in span.links] for span in spans.get_finished_spans()}
+    assert links["timer.run_callback"] == [set_by]
+    assert links["triggered.run_callback"] == []
+
+
 # Settings
 
 
@@ -274,8 +287,17 @@ def test_sampling_applies_to_home_assistant_events(ratio: str, expected: bool) -
     assert output.split() == [str(expected)]
 
 
-def test_invalid_settings_are_reported_and_leave_tracing_off() -> None:
-    output = run_python("assert not tracing.setup(TracingConfig(), logger)\n", OTEL_BSP_MAX_EXPORT_BATCH_SIZE="5000")
+@pytest.mark.parametrize("name", ["OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE"])
+def test_invalid_settings_are_reported_and_leave_tracing_off(name: str) -> None:
+    output = run_python(
+        "import requests\n"
+        "from opentelemetry import trace\n"
+        "send = requests.Session.send\n"
+        "assert not tracing.setup(TracingConfig(logs=True), logger)\n"
+        "assert isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider)\n"
+        "assert requests.Session.send is send\n",
+        **{name: "5000"},
+    )
     assert "Tracing is off because it couldn't be set up" in output
 
 
@@ -295,7 +317,49 @@ def test_exit_does_not_wait_long_for_a_receiver_that_never_answers() -> None:
     assert 0.5 < float(output.split()[-1]) < 3
 
 
+class Receiver(BaseHTTPRequestHandler):
+    received: list[tuple[str, bytes]]
+
+    def do_POST(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.received.append((self.path, gzip.decompress(body) if self.headers.get("Content-Encoding") == "gzip" else body))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@pytest.fixture
+def receiver():
+    handler = type("Handler", (Receiver,), {"received": []})
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server.server_port, handler.received
+        server.shutdown()
+
+
 # Credentials in URLs
+
+
+def test_sent_at_exit_without_the_credentials_in_failed_requests(receiver: tuple[int, list[tuple[str, bytes]]]) -> None:
+    port, received = receiver
+    run_python(
+        "import requests\n"
+        "from appdaemon.logging import AppNameFormatter\n"
+        f"assert tracing.setup(TracingConfig(endpoint='http://127.0.0.1:{port}', logs=True), logger)\n"
+        "tracing.log_handler().setFormatter(AppNameFormatter('{message}', style='{'))\n"
+        "logger.addHandler(tracing.log_handler())\n"
+        "try:\n"
+        "    with tracing.service_span('default', 'weather', 'get'):\n"
+        "        requests.get('http://127.0.0.1:1/some/path?api_password=hunter2&token=hunter2')\n"
+        "except requests.ConnectionError as e:\n"
+        "    logger.error('Failed: %s', e)\n"
+    )
+    assert sorted(path for path, _ in received) == ["/v1/logs", "/v1/traces"]
+    for _, body in received:
+        assert b"/some/path?api_password=REDACTED" in body
+        assert b"hunter2" not in body
 
 
 def test_credentials_are_redacted_from_logs_and_errors(spans: InMemorySpanExporter) -> None:

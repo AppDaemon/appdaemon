@@ -512,6 +512,7 @@ everything needed to show both traces and logs, at ``http://localhost:3000``:
 
 ``logs`` also sends AppDaemon's log messages, each with the trace it was logged in. It's off by default, because some receivers,
 such as Jaeger, only accept traces. AppDaemon still writes its normal logs, and the first few messages at startup are only there.
+At the ``DEBUG`` level, logs can include service data.
 
 Standard ``OTEL_*`` environment variables, such as ``OTEL_SERVICE_NAME``, also work.
 

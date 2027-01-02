@@ -466,10 +466,12 @@ class Logging(metaclass=Singleton):
             return await self.get_admin_logs(ml)
 
     def add_handler(self, handler: logging.Handler) -> None:
-        """Adds a handler to every log, including custom ones."""
+        """Adds a handler to every log, including custom ones, and replaces any earlier one of the same type."""
         handler.setFormatter(AppNameFormatter(fmt="{message}", style="{"))
-        for log in self.config.values():
-            log["logger"].addHandler(handler)
+        for logger in {log["logger"] for log in self.config.values()}:
+            for old in [h for h in logger.handlers if type(h) is type(handler)]:
+                logger.removeHandler(old)
+            logger.addHandler(handler)
 
     def dump_log_config(self):
         for log in self.config:

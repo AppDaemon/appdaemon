@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import json
 import logging
 from unittest.mock import Mock
@@ -8,6 +9,7 @@ from appdaemon import tracing
 from appdaemon.logging import JSONFormatter, Logging
 from appdaemon.models.config.sequence import SequenceConfig
 from appdaemon.plugins.hass.hassplugin import HassPlugin
+from appdaemon.plugins.hass.utils import hass_check
 from opentelemetry import logs, trace
 from opentelemetry.sdk.logs import LoggerProvider
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
@@ -177,6 +179,8 @@ async def test_restarting_an_app_is_traced(configured_appdaemon: ConfiguredAppDa
         spans.clear()
         await ad.app_management.restart_app(APP_NAME)
         await wait_for_span(spans, f"{APP_NAME}.initialize")
+        await ad.app_management.create_app("created", **APP_CFGS[APP_NAME], write_app_file=False)
+        await wait_for_span(spans, "created.initialize")
 
 
 async def test_tasks_created_at_startup_have_their_own_trace(
@@ -205,6 +209,29 @@ async def test_home_assistant_events_give_callbacks_their_trace(
     # Only the first callback was triggered by Home Assistant
     assert "homeassistant.context.id" in callback.attributes
     assert "homeassistant.context.id" not in triggered.attributes
+
+
+async def test_service_calls_while_disconnected_are_marked(
+    configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter
+) -> None:
+    async with configured_appdaemon(extra_ad_cfg={"tracing": {"enabled": True}}) as (ad, _):
+        await ad.utility.app_update_event.wait()
+        plugin = Mock(spec=HassPlugin, connect_event=asyncio.Event(), logger=logging.getLogger(__name__))
+
+        @hass_check
+        async def turn_on(self, *args, **kwargs):
+            raise AssertionError("not connected")
+
+        async def call_plugin(*args, **kwargs):
+            await ad.services.call_service("default", "light", "turn_on", {})
+
+        ad.services.register_service("default", "light", "turn_on", functools.partial(turn_on, plugin), __async=True)
+        ad.services.register_service("default", "test", "outer", call_plugin)
+        await ad.services.call_service("default", "test", "outer", {})
+        service = await wait_for_span(spans, "service light/turn_on")
+        outer = await wait_for_span(spans, "service test/outer")
+    assert service.status.description == "Not connected to Home Assistant"
+    assert outer.status.status_code is StatusCode.UNSET
 
 
 async def test_repeating_timers_have_no_link(configured_appdaemon: ConfiguredAppDaemonFunc, spans: InMemorySpanExporter) -> None:

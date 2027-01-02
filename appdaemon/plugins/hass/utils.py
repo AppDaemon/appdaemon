@@ -35,13 +35,13 @@ def hass_check(func):
     """Essentially swallows the function call if the Home Assistant plugin isn't connected, in which case the function will return None.
     """
     async def no_func():
-        pass
+        # Runs when it's awaited, which is when the service call's span is open
+        tracing.mark_service_failed("Not connected to Home Assistant")
 
     @functools.wraps(func)
     def func_wrapper(self: "HassPlugin", *args, **kwargs):
         if not self.connect_event.is_set():
             self.logger.warning("Attempt to call Home Assistant while disconnected: %s", func.__name__)
-            tracing.mark_service_failed("Not connected to Home Assistant")
             return no_func()
         else:
             return func(self, *args, **kwargs)
