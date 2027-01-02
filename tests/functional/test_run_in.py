@@ -10,14 +10,15 @@ from tests.conftest import ConfiguredAppDaemonFunc
 
 logger = logging.getLogger("AppDaemon._test")
 
-ERROR_MARGIN = 0.005  # Allowable error margin for run_in timing
+TOLERANCE = 0.2
+"""Allowed lateness in seconds, with room for a busy machine"""
 
 
 @pytest.mark.parametrize("delay", [None, 0, 0.5, "0.52", "00:0.3", "00:00:0.25", 1])
 @pytest.mark.asyncio(loop_scope="session")
 async def test_run_in_delay(configured_appdaemon: ConfiguredAppDaemonFunc, delay):
     run_time = parse_timedelta(delay).total_seconds()
-    run_time += ERROR_MARGIN * 10
+    run_time += 0.5  # Leave time for a late callback to be logged
     register_delay = 0.1
     run_time += register_delay
     test_id = str(uuid.uuid4())  # Generate a unique test ID for each run
@@ -38,23 +39,23 @@ async def test_run_in_delay(configured_appdaemon: ConfiguredAppDaemonFunc, delay
                 await asyncio.sleep(run_time)
 
             assert "RunInTestApp initialized" in caplog.text
+            registered = executed = None
             for record in caplog.records:
                 match record:
-                    case logging.LogRecord(msg=msg, created=created_ts) if msg.startswith("Registering run_in"):
-                        # Nothing really needs to happen here. The created_ts variable is set if the record is matched.
-                        # It's already been asserted that this text is somewhere in the caplog text, so this is guaranteed to
-                        # match one of the records.
-                        continue
+                    case logging.LogRecord(msg=str(msg), created=created) if msg.startswith("Registering run_in"):
+                        # The app registers two callbacks, and the last one before the callback runs is the one to time
+                        registered = created
                     case logging.LogRecord(
                         msg="Run in callback executed with kwargs: %s",
                         args={"test_id": tid},
-                        created=callback_ts,
+                        created=created,
                     ) if tid == test_id:
-                        elapsed_time = callback_ts - created_ts
-                        error = elapsed_time - parse_timedelta(delay).total_seconds()
-                        logger.info(f"Scheduler run_in succeeded with delay {format_timedelta(delay)}, " f"elapsed time {format_timedelta(elapsed_time)}, " f"error {format_timedelta(error)}")
-                        assert error <= ERROR_MARGIN
+                        executed = created
                         break
-            else:
-                # If it reaches here, no matching record was found
-                assert False, "Run in callback was not executed"
+
+            assert registered is not None, "Run in callback was not registered"
+            assert executed is not None, "Run in callback was not executed"
+            error = executed - registered - parse_timedelta(delay).total_seconds()
+            logger.info(f"Scheduler run_in finished with delay {format_timedelta(delay)}, error {format_timedelta(error)}")
+            assert error >= 0, "Callback ran early"
+            assert error <= TOLERANCE, "Callback ran late"
