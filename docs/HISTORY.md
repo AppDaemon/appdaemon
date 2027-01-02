@@ -17,6 +17,7 @@
 - Fix sequence steps with `sleep: 0` being rejected #2786
 - Fix adding the first `sequence` while AppDaemon is running #2780
 - Fix changes to one sequence file affecting sequences in other files, and sequences not being removed with their file #2784
+- Fix sequences having no entity in the `rules` namespace until they were run #2785
 
 **Breaking Changes**
 
